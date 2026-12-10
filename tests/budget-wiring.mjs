@@ -1034,7 +1034,7 @@ await check('K6 forgeCli limit returns HoldError without tool output', async () 
   }
 })
 
-// K3: restart during hold with CLI sign-in surfaces HoldError (not signedIn: false) and does not cache refusal
+// K3: restart during hold with CLI sign-in resolves with holds and errors (not signedIn: false) and does not cache refusal
 await check('K3 restart during hold with CLI sign-in reports hold and recovers', async () => {
   let t = T0
   const srv = await startServer((rq, rs, u, send) => {
@@ -1050,18 +1050,18 @@ await check('K3 restart during hold with CLI sign-in reports hold and recovers',
   ])
   const { mod, handlers } = await startWorker({ storage, clock: () => t })
   try {
-    let err = null
-    let res = null
-    try {
-      res = await handlers['reviews.list']({ repo, fresh: true })
-    } catch (e) {
-      err = e
-    }
+    const res = await handlers['reviews.list']({ repo, fresh: true })
     const authCallsDuringHold = readCliEvents(cliLog).filter((e) => e.event === 'start' && e.args[0] === 'auth').length
     assert(authCallsDuringHold === 0, `auth status must not run during hold, ran ${authCallsDuringHold} times`)
+    const ghHold = res.providers.find((p) => p.host === 'github.com')
+    assert(ghHold && ghHold.signedIn === true && ghHold.via === 'gh', `expected signedIn via gh during hold, got ${JSON.stringify(ghHold)}`)
     assert(
-      err && err.message.includes('github.com') && /asked Git Control to wait/i.test(err.message),
-      `expected HoldError from reviews.list after restart during hold, got err=${err?.message} res=${JSON.stringify(res?.providers)}`
+      Array.isArray(res.holds) && res.holds.some((h) => h.host === 'github.com' && h.until === t + 30_000),
+      `expected github.com hold in res.holds, got ${JSON.stringify(res.holds)}`
+    )
+    assert(
+      Array.isArray(res.errors) && res.errors.some((e) => e.includes('github.com') && /asked Git Control to wait/i.test(e)),
+      `expected hold message in res.errors, got ${JSON.stringify(res.errors)}`
     )
 
     // Advance past the 30s hold (still inside the 60s slow TTL): must NOT have cached false
@@ -1069,6 +1069,7 @@ await check('K3 restart during hold with CLI sign-in reports hold and recovers',
     const after = await handlers['reviews.list']({ repo, fresh: true })
     const gh = after.providers.find((p) => p.host === 'github.com')
     assert(gh && gh.signedIn === true && gh.via === 'gh', `expected signedIn via gh after hold ended, got ${JSON.stringify(gh)}`)
+    assert(Array.isArray(after.holds) && after.holds.length === 0, `expected no holds after hold ended, got ${JSON.stringify(after.holds)}`)
   } finally {
     clearCliEnv()
     await mod._test.stop()

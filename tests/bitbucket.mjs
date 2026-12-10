@@ -214,7 +214,7 @@ const REPO = repo.replace(/\\/g, '/')
 
 // ---------- the worker, with a stand-in Orca ----------
 const handlers = {}
-const { default: activate } = await import(pathToFileURL(path.join(PLUGIN, 'worker/main.mjs')).href)
+const { default: activate, _test } = await import(pathToFileURL(path.join(PLUGIN, 'worker/main.mjs')).href)
 activate({
   api: { major: 1, minor: 3 },
   log() {},
@@ -253,7 +253,7 @@ try {
   bb.limit = true
   bb.calls.length = 0
   r = await call('reviews.list', { repo: REPO, fresh: true })
-  ok(r.errors.some((e) => /HTTP 429/.test(e) && /showing the last list/.test(e)), 'rate limit: says HTTP 429 and shows the last list', JSON.stringify(r.errors))
+  ok(r.errors.some((e) => /HTTP 429/.test(e)) && r.cache?.failed === true && r.holds?.some((x) => x.host === HOST), 'rate limit: says HTTP 429 and shows the last list', JSON.stringify([r.errors, r.cache, r.holds]))
   ok(r.items.filter((x) => x.host === HOST).length === 2, 'rate limit: the pull requests stay listed', JSON.stringify(r.items.map((x) => x.number)))
   ok(calls('GET', /pullrequests\?|pullrequests$/).length <= 3, 'rate limit: no retry storm', String(calls('GET', /pullrequests/).length))
   const n0 = bb.calls.length
@@ -410,11 +410,13 @@ try {
   }
 
   process.env.GITX_REVIEWS_POLL = '1' // the panel never gets the worker part's shared answers
+  _test.cache?.clear()
   await page.goto('http://gitx.test/tab.html', { waitUntil: 'domcontentloaded' })
   await until(() => page.$$eval('.commit-row', (r) => r.length >= 2), 'graph rows')
 
   await step('UI: a login that cannot read pull requests', async () => {
     bb.auth = 'oauth'
+    _test.cache?.clear()
     await clickText('.tab', 'MR / PR')
     await until(() => page.evaluate((h) => [...document.querySelectorAll('.setup-card')].some((c) => c.textContent.includes(h)), HOST), 'Connect card')
     const card = await page.evaluate((h) => [...document.querySelectorAll('.setup-card')].find((c) => c.textContent.includes(h))?.textContent || '', HOST)

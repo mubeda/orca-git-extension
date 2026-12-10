@@ -19,7 +19,29 @@ const exitWith = (code) => {
 logLine(args)
 logLine({ event: 'start', pid: process.pid, at: Date.now(), args })
 
-if (args[0] === '--version' || args[0] === 'auth') exitWith(0)
+if (args[0] === '--version') exitWith(0)
+if (args[0] === 'auth') {
+  if (process.env.FAKE_FORGE_CLI_HOLD_AUTH) {
+    const res = await fetch(process.env.FAKE_FORGE_CLI_HOLD_AUTH).catch(() => null)
+    exitWith(res && res.ok ? 0 : 1)
+  }
+  exitWith(0)
+}
+if (args[0] === 'config' && args[1] === 'get' && args[2] === 'user') {
+  let u = process.env.FAKE_FORGE_CLI_USER || ''
+  if (process.env.FAKE_FORGE_CLI_USER_FILE) {
+    try {
+      u = fs.readFileSync(process.env.FAKE_FORGE_CLI_USER_FILE, 'utf8').trim()
+    } catch {
+      u = ''
+    }
+  }
+  if (u) {
+    process.stdout.write(u + '\n')
+    exitWith(0)
+  }
+  exitWith(1)
+}
 
 const delay = +process.env.FAKE_FORGE_CLI_DELAY || 0
 if (delay > 0) await new Promise((r) => setTimeout(r, delay))
@@ -49,11 +71,16 @@ if (args[0] === 'api') {
   let jq = null
   let apiPath = null
   let hasField = false
+  const extraHeaders = {}
   const takesValue = new Set(['--hostname', '-X', '-H', '--input', '--jq', '-f', '-F'])
   for (let i = 1; i < args.length; i++) {
     const a = args[i]
     if (a === '-X') {
       method = args[++i] || 'GET'
+    } else if (a === '-H') {
+      const raw = args[++i] || ''
+      const idx = raw.indexOf(':')
+      if (idx > 0) extraHeaders[raw.slice(0, idx).trim()] = raw.slice(idx + 1).trim()
     } else if (a === '--jq') {
       jq = args[++i] || null
     } else if (a === '-f' || a === '-F') {
@@ -70,7 +97,7 @@ if (args[0] === 'api') {
   if (!apiPath) exitWith(1)
   method ||= hasField ? 'POST' : 'GET'
   const clean = apiPath.replace(/^\//, '')
-  const res = await fetch(baseUrl + (github ? '/' : '/api/v4/') + clean, { method, headers: authHeaders })
+  const res = await fetch(baseUrl + (github ? '/' : '/api/v4/') + clean, { method, headers: { ...authHeaders, ...extraHeaders } })
   const text = await res.text()
   if (res.status >= 400) failHttp(res.status, text)
   if (jq === '.login') {
