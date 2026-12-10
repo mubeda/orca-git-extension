@@ -16,8 +16,11 @@ process.env.GIT_CONFIG_GLOBAL = path.join(W, 'global.gitconfig')
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = T\n\temail = t@e\n[credential]\n\thelper = "!f() { echo username=u; echo password=TESTTOKEN; }; f"\n[init]\n\tdefaultBranch = main\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GIT_CONTROL_ORCA_BIN = path.join(ROOT, 'fake-orca.mjs') // never the person's real Orca (paired servers)
 process.env.GITX_API_KIND = 'gitlab'
 process.env.GITX_REVIEWS_POLL = '700'
+delete process.env.GIT_CONTROL_GH_BIN
+delete process.env.GIT_CONTROL_GLAB_BIN
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b)))).join(path.delimiter)
 
 const mr = (iid, author, extra = {}) => ({ iid, project_id: 5, title: `MR ${iid}`, author: { username: author }, state: 'opened', web_url: `http://x/group/proj/-/merge_requests/${iid}`, references: { full: `group/proj!${iid}` }, source_branch: 's' + iid, target_branch: 'main', updated_at: new Date().toISOString(), reviewers: [], assignees: [], head_pipeline: { status: 'running' }, ...extra })

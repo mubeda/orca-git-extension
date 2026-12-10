@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SQLite Probe</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 12px; color: var(--orca-foreground, #e5e7eb); background: var(--orca-background, #111827); }
+  pre { white-space: pre-wrap; word-break: break-word; padding: 8px; border: 1px solid currentColor; opacity: 0.9; }
+</style>
+</head>
+<body>
+  <h3>SQLite &amp; Messaging Probe</h3>
+  <div id="ping">Waiting for probe.ping...</div>
+  <pre id="fail">Running probe.fail...</pre>
+  <script>
+    const pingEl = document.getElementById('ping')
+    const failEl = document.getElementById('fail')
+    const plugin = window.orca && window.orca.plugin
+
+    async function report(payload) {
+      if (!plugin) return
+      try {
+        await plugin.request('probe.report', payload)
+      } catch (err) {
+        console.error('probe.report failed', err)
+      }
+    }
+
+    if (plugin) {
+      plugin.on('probe.ping', (msg) => {
+        const text = `Last ping: seq=${msg && msg.seq} at=${msg && msg.at}`
+        pingEl.textContent = text
+        report({ kind: 'ping', seq: msg && msg.seq, at: msg && msg.at, receivedAt: Date.now() })
+      })
+
+      plugin.request('probe.fail', {}).then(
+        (res) => {
+          const info = { kind: 'fail', unexpectedSuccess: res }
+          failEl.textContent = JSON.stringify(info, null, 2)
+          report(info)
+        },
+        (err) => {
+          const info = {
+            kind: 'fail',
+            message: err && err.message,
+            code: err && err.code,
+            ownKeys: err && typeof err === 'object' ? Object.keys(err) : [],
+            ownNames: err && typeof err === 'object' ? Object.getOwnPropertyNames(err) : []
+          }
+          failEl.textContent = JSON.stringify(info, null, 2)
+          report(info)
+        }
+      )
+    } else {
+      pingEl.textContent = 'window.orca.plugin unavailable'
+      failEl.textContent = 'window.orca.plugin unavailable'
+    }
+  </script>
+</body>
+</html>

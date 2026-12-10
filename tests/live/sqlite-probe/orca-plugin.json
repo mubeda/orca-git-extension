@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "git-control-sqlite-probe",
+  "name": "Git Control SQLite Probe",
+  "version": "0.0.1",
+  "description": "Live check for node:sqlite and worker-to-panel messaging inside Orca.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "probe",
+        "title": "SQLite Probe",
+        "icon": "layers",
+        "entry": "panel.html"
+      }
+    ]
+  },
+  "capabilities": []
+}
