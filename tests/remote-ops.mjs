@@ -16,6 +16,7 @@ const gcfg = path.join(W, 'global.gitconfig')
 fs.writeFileSync(gcfg, `[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBranch = main\n`)
 process.env.GIT_CONFIG_GLOBAL = gcfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
+process.env.GITX_CACHE = 'off'
 
 // the stand-ins for ssh and Orca's CLI: Node scripts, so the test runs on Windows, macOS and Linux
 const sshLog = path.join(W, 'ssh.log')

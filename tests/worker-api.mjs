@@ -17,6 +17,7 @@ fs.writeFileSync(gcfg, `[user]\n\tname = T\n\temail = t@e\n[credential]\n\thelpe
 process.env.GIT_CONFIG_GLOBAL = gcfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GITX_API_KIND = KIND
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim()
 

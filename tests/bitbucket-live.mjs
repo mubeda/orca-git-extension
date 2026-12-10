@@ -70,6 +70,7 @@ const server = http.createServer(async (rq, rs) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r))
 process.env.GITX_API_BASE = `http://127.0.0.1:${server.address().port}/2.0`
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GITX_BB_RETRY = '300'
 
 // ---------- a local repository whose remote is the real one (it is not cloned) ----------

@@ -14,6 +14,7 @@ process.env.GIT_CONFIG_GLOBAL = path.join(W, 'global.gitconfig')
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBranch = main\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 const promptFile = path.join(W, 'prompt.txt')
 process.env.GITX_AI_PROMPT_FILE = promptFile
 const agent = path.join(ROOT, 'fake-ai-agent.mjs')

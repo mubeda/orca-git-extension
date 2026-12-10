@@ -23,6 +23,7 @@ process.env.GIT_CONFIG_GLOBAL = path.join(W, 'global.gitconfig') // never the pe
 writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = Satang B.\n\temail = satang@acme.example\n[init]\n\tdefaultBranch = main\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 
 const results = []
 const ok = (c, name, extra = '') => (results.push([!!c, name]), console.log(`${c ? 'PASS' : 'FAIL'} ${name}${!c && extra ? ' :: ' + extra : ''}`))

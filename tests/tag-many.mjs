@@ -14,6 +14,7 @@ process.env.GIT_CONFIG_GLOBAL = path.join(W, 'global.gitconfig')
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBranch = main\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 const run = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
 const mk = (name) => {
   const d = path.join(W, name)

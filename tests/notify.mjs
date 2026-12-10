@@ -16,6 +16,7 @@ process.env.GIT_CONFIG_GLOBAL = path.join(W, 'global.gitconfig')
 fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = T\n\temail = t@e\n[credential]\n\thelper = "!f() { echo username=u; echo password=TESTTOKEN; }; f"\n[init]\n\tdefaultBranch = main\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GIT_CONTROL_ORCA_BIN = path.join(ROOT, 'fake-orca.mjs') // never the person's real Orca (paired servers)
 process.env.GITX_API_KIND = 'gitlab'
 process.env.GITX_REVIEWS_POLL = '700'
@@ -26,10 +27,16 @@ process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.ex
 const mr = (iid, author, extra = {}) => ({ iid, project_id: 5, title: `MR ${iid}`, author: { username: author }, state: 'opened', web_url: `http://x/group/proj/-/merge_requests/${iid}`, references: { full: `group/proj!${iid}` }, source_branch: 's' + iid, target_branch: 'main', updated_at: new Date().toISOString(), reviewers: [], assignees: [], head_pipeline: { status: 'running' }, ...extra })
 const db = { 1: mr(1, 'me'), 2: mr(2, 'me', { head_pipeline: { status: 'success' } }) }
 let requests = 0
+let onRequest = null
 const hidden = new Set() // left out of every list, as when a search fails for a while
 let notify // Settings › notifyPullRequests (undefined: the default)
 const server = http.createServer((rq, rs) => {
   requests++
+  if (onRequest) {
+    const fn = onRequest
+    onRequest = null
+    fn()
+  }
   const send = (code, obj, headers = {}) => (rs.writeHead(code, { 'Content-Type': 'application/json', ...headers }), rs.end(JSON.stringify(obj)))
   const u = new URL(rq.url, 'http://x')
   const p = u.pathname.replace(/^\/api\/v4/, '')
@@ -130,6 +137,15 @@ try {
   db[1].head_pipeline = { status: 'running' }
   await sleep(2500)
   ok(notes.length === n1, 'with "off", nothing', JSON.stringify(notes.slice(n1)))
+
+  // stop() stops polling, including when a poll is already in flight
+  await new Promise((r) => {
+    onRequest = r
+  })
+  await mod._test.stop()
+  const reqAfterStop = requests
+  await sleep(1500)
+  ok(requests === reqAfterStop, 'after stop(), no further requests are sent', `moved by ${requests - reqAfterStop}`)
 } catch (e) {
   fails++
   console.log('CRASH', e.stack)

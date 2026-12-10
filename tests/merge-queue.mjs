@@ -14,6 +14,7 @@ fs.writeFileSync(gcfg, `[credential]\n\thelper = "!f() { echo username=u; echo p
 process.env.GIT_CONFIG_GLOBAL = gcfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GITX_API_KIND = 'gitlab'
 process.env.GITX_QUEUE_POLL = '150'
 

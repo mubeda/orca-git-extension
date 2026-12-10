@@ -1,10 +1,12 @@
 // Git Control worker: runs git for the panel. No dependencies, plain Node.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { collect as collectProc, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
+import { createBudget, classifyLimit, classifyCli, HoldError, BudgetError, BITBUCKET_HOURLY } from './budget.mjs'
 
 // Orca starts workers with a minimal environment. git (global config, credential helpers) and
 // the Orca CLI need the usual user folders, so fill in whatever is missing.
@@ -677,15 +679,42 @@ async function commonDir(repo) {
   }
   return commonDirs.get(k)
 }
+const refusalCtx = new AsyncLocalStorage()
+function markRefused() {
+  for (let cur = refusalCtx.getStore(); cur; cur = cur.parent) cur.refused = true
+}
+function trackRefusal(entry, fn) {
+  return refusalCtx.run(
+    {
+      parent: refusalCtx.getStore() || null,
+      set refused(v) {
+        if (v) entry.refused = true
+      }
+    },
+    fn
+  )
+}
+
 /** Share an answer for a moment: one refresh asks the same question several times. */
 const shortMemo = new Map()
 function cached(map, key, ms, fn) {
   key = hostKey(key) // the same path on two machines is two repositories
+  const bg = budget.isBackground()
   const hit = map.get(key)
-  if (hit && Date.now() - hit.at < ms) return hit.p
-  const p = Promise.resolve().then(fn)
-  map.set(key, { at: Date.now(), p })
-  p.catch(() => map.get(key)?.p === p && map.delete(key))
+  if (hit && now() - hit.at < ms && (bg || !hit.bg || (hit.settled && !hit.refused))) return hit.p
+  const entry = { at: now(), p: null, bg, settled: false, refused: false }
+  const p = trackRefusal(entry, () => Promise.resolve().then(fn))
+  entry.p = p
+  map.set(key, entry)
+  p.then(
+    () => {
+      entry.settled = true
+      if (entry.refused && map.get(key)?.p === p) map.delete(key)
+    },
+    () => {
+      if (map.get(key)?.p === p) map.delete(key)
+    }
+  )
   if (map.size > 200) map.delete(map.keys().next().value)
   return p
 }
@@ -1350,8 +1379,34 @@ const cliFor = (kind) => (kind === 'github' ? 'gh' : kind === 'bitbucket' ? null
 const setupName = (kind) => cliFor(kind) || 'a Bitbucket API token'
 const installed = (bin) => (bin ? slow('v|' + bin, () => toolOk(bin, ['--version'])) : Promise.resolve(false))
 const canInstall = () => (process.platform === 'win32' ? slow('winget', () => toolOk('winget', ['--version'])) : Promise.resolve(false))
-const cliSignedIn = (kind, host) =>
-  cliFor(kind) ? slow(`auth|${kind}|${host}`, async () => (await installed(cliFor(kind))) && toolOk(cliFor(kind), ['auth', 'status', '--hostname', host])) : Promise.resolve(false)
+const cliSignedInLast = new Map() // kind|host → boolean
+const cliSignedIn = (kind, host) => {
+  const name = cliFor(kind)
+  if (!name) return Promise.resolve(false)
+  const h = serviceHost(host)
+  const k = `${kind}|${h}`
+  return slow(`auth|${kind}|${h}`, async () => {
+    if (!(await installed(name))) return false
+    const held = budget.holdUntil(h)
+    if (held > now()) {
+      if (cliSignedInLast.has(k)) return cliSignedInLast.get(k)
+      markRefused()
+      throw new HoldError(h, held, 'host')
+    }
+    try {
+      const ok = (await forgeCli(h, name, ['auth', 'status', '--hostname', host], { timeout: 15_000 })).code === 0
+      cliSignedInLast.set(k, ok)
+      return ok
+    } catch (e) {
+      if (e instanceof HoldError) {
+        if (cliSignedInLast.has(k)) return cliSignedInLast.get(k)
+        markRefused()
+        throw e
+      }
+      return false
+    }
+  })
+}
 
 /**
  * The service of a remote. A host named neither github nor gitlab is GitHub Enterprise when
@@ -1415,51 +1470,92 @@ function apiBase(where) {
 }
 
 const authStyle = new Map() // GitLab host → 'pat' | 'bearer': how its token is sent
-const bbHold = new Map() // Bitbucket host → when its rate limit lifts (ms)
+const serviceHost = (host) => {
+  const h = String(host || '')
+    .trim()
+    .toLowerCase()
+    .replace(/:(?:80|443)$/, '')
+  return h === 'api.github.com' ? 'github.com' : h === 'api.bitbucket.org' ? 'bitbucket.org' : h
+}
 
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
 async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total } = {}) {
-  // Bitbucket said "too many requests": every call waits until it lifts instead of making it worse
-  const hold = bbHold.get(where.host)
-  if (hold && hold > Date.now()) throw Object.assign(new GitError(`${where.host} rate limit reached (HTTP 429); it lifts at ${new Date(hold).toLocaleTimeString()}`), { status: 429, resetAt: hold })
+  const host = serviceHost(where.host)
+  const scope = where.kind === 'github' && /^\/?search(?:\/|\?|$)/i.test(apiPath) ? 'search' : 'host'
+  const held = budget.holdUntil(host, scope)
+  if (held > now()) {
+    markRefused()
+    throw new HoldError(host, held, scope)
+  }
   const cred = await gitCredential(where, cwd)
   if (!cred) throw new GitError(`There is no saved Git login for ${where.host}`)
+  const runOpts = where.kind === 'bitbucket' ? { scope, who: `${currentHost() || 'local'}|${host}`, hourly: BITBUCKET_HOURLY } : { scope }
   const send = (auth) =>
-    fetch(apiBase(where) + apiPath, {
-      method,
-      headers: {
-        ...auth,
-        Accept: accept || (where.kind === 'github' ? 'application/vnd.github+json' : 'application/json'),
-        'User-Agent': 'git-control',
-        ...(body ? { 'Content-Type': 'application/json' } : {})
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(60_000)
-    })
+    budget
+      .run(
+        host,
+        async () => {
+          let res
+          try {
+            res = await fetch(apiBase(where) + apiPath, {
+              method,
+              headers: {
+                ...auth,
+                Accept: accept || (where.kind === 'github' ? 'application/vnd.github+json' : 'application/json'),
+                'User-Agent': 'git-control',
+                ...(body ? { 'Content-Type': 'application/json' } : {})
+              },
+              body: body ? JSON.stringify(body) : undefined,
+              signal: AbortSignal.timeout(60_000)
+            })
+          } catch (e) {
+            throw new GitError(`${where.host} could not be reached: ${e.cause?.message || e.message}`)
+          }
+          // Record any limit already decided by status and headers before waiting on the response body
+          let lim = classifyLimit({ kind: where.kind, status: res.status, headers: res.headers, body: '', path: apiPath, now: now() })
+          let limitUntil = null
+          if (lim) {
+            limitUntil = budget.noteLimit(host, lim)
+            res.body?.cancel?.().catch(() => {})
+            return { status: res.status, ok: res.ok, headers: res.headers, text: '', lim, limitUntil }
+          }
+          let text
+          try {
+            text = await res.text()
+          } catch (e) {
+            throw new GitError(`${where.host} could not be reached: ${e.cause?.message || e.message}`)
+          }
+          if (where.kind === 'github' && res.status === 403) {
+            lim = classifyLimit({ kind: where.kind, status: res.status, headers: res.headers, body: text, path: apiPath, now: now() })
+            if (lim) limitUntil = budget.noteLimit(host, lim)
+          } else if ((res.status >= 200 && res.status < 300) || res.status === 304) {
+            budget.noteOk(host, scope)
+          }
+          return { status: res.status, ok: res.ok, headers: res.headers, text, lim, limitUntil }
+        },
+        runOpts
+      )
+      .catch((e) => {
+        if (e instanceof HoldError || e instanceof BudgetError) markRefused()
+        throw e
+      })
+  const styleKey = `${where.protocol}://${where.host}`
+  const pat = where.kind === 'gitlab' && authStyle.get(styleKey) === 'pat'
   let res
-  try {
-    // GitLab: an OAuth token works as Bearer; a personal access token only as PRIVATE-TOKEN. Remember
-    // which one this host took, so every later request is one request, not a refused one and a retry.
-    const styleKey = `${where.protocol}://${where.host}`
-    const pat = where.kind === 'gitlab' && authStyle.get(styleKey) === 'pat'
-    if (where.kind === 'bitbucket') res = await bitbucketSend(send, styleKey, cred, cwd)
-    else res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` })
-    if (res.status === 401 && where.kind === 'gitlab') {
-      res = await send(pat ? { Authorization: `Bearer ${cred.token}` } : { 'PRIVATE-TOKEN': cred.token })
-      if (res.status !== 401) authStyle.set(styleKey, pat ? 'bearer' : 'pat')
-    }
-  } catch (e) {
-    throw new GitError(`${where.host} could not be reached: ${e.cause?.message || e.message}`)
+  if (where.kind === 'bitbucket') res = await bitbucketSend(send, styleKey, cred, cwd)
+  else res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` })
+  if (res.status === 401 && where.kind === 'gitlab') {
+    res = await send(pat ? { Authorization: `Bearer ${cred.token}` } : { 'PRIVATE-TOKEN': cred.token })
+    if (res.status !== 401) authStyle.set(styleKey, pat ? 'bearer' : 'pat')
   }
-  const text = await res.text()
+  const text = res.text
   let json = null
   try {
     json = text ? JSON.parse(text) : null
   } catch {}
-  // GitHub's rate limit (403 or 429): not a login problem; say when it lifts
-  if ((res.status === 403 || res.status === 429) && (RATE_LIMIT.test(json?.message || '') || res.headers.get('x-ratelimit-remaining') === '0' || (res.status === 429 && where.kind === 'bitbucket'))) {
-    let reset = +res.headers.get('x-ratelimit-reset') * 1000 || (+res.headers.get('retry-after') ? Date.now() + +res.headers.get('retry-after') * 1000 : 0)
-    if (where.kind === 'bitbucket') bbHold.set(where.host, (reset ||= Date.now() + 60_000))
+  if (res.lim) {
+    markRefused()
+    const reset = res.lim.until || res.limitUntil
     throw Object.assign(new GitError(`${where.host} rate limit reached (HTTP ${res.status})${reset ? `; it lifts at ${new Date(reset).toLocaleTimeString()}` : ''}`), { status: res.status, resetAt: reset || null })
   }
   if (res.status === 401 || res.status === 403) {
@@ -1718,13 +1814,43 @@ function openInBrowser(url) {
 
 const projectPath = (p) => encodeURIComponent(p) // GitLab: group/sub/project → group%2Fsub%2Fproject
 
+/** Run gh or glab behind the per-host budget gate, classifying limit answers before releasing the slot. */
+function forgeCli(host, name, args, opts = {}) {
+  const h = serviceHost(host)
+  const kind = name === 'gh' ? 'github' : 'gitlab'
+  const isSearch = name === 'gh' && args[0] === 'search'
+  const scope = isSearch ? 'search' : 'host'
+  return budget
+    .run(
+      h,
+      async () => {
+        const r = await runProc(name, args, opts)
+        if (r.code === 0) {
+          budget.noteOk(h, scope)
+          return r
+        }
+        const lim = classifyCli({ kind, text: `${r.stderr || ''}\n${r.stdout || ''}`, path: isSearch ? 'search' : '', now: now() })
+        if (lim) {
+          const until = budget.noteLimit(h, lim)
+          throw new HoldError(h, until, lim.scope)
+        }
+        return r
+      },
+      { scope }
+    )
+    .catch((e) => {
+      if (e instanceof HoldError || e instanceof BudgetError) markRefused()
+      throw e
+    })
+}
+
 /** One REST call through gh/glab (`via: 'cli'`) or the saved Git login. */
 async function forgeCall(w, via, method, apiPath, body, cwd) {
   if (via === 'cli') {
     const bin = w.kind === 'github' ? 'gh' : 'glab'
     const args = ['api', '--hostname', w.host, '-X', method, apiPath.replace(/^\//, '')]
     if (body) args.push('-H', 'Content-Type: application/json', '--input', '-')
-    const r = await runProc(bin, args, { cwd, input: body ? JSON.stringify(body) : undefined, timeout: 60_000 })
+    const r = await forgeCli(w.host, bin, args, { cwd, input: body ? JSON.stringify(body) : undefined, timeout: 60_000 })
     if (r.code !== 0) throw new GitError((r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || `${bin} api failed`)
     return jsonOf(r)
   }
@@ -1968,8 +2094,8 @@ async function jobLog(repo, { id }) {
   if (via === 'cli') {
     // logs are full of colour codes, which gh refuses to print unless told to (older gh lacks the flag)
     const base = ['api', '--hostname', w.host, apiPath.slice(1)]
-    let r = await runProc(w.kind === 'github' ? 'gh' : 'glab', w.kind === 'github' ? [...base, '--allow-escape-sequences'] : base, { cwd: repo, timeout: 60_000 })
-    if (r.code !== 0 && w.kind === 'github' && /unknown flag/i.test(r.stderr)) r = await runProc('gh', base, { cwd: repo, timeout: 60_000 })
+    let r = await forgeCli(w.host, w.kind === 'github' ? 'gh' : 'glab', w.kind === 'github' ? [...base, '--allow-escape-sequences'] : base, { cwd: repo, timeout: 60_000 })
+    if (r.code !== 0 && w.kind === 'github' && /unknown flag/i.test(r.stderr)) r = await forgeCli(w.host, 'gh', base, { cwd: repo, timeout: 60_000 })
     if (r.code !== 0) throw new GitError((r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || 'could not read the job log')
     text = r.stdout
   } else text = await forgeApi(w, 'GET', apiPath, { raw: true, accept: 'text/plain', cwd: repo })
@@ -2190,8 +2316,8 @@ async function mrCreate(repo, { target, source, title, body, draft, web, assigne
   const repoFlag = currentHost() ? ['--repo', `${info.host}/${info.path}`] : []
   const r =
     info.kind === 'github'
-      ? await runProc('gh', ['pr', 'create', ...repoFlag, '--base', info.target, '--head', info.remoteSource, '--title', title, '--body', body, ...(draft ? ['--draft'] : []), ...(assignees.length ? ['--assignee', assignees.map((a) => a.username).join(',')] : []), ...(reviewers.length ? ['--reviewer', reviewers.map((r) => r.username).join(',')] : [])], { cwd: repo, timeout: 90_000 })
-      : await runProc('glab', ['mr', 'create', ...repoFlag, '--source-branch', info.remoteSource, '--target-branch', info.target, '--title', title, '--description', body, '--yes', ...(draft ? ['--draft'] : []), ...(assignees.length ? ['--assignee', assignees.map((a) => a.username).join(',')] : []), ...(reviewers.length ? ['--reviewer', reviewers.map((r) => r.username).join(',')] : []), ...(removeSource ? ['--remove-source-branch'] : []), ...(squash ? ['--squash-before-merge'] : [])], { cwd: repo, timeout: 90_000 })
+      ? await forgeCli(info.host, 'gh', ['pr', 'create', ...repoFlag, '--base', info.target, '--head', info.remoteSource, '--title', title, '--body', body, ...(draft ? ['--draft'] : []), ...(assignees.length ? ['--assignee', assignees.map((a) => a.username).join(',')] : []), ...(reviewers.length ? ['--reviewer', reviewers.map((r) => r.username).join(',')] : [])], { cwd: repo, timeout: 90_000 })
+      : await forgeCli(info.host, 'glab', ['mr', 'create', ...repoFlag, '--source-branch', info.remoteSource, '--target-branch', info.target, '--title', title, '--description', body, '--yes', ...(draft ? ['--draft'] : []), ...(assignees.length ? ['--assignee', assignees.map((a) => a.username).join(',')] : []), ...(reviewers.length ? ['--reviewer', reviewers.map((r) => r.username).join(',')] : []), ...(removeSource ? ['--remove-source-branch'] : []), ...(squash ? ['--squash-before-merge'] : [])], { cwd: repo, timeout: 90_000 })
   const all = r.stdout + '\n' + r.stderr
   const url = all.match(/https?:\/\/\S+\/(?:pull|merge_requests)\/\d+/)?.[0]
   const number = url ? +url.match(/(\d+)$/)[1] : undefined
@@ -2333,26 +2459,26 @@ const MERGED_PAGE = 20
 // panel's prefetch and the tab then share one answer), and when GitHub says the limit is reached no
 // search is sent until it lifts: the last answer is shown instead.
 const ghSearchCache = new Map() // host|query → { at, value }
-const ghPausedUntil = new Map() // host → ms
 const RATE_LIMIT = /rate limit|secondary rate|abuse detection/i
 async function ghSearch(host, key, fn) {
-  const k = `${host}|${key}`
+  const h = serviceHost(host)
+  const k = `${h}|${key}`
   const hit = ghSearchCache.get(k)
-  if (hit && Date.now() - hit.at < 90_000) return hit.value
-  const until = ghPausedUntil.get(host) || 0
-  if (Date.now() < until) {
+  if (hit && now() - hit.at < 90_000) return hit.value
+  const until = budget.holdUntil(h, 'search')
+  if (until > now()) {
     if (hit) return hit.value
-    throw new GitError(`GitHub limits how often it can be searched; trying again at ${new Date(until).toLocaleTimeString()}`)
+    markRefused()
+    throw new HoldError(h, until, 'search')
   }
   try {
     const value = await fn()
-    remember(ghSearchCache, k, { at: Date.now(), value }, 200)
+    remember(ghSearchCache, k, { at: now(), value }, 200)
     return value
   } catch (e) {
-    if (RATE_LIMIT.test(e.message)) {
-      ghPausedUntil.set(host, Date.now() + (e.resetAt ? Math.max(30_000, e.resetAt - Date.now()) : 90_000))
+    if (e instanceof HoldError || RATE_LIMIT.test(e.message) || budget.holdUntil(h, 'search') > now()) {
+      if (budget.holdUntil(h, 'search') <= now()) budget.noteLimit(h, { until: e.resetAt || null, scope: 'search' })
       if (hit) return hit.value
-      throw new GitError(`GitHub limits how often it can be searched; trying again at ${new Date(ghPausedUntil.get(host)).toLocaleTimeString()}`)
     }
     throw e
   }
@@ -2365,13 +2491,13 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
   const here = where?.kind === 'github' && where.host === h.host && /^[\w.-]+\/[\w.-]+$/.test(where.path) ? where.path : null
   const base = { provider: 'github', host: h.host, protocol: h.protocol, via }
   if (via === 'cli') {
-    const meR = await runProc('gh', ['api', 'user', '--jq', '.login'], { timeout: 20_000, env: h.host === 'github.com' ? undefined : { GH_HOST: h.host } }).catch(() => null)
+    const meR = await forgeCli(h.host, 'gh', ['api', 'user', '--jq', '.login'], { timeout: 20_000, env: h.host === 'github.com' ? undefined : { GH_HOST: h.host } }).catch(() => null)
     base.me = meR?.code === 0 ? meR.stdout.trim() : ''
     const fields = 'number,title,url,repository,author,updatedAt,isDraft,labels,commentsCount,state,assignees'
     const env = h.host === 'github.com' ? undefined : { GH_HOST: h.host }
     // a failed gh search (rate limit included) becomes an error, so ghSearch can pause and fall back
     const ghRun = (args) =>
-      runProc('gh', args, { timeout: 30_000, env }).then((r) => (r.code === 0 ? r : Promise.reject(new GitError((r.stderr || r.stdout).trim() || 'gh could not search'))))
+      forgeCli(h.host, 'gh', args, { timeout: 30_000, env }).then((r) => (r.code === 0 ? r : Promise.reject(new GitError((r.stderr || r.stdout).trim() || 'gh could not search'))))
     const search = (...q) => ghSearch(h.host, `open ${q.join(' ')}`, () => ghRun(['search', 'prs', ...q, '--state=open', '--json', fields, '--limit', '50'])).catch((e) => ({ code: 1, stderr: e.message, stdout: '[]' }))
     // gh search has no page: ask for all up to this page, keep this page
     const merged = (...q) =>
@@ -2454,7 +2580,7 @@ const lastProjectLists = new Map() // host|list url → the last answer (used wh
 
 /** GET from the GitLab API through glab (cli) or the saved Git login (git); null when it fails. */
 function gitlabGet(h, via, apiPath) {
-  if (via === 'cli') return runProc('glab', ['api', '--hostname', h.host, apiPath], { timeout: 30_000 }).then(jsonOf)
+  if (via === 'cli') return forgeCli(h.host, 'glab', ['api', '--hostname', h.host, apiPath], { timeout: 30_000 }).then(jsonOf)
   return forgeApi(h, 'GET', '/' + apiPath)
 }
 
@@ -2639,7 +2765,7 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
   const failed = []
   const soft = (url, what) =>
     list(url)
-      .catch((e) => (e.status && e.status < 500 ? Promise.reject(e) : sleep(+process.env.GITX_BB_RETRY || 800).then(() => list(url))))
+      .catch((e) => (e instanceof HoldError || e instanceof BudgetError || (e.status && e.status < 500) ? Promise.reject(e) : sleep(+process.env.GITX_BB_RETRY || 800).then(() => list(url))))
       .catch((e) => (failed.push({ what, e }), null))
   const openUrl = (r) => `/repositories/${r}/pullrequests?state=OPEN&pagelen=50&${BB_FIELDS}`
   const mergedUrl = (r) => `/repositories/${r}/pullrequests?state=MERGED&sort=-updated_on&pagelen=${MERGED_PAGE}&page=${page}&${BB_FIELDS}`
@@ -3349,14 +3475,28 @@ async function orcaRemotes(orca) {
 
 // One answer shared for 45 s, and one load in flight at a time: the status bar poll and an open
 // MR / PR tab ask for the same list, so GitHub and GitLab are asked once, not twice.
-const listShared = new Map() // key → { at, p }
+const listShared = new Map() // key → { at, p, bg, settled, refused }
+let listFreshSeq = 0
 function reviewsList(orca, repo, opts = {}) {
-  const key = `${repo || ''}|${opts.page || 1}|${!!opts.mergedOnly}|${!!opts.merged}|${opts.fresh ? Date.now() : ''}`
+  const key = `${repo || ''}|${opts.page || 1}|${!!opts.mergedOnly}|${!!opts.merged}|${opts.fresh ? ++listFreshSeq : ''}`
+  const bg = budget.isBackground()
   const hit = listShared.get(key)
-  if (hit && Date.now() - hit.at < (process.env.GITX_REVIEWS_POLL ? 0 : 45_000)) return hit.p
-  const p = reviewsListUncached(orca, repo, opts)
-  remember(listShared, key, { at: Date.now(), p }, 20)
-  p.catch(() => listShared.delete(key))
+  if (hit && now() - hit.at < (process.env.GITX_REVIEWS_POLL ? 0 : 45_000)) {
+    if (bg || !hit.bg || (hit.settled && !hit.refused)) return hit.p
+  }
+  const entry = { at: now(), p: null, bg, settled: false, refused: false }
+  const p = trackRefusal(entry, () => reviewsListUncached(orca, repo, opts))
+  entry.p = p
+  remember(listShared, key, entry, 20)
+  p.then(
+    () => {
+      entry.settled = true
+      if (entry.refused && listShared.get(key)?.p === p) listShared.delete(key)
+    },
+    () => {
+      if (listShared.get(key)?.p === p) listShared.delete(key)
+    }
+  )
   return p
 }
 async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, merged = mergedOnly } = {}) {
@@ -3491,7 +3631,7 @@ async function reviewAct(it) {
   if (w.kind === 'github') {
     if (via === 'cli') {
       const flag = { approve: '--approve', changes: '--request-changes', comment: '--comment' }[action]
-      const r = await runProc('gh', ['pr', 'review', it.url, flag, ...(text ? ['--body', text] : [])], { timeout: 60_000 })
+      const r = await forgeCli(w.host, 'gh', ['pr', 'review', it.url, flag, ...(text ? ['--body', text] : [])], { timeout: 60_000 })
       if (r.code !== 0) throw cliFail(r, 'gh could not submit the review')
     } else {
       const event = { approve: 'APPROVE', changes: 'REQUEST_CHANGES', comment: 'COMMENT' }[action]
@@ -3501,7 +3641,7 @@ async function reviewAct(it) {
   }
   const post = async (p, fields = {}) => {
     if (via === 'git') return forgeApi(w, 'POST', `/${p}`, { body: fields })
-    const r = await runProc('glab', ['api', '--hostname', w.host, '-X', 'POST', ...Object.entries(fields).flatMap(([k, v]) => ['-f', `${k}=${v}`]), p], { timeout: 60_000 })
+    const r = await forgeCli(w.host, 'glab', ['api', '--hostname', w.host, '-X', 'POST', ...Object.entries(fields).flatMap(([k, v]) => ['-f', `${k}=${v}`]), p], { timeout: 60_000 })
     if (r.code !== 0) throw Object.assign(cliFail(r, `could not post to ${p}`), { status: /404|not found/i.test(r.stderr + r.stdout) ? 404 : undefined })
     return jsonOf(r)
   }
@@ -3622,26 +3762,62 @@ async function runLane(lane) {
 async function runMergeJob(job) {
   const set = (state, note) => (listShared.clear(), Object.assign(job, { state, note, at: Date.now() })) // each step changes the list
   const it = job.it
+  // Merge queue jobs are started by the person, never inside budget.background(), so BudgetError cannot reach here.
+  const waitUntil = (until) =>
+    new Promise((resolve) => {
+      let id = null
+      const finish = () => {
+        untrackTimer(id)
+        stopHooks.delete(finish)
+        resolve()
+      }
+      stopHooks.add(finish)
+      const tick = () => {
+        if (stopped || now() >= until) return finish()
+        const rem = until - now()
+        const step = process.env.GITX_QUEUE_POLL ? Math.min(rem, Math.max(10, +process.env.GITX_QUEUE_POLL)) : Math.min(rem, 1000)
+        id = trackTimeout(tick, Math.max(1, step))
+        if (!id) finish()
+      }
+      tick()
+    })
+  const waitHold = async (fn) => {
+    for (;;) {
+      try {
+        return await fn()
+      } catch (e) {
+        const until = e instanceof HoldError ? e.until : e?.resetAt && (e.status === 429 || e.status === 403) ? e.resetAt : 0
+        if (!until || stopped) throw e
+        set('waiting', `${e.host || it.host || 'Service'} asked to wait until ${new Date(until).toLocaleTimeString()}`)
+        await waitUntil(until)
+        if (stopped) throw e
+      }
+    }
+  }
   if (job.approve) {
-    set('approving', 'Approving')
-    await reviewAct({ ...it, action: 'approve' }).catch((e) => {
-      if (!/already|approved/i.test(e.message)) throw e
+    await waitHold(async () => {
+      set('approving', 'Approving')
+      await reviewAct({ ...it, action: 'approve' }).catch((e) => {
+        if (!/already|approved/i.test(e.message)) throw e
+      })
     })
   }
-  const { w, via } = await itemTarget(it)
-  const started = Date.now()
+  const { w, via } = await waitHold(() => itemTarget(it))
+  const started = now()
   let rebased = false
   let autoSet = false
   // GitLab and GitHub need a moment after each change (merge, rebase, approval) to say what is possible
-  while (Date.now() - started < 60 * 60_000) {
-    const d = await reviewDetail(it)
+  while (!stopped && now() - started < 60 * 60_000) {
+    const d = await waitHold(() => reviewDetail(it))
     if (d.state === 'merged') return set('merged', 'Merged')
     if (d.state !== 'open') throw new GitError(`It is ${d.state}`)
     const m = d.merge || {}
     const st = d.mergeable || ''
     if (m.ready) {
-      set('merging', 'Merging')
-      const r = await reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource } })
+      const r = await waitHold(() => {
+        set('merging', 'Merging')
+        return reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource } })
+      })
       if (r.state === 'merged') return set('merged', 'Merged')
     } else if (d.provider === 'bitbucket' && st === 'ci_still_running') {
       set('pipeline', 'Merges when the pipeline passes')
@@ -3649,14 +3825,17 @@ async function runMergeJob(job) {
       set('waiting', 'Waiting for ' + forgeName(d.provider) + ' to check it')
     } else if ((st === 'need_rebase' || st === 'behind') && !rebased) {
       // the target moved on (often: the one merged just before): bring the branch up to date
-      set('rebasing', d.provider === 'github' ? 'Updating the branch' : 'Rebasing onto the target')
-      if (w.kind === 'github') await forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/update-branch`, {})
-      else await forgeCall(w, via, 'PUT', `/${w.mr}/rebase`, {})
+      await waitHold(() => {
+        set('rebasing', d.provider === 'github' ? 'Updating the branch' : 'Rebasing onto the target')
+        return w.kind === 'github'
+          ? forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/update-branch`, {})
+          : forgeCall(w, via, 'PUT', `/${w.mr}/rebase`, {})
+      })
       rebased = true
     } else if (m.canAuto || m.autoSet || (rebased && ['ci_still_running', 'ci_must_pass'].includes(st))) {
       // only the pipeline is in the way: GitLab merges it when it passes; the next one waits for that
       if (!m.autoSet && !autoSet) {
-        await reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource, auto: true } }).catch(() => null)
+        await waitHold(() => reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource, auto: true } })).catch(() => null)
         autoSet = true
       }
       set('pipeline', 'Merges when the pipeline passes')
@@ -3829,8 +4008,8 @@ async function reviewMaterial(it) {
   if (w.kind === 'github') {
     if (via === 'cli') {
       const [view, diff] = await Promise.all([
-        runProc('gh', ['pr', 'view', it.url, '--json', 'title,body,baseRefName,headRefName,headRefOid'], { timeout: 60_000 }),
-        runProc('gh', ['pr', 'diff', it.url], { timeout: 90_000 })
+        forgeCli(w.host, 'gh', ['pr', 'view', it.url, '--json', 'title,body,baseRefName,headRefName,headRefOid'], { timeout: 60_000 }),
+        forgeCli(w.host, 'gh', ['pr', 'diff', it.url], { timeout: 90_000 })
       ])
       if (diff.code !== 0) throw new GitError(diff.stderr.trim() || 'gh could not read the diff')
       const v = jsonOf(view) || {}
@@ -4105,8 +4284,8 @@ async function githubCommitCi(w, via, sha, cwd) {
   const base = `repos/${w.path}/commits/${sha}`
   if (via === 'cli') {
     const [runs, st] = await Promise.all([
-      runProc('gh', ['api', '--hostname', w.host, `${base}/check-runs`, '--jq', '[.check_runs[] | (.conclusion // .status)]'], { timeout: 30_000 }),
-      runProc('gh', ['api', '--hostname', w.host, `${base}/status`, '--jq', '[.statuses[].state]'], { timeout: 30_000 })
+      forgeCli(w.host, 'gh', ['api', '--hostname', w.host, `${base}/check-runs`, '--jq', '[.check_runs[] | (.conclusion // .status)]'], { timeout: 30_000 }),
+      forgeCli(w.host, 'gh', ['api', '--hostname', w.host, `${base}/status`, '--jq', '[.statuses[].state]'], { timeout: 30_000 })
     ])
     if (runs.code !== 0 && st.code !== 0) return undefined
     return rollup([...(jsonOf(runs) || []), ...(jsonOf(st) || [])])
@@ -4151,7 +4330,7 @@ function reviewCi(it, ttl = 60_000) {
     }
     if (w.kind === 'github') {
       if (via === 'cli') {
-        const r = await runProc('gh', ['pr', 'view', it.url, '--json', 'statusCheckRollup', '--jq', '[.statusCheckRollup[] | (.conclusion // .state // .status)]'], { timeout: 30_000 })
+        const r = await forgeCli(w.host, 'gh', ['pr', 'view', it.url, '--json', 'statusCheckRollup', '--jq', '[.statusCheckRollup[] | (.conclusion // .state // .status)]'], { timeout: 30_000 })
         return r.code === 0 ? rollup(jsonOf(r) || []) : null
       }
       const pr = await forgeApi(w, 'GET', `/repos/${w.path}/pulls/${w.number}`)
@@ -4181,7 +4360,7 @@ async function reviewLineComment(it, { path: file, line, side, body }) {
     const p = `repos/${w.path}/pulls/${w.number}/comments`
     if (via === 'git') await forgeApi(w, 'POST', '/' + p, { body: fields })
     else {
-      const r = await runProc('gh', ['api', '--hostname', w.host, p, '-f', `body=${text}`, '-f', `commit_id=${mat.headSha}`, '-f', `path=${f}`, '-F', `line=${+line}`, '-f', `side=${fields.side}`], { timeout: 60_000 })
+      const r = await forgeCli(w.host, 'gh', ['api', '--hostname', w.host, p, '-f', `body=${text}`, '-f', `commit_id=${mat.headSha}`, '-f', `path=${f}`, '-F', `line=${+line}`, '-f', `side=${fields.side}`], { timeout: 60_000 })
       if (r.code !== 0) throw cliFail(r, 'could not post the comment')
     }
     return { ok: true }
@@ -4193,7 +4372,7 @@ async function reviewLineComment(it, { path: file, line, side, body }) {
   if (via === 'git') await forgeApi(w, 'POST', '/' + p, { body: { body: text, position } })
   else {
     const args = ['api', '--hostname', w.host, '-X', 'POST', p, '-f', `body=${text}`, ...Object.entries(position).flatMap(([k, v]) => [typeof v === 'number' ? '-F' : '-f', `position[${k}]=${v}`])]
-    const r = await runProc('glab', args, { timeout: 60_000 })
+    const r = await forgeCli(w.host, 'glab', args, { timeout: 60_000 })
     if (r.code !== 0) throw cliFail(r, 'could not post the comment')
   }
   return { ok: true }
@@ -4833,7 +5012,84 @@ function unwrapRequest(input) {
   return { host: host ?? null, input: out }
 }
 
+let nowFn = () => Date.now()
+const now = () => nowFn()
+let budget = createBudget({ now })
+let ready = Promise.resolve()
+let stopped = false
+const activeTimers = new Set()
+const activePolls = new Set()
+const stopHooks = new Set()
+
+function trackTimeout(fn, ms) {
+  if (stopped) return null
+  let id
+  id = setTimeout(() => {
+    activeTimers.delete(id)
+    if (!stopped) fn()
+  }, ms)
+  activeTimers.add(id)
+  return id
+}
+
+function trackInterval(fn, ms) {
+  if (stopped) return null
+  const id = setInterval(() => {
+    if (!stopped) fn()
+  }, ms)
+  activeTimers.add(id)
+  return id
+}
+
+function untrackTimer(id) {
+  if (!id) return
+  clearTimeout(id)
+  clearInterval(id)
+  activeTimers.delete(id)
+}
+
+function trackPoll(p) {
+  activePolls.add(p)
+  p.finally(() => activePolls.delete(p))
+  return p
+}
+
+export const _test = Object.freeze({
+  get ready() {
+    return ready
+  },
+  async stop() {
+    stopped = true
+    for (const id of activeTimers) {
+      clearTimeout(id)
+      clearInterval(id)
+    }
+    activeTimers.clear()
+    await Promise.allSettled([...activePolls])
+    for (const fn of [...stopHooks]) {
+      try {
+        await fn()
+      } catch {}
+    }
+    stopHooks.clear()
+  },
+  onStop(fn) {
+    if (typeof fn === 'function') stopHooks.add(fn)
+  },
+  setNow(fn) {
+    nowFn = typeof fn === 'function' ? fn : () => Date.now()
+  },
+  now
+})
+
 export default function activate(orca) {
+  stopped = false
+  for (const id of activeTimers) {
+    clearTimeout(id)
+    clearInterval(id)
+  }
+  activeTimers.clear()
+  ready = Promise.resolve()
   // Orca accepts only plain JSON answers: a field left undefined (or NaN) made it refuse the whole reply
   // ("answered with a non-JSON value"). Every handler's answer is made plain JSON on the way out.
   const handle = orca.panels.handle.bind(orca.panels)
@@ -4881,6 +5137,7 @@ export default function activate(orca) {
       ...orca.panels,
       handle: (name, fn) =>
         handle(name, async (raw) => {
+          await ready
           // a request about repositories on several machines (Repo Overview) runs each one where it is
           const { host, input } = MANY_HOSTS.has(name) ? { host: null, input: raw } : unwrapRequest(raw)
           const r = await onHost(host, () => fn(input))
@@ -4896,6 +5153,10 @@ export default function activate(orca) {
     }
   }
   ORCA = orca
+  const onHoldChange = () => {}
+  budget = createBudget({ now, storageGet, storageSet, log: (m) => orca.log(m), onHoldChange })
+  _test.onStop(() => budget.stop())
+  ready = budget.load()
   orca.panels.handle('git', async (input) => {
     const { op, repo } = input || {}
     const args = input?.args || {}
@@ -5034,14 +5295,17 @@ Click to open Git Control`
   let barDelay = 4000
   let barTimer = null
   const scheduleBar = () => {
-    clearTimeout(barTimer)
-    barTimer = setTimeout(async () => {
-      const changed = await updateStatusBar().catch(() => false)
+    untrackTimer(barTimer)
+    if (stopped) return
+    barTimer = trackTimeout(async () => {
+      await ready
+      if (stopped) return
+      const changed = await trackPoll(updateStatusBar().catch(() => false))
       barDelay = changed ? 4000 : Math.min(15_000, Math.round(barDelay * 1.5))
       scheduleBar()
     }, barDelay)
   }
-  updateStatusBar()
+  trackPoll(ready.then(() => (stopped ? false : updateStatusBar().catch(() => false))))
   scheduleBar()
 
   // Orca keeps editor tabs per workspace, so the Git Control tab cannot follow the person from one
@@ -5184,65 +5448,69 @@ Click to open Git Control`
   }
   let reviewsBusy = false
   async function pollReviews() {
+    await ready
     if (reviewsBusy || !orca.host.has('statusBar.update')) return
     reviewsBusy = true
-    try {
-      const { items, providers } = await reviewsList(orca)
-      if (!providers.some((p) => p.signedIn)) return orca.host.call('statusBar.update', { id: 'reviews', visible: false }).catch(() => {})
-      // waiting for me: asked of me or assigned, not mine, not approved by me yet (as the panel counts it)
-      const waiting = items.filter((i) => i.state === 'open' && (i.roles.includes('review') || i.roles.includes('assigned')) && !(i.me && i.author === i.me) && !i.roles.includes('mine') && !i.myApproved)
-      const openNow = items.filter((i) => i.state === 'open') // everything the Open tab lists (Everyone)
-      const line = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}: ${i.title}`
-      await orca.host.call('statusBar.update', {
-        id: 'reviews',
-        // always there once signed in: how many are open (the Open tab's count), and how many of them
-        // wait for you when some do; a click opens MR / PR
-        visible: true,
-        text: `MR/PR ${openNow.length}${waiting.length ? ` · ${waiting.length} for you` : ''}`,
-        tone: waiting.length ? 'accent' : 'neutral',
-        // Orca takes at most 256 characters here: the lines that fit, then how many more
-        tooltip: barTip([...(waiting.length ? [`${waiting.length} waiting for you:`, ...waiting.map(line)] : ['Nothing waits for you']), `${openNow.length} open:`, ...openNow.filter((i) => !waiting.includes(i)).map(line)], 'Click to open MR / PR')
-      }).catch((e) => {
-        orca.log(`status bar: ${e.message}`)
-        // Orca refuses while it (re)starts the plugin: try again in a few seconds, not at the next poll
-        if (/consent|not enabled/i.test(e.message)) setTimeout(pollReviews, 10_000)
-      })
-      const urls = new Set(waiting.map((i) => i.url))
-      // Notifications (desktop and Orca's phone app), all from this same list, no extra requests:
-      // asked of me / assigned, a new MR in a repo open in Orca, a pipeline that just finished on one
-      // that is mine or asked of me, and mine merged. The first poll only learns what is there.
-      const ref = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}`
-      const mineOrMe = (i) => i.roles.includes('mine') || (i.me && i.author === i.me) || i.roles.includes('review') || i.roles.includes('assigned')
-      const t = Date.now()
-      const now = new Map(items.map((i) => [i.url, { state: i.state, ci: i.ci || null, seen: t }]))
-      const notify = await notifySetting()
-      if (knownReviews && knownStates && notify !== 'off' && orca.host.has('notifications.show')) {
-        const out = []
-        for (const i of waiting.filter((x) => !knownReviews.has(x.url))) out.push({ title: i.roles.includes('review') ? 'Review requested' : 'Assigned to you', body: `${ref(i)}: ${i.title}` })
-        for (const i of items) {
-          const was = knownStates.get(i.url)
-          const mine = i.roles.includes('mine') || (i.me && i.author === i.me)
-          // someone else's new one only with "all": a repository open in Orca may be an upstream project
-          if (notify === 'all' && !was && i.state === 'open' && i.inOrca && !mine && !urls.has(i.url)) out.push({ title: `New merge request · ${i.repo.split('/').pop()}`, body: `${ref(i)}: ${i.title} (${i.author})` })
-          if (was && ['running', 'pending'].includes(was.ci) && ['passed', 'failed'].includes(i.ci) && mineOrMe(i)) out.push({ title: i.ci === 'failed' ? 'Pipeline failed' : 'Pipeline passed', body: `${ref(i)}: ${i.title}` })
-          if (was?.state === 'open' && i.state === 'merged' && mine) out.push({ title: 'Merged', body: `${ref(i)}: ${i.title}` })
+    const run = (async () => {
+      try {
+        const { items, providers } = await reviewsList(orca)
+        if (!providers.some((p) => p.signedIn)) return orca.host.call('statusBar.update', { id: 'reviews', visible: false }).catch(() => {})
+        // waiting for me: asked of me or assigned, not mine, not approved by me yet (as the panel counts it)
+        const waiting = items.filter((i) => i.state === 'open' && (i.roles.includes('review') || i.roles.includes('assigned')) && !(i.me && i.author === i.me) && !i.roles.includes('mine') && !i.myApproved)
+        const openNow = items.filter((i) => i.state === 'open') // everything the Open tab lists (Everyone)
+        const line = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}: ${i.title}`
+        await orca.host.call('statusBar.update', {
+          id: 'reviews',
+          // always there once signed in: how many are open (the Open tab's count), and how many of them
+          // wait for you when some do; a click opens MR / PR
+          visible: true,
+          text: `MR/PR ${openNow.length}${waiting.length ? ` · ${waiting.length} for you` : ''}`,
+          tone: waiting.length ? 'accent' : 'neutral',
+          // Orca takes at most 256 characters here: the lines that fit, then how many more
+          tooltip: barTip([...(waiting.length ? [`${waiting.length} waiting for you:`, ...waiting.map(line)] : ['Nothing waits for you']), `${openNow.length} open:`, ...openNow.filter((i) => !waiting.includes(i)).map(line)], 'Click to open MR / PR')
+        }).catch((e) => {
+          orca.log(`status bar: ${e.message}`)
+          // Orca refuses while it (re)starts the plugin: try again in a few seconds, not at the next poll
+          if (/consent|not enabled/i.test(e.message) && !stopped) trackTimeout(() => budget.background(pollReviews), 10_000)
+        })
+        const urls = new Set(waiting.map((i) => i.url))
+        // Notifications (desktop and Orca's phone app), all from this same list, no extra requests:
+        // asked of me / assigned, a new MR in a repo open in Orca, a pipeline that just finished on one
+        // that is mine or asked of me, and mine merged. The first poll only learns what is there.
+        const ref = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}`
+        const mineOrMe = (i) => i.roles.includes('mine') || (i.me && i.author === i.me) || i.roles.includes('review') || i.roles.includes('assigned')
+        const t = Date.now()
+        const now = new Map(items.map((i) => [i.url, { state: i.state, ci: i.ci || null, seen: t }]))
+        const notify = await notifySetting()
+        if (knownReviews && knownStates && notify !== 'off' && orca.host.has('notifications.show')) {
+          const out = []
+          for (const i of waiting.filter((x) => !knownReviews.has(x.url))) out.push({ title: i.roles.includes('review') ? 'Review requested' : 'Assigned to you', body: `${ref(i)}: ${i.title}` })
+          for (const i of items) {
+            const was = knownStates.get(i.url)
+            const mine = i.roles.includes('mine') || (i.me && i.author === i.me)
+            // someone else's new one only with "all": a repository open in Orca may be an upstream project
+            if (notify === 'all' && !was && i.state === 'open' && i.inOrca && !mine && !urls.has(i.url)) out.push({ title: `New merge request · ${i.repo.split('/').pop()}`, body: `${ref(i)}: ${i.title} (${i.author})` })
+            if (was && ['running', 'pending'].includes(was.ci) && ['passed', 'failed'].includes(i.ci) && mineOrMe(i)) out.push({ title: i.ci === 'failed' ? 'Pipeline failed' : 'Pipeline passed', body: `${ref(i)}: ${i.title}` })
+            if (was?.state === 'open' && i.state === 'merged' && mine) out.push({ title: 'Merged', body: `${ref(i)}: ${i.title}` })
+          }
+          for (const n of out.slice(0, 5)) await orca.host.call('notifications.show', n).catch(() => {})
         }
-        for (const n of out.slice(0, 5)) await orca.host.call('notifications.show', n).catch(() => {})
+        // what this poll saw, on top of what earlier polls saw and this one did not (see FORGET_AFTER)
+        const keep = (m) => [...(m || [])].filter(([u, at]) => !now.has(u) && t - (at.seen ?? at) < FORGET_AFTER)
+        knownReviews = new Map([...keep(knownReviews), ...waiting.map((i) => [i.url, t])])
+        knownStates = new Map([...keep(knownStates), ...now])
+      } catch (e) {
+        orca.log(`reviews poll: ${e.message}`)
+      } finally {
+        reviewsBusy = false
       }
-      // what this poll saw, on top of what earlier polls saw and this one did not (see FORGET_AFTER)
-      const keep = (m) => [...(m || [])].filter(([u, at]) => !now.has(u) && t - (at.seen ?? at) < FORGET_AFTER)
-      knownReviews = new Map([...keep(knownReviews), ...waiting.map((i) => [i.url, t])])
-      knownStates = new Map([...keep(knownStates), ...now])
-    } catch (e) {
-      orca.log(`reviews poll: ${e.message}`)
-    } finally {
-      reviewsBusy = false
-    }
+    })()
+    return trackPoll(run)
   }
   // every 3 minutes (tests: GITX_REVIEWS_POLL ms, starting at once)
   const pollEvery = +process.env.GITX_REVIEWS_POLL || 3 * 60_000
-  setTimeout(pollReviews, process.env.GITX_REVIEWS_POLL ? 50 : 15_000)
-  setInterval(pollReviews, pollEvery)
+  trackTimeout(() => budget.background(pollReviews), process.env.GITX_REVIEWS_POLL ? 50 : 15_000)
+  trackInterval(() => budget.background(pollReviews), pollEvery)
   // the status bar's ↻ beside MR/PR: ask GitHub and GitLab now, not at the next poll
   orca.commands.register('checkReviews', async () => {
     listShared.clear()
@@ -5251,11 +5519,11 @@ Click to open Git Control`
     let f = 0
     const spin = () => orca.host.has('statusBar.update') && orca.host.call('statusBar.update', { id: 'reviews-check', text: `${frames[f++ % frames.length]} Checking`, tooltip: 'Checking merge and pull requests…', tone: 'accent' }).catch(() => {})
     spin()
-    const spinner = setInterval(spin, 120)
+    const spinner = trackInterval(spin, 120)
     try {
       await pollReviews()
     } finally {
-      clearInterval(spinner)
+      untrackTimer(spinner)
     }
     orca.host.has('statusBar.update') && (await orca.host.call('statusBar.update', { id: 'reviews-check', text: '', tooltip: `Checked at ${new Date().toLocaleTimeString()}. Click to check again`, tone: 'neutral' }).catch(() => {}))
     orca.panels.post?.('reviews.changed', {})
@@ -5272,35 +5540,39 @@ Click to open Git Control`
   // changes, commits to push or pull; a click opens Repos overview. Hidden with a single repo.
   let reposBusy = false
   async function pollRepos() {
+    await ready
     if (reposBusy || !orca.host.has('statusBar.update')) return
     reposBusy = true
-    try {
-      let scan = ''
+    const run = (async () => {
       try {
-        scan = (await orca.host.call('settings.get', {})).settings.scanFolders || ''
-      } catch {}
-      // in the background: no ssh to the servers' found projects every two minutes
-      const { repos } = await reposOverview(await listWorkspaces(orca).catch(() => []), scan, { servers: false })
-      const ok = repos.filter((r) => !r.error)
-      const busy = ok.filter((r) => r.changes || r.ahead || r.behind || r.conflicts || r.state)
-      const bad = ok.some((r) => r.conflicts || r.state)
-      const line = (r) => `${r.name} (${r.branch || 'detached'})${r.ahead ? ` ↑${r.ahead}` : ''}${r.behind ? ` ↓${r.behind}` : ''}${r.conflicts ? ` · ${r.conflicts} conflicts` : r.changes ? ` · ${r.changes} changed` : ''}`
-      await orca.host.call('statusBar.update', {
-        id: 'repos',
-        // always there: a click opens Repo Overview; how many repos need you when some do
-        visible: ok.length > 0,
-        text: busy.length ? `Overview ${busy.length}/${ok.length}` : 'Overview',
-        tone: bad ? 'warning' : busy.length ? 'accent' : 'neutral',
-        tooltip: barTip(busy.length ? [`${busy.length} of ${ok.length} repos need you:`, ...busy.map(line)] : [`${ok.length} repos, every one clean and up to date`], 'Click to open Repo Overview')
-      }).catch(() => {})
-    } catch (e) {
-      orca.log(`repos poll: ${e.message}`)
-    } finally {
-      reposBusy = false
-    }
+        let scan = ''
+        try {
+          scan = (await orca.host.call('settings.get', {})).settings.scanFolders || ''
+        } catch {}
+        // in the background: no ssh to the servers' found projects every two minutes
+        const { repos } = await reposOverview(await listWorkspaces(orca).catch(() => []), scan, { servers: false })
+        const ok = repos.filter((r) => !r.error)
+        const busy = ok.filter((r) => r.changes || r.ahead || r.behind || r.conflicts || r.state)
+        const bad = ok.some((r) => r.conflicts || r.state)
+        const line = (r) => `${r.name} (${r.branch || 'detached'})${r.ahead ? ` ↑${r.ahead}` : ''}${r.behind ? ` ↓${r.behind}` : ''}${r.conflicts ? ` · ${r.conflicts} conflicts` : r.changes ? ` · ${r.changes} changed` : ''}`
+        await orca.host.call('statusBar.update', {
+          id: 'repos',
+          // always there: a click opens Repo Overview; how many repos need you when some do
+          visible: ok.length > 0,
+          text: busy.length ? `Overview ${busy.length}/${ok.length}` : 'Overview',
+          tone: bad ? 'warning' : busy.length ? 'accent' : 'neutral',
+          tooltip: barTip(busy.length ? [`${busy.length} of ${ok.length} repos need you:`, ...busy.map(line)] : [`${ok.length} repos, every one clean and up to date`], 'Click to open Repo Overview')
+        }).catch(() => {})
+      } catch (e) {
+        orca.log(`repos poll: ${e.message}`)
+      } finally {
+        reposBusy = false
+      }
+    })()
+    return trackPoll(run)
   }
-  setTimeout(pollRepos, 5_000)
-  setInterval(pollRepos, 2 * 60_000)
+  trackTimeout(() => budget.background(pollRepos), 5_000)
+  trackInterval(() => budget.background(pollRepos), 2 * 60_000)
   orca.commands.register('openRepos', async () => {
     pendingUi = { overview: true }
     orca.panels.post?.('ui.show', { overview: true })
@@ -5358,4 +5630,5 @@ Click to open Git Control`
       return { opened: false } // e.g. workspace:write not granted on this Orca version
     }
   })
+  return ready
 }

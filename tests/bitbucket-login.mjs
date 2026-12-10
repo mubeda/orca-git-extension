@@ -17,6 +17,7 @@ fs.writeFileSync(cfg, `[credential]\n\thelper = "!f() { : manager; if [ \\"$1\\"
 process.env.GIT_CONFIG_GLOBAL = cfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_TERMINAL_PROMPT = '0'
+process.env.GITX_CACHE = 'off'
 
 let fails = 0
 const ok = (cond, name, extra = '') => {

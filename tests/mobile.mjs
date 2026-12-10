@@ -22,6 +22,7 @@ process.env.GIT_CONFIG_NOSYSTEM = '1' // nor the machine's system config
 // Hide gh/glab: the test must never reach the person's real GitHub/GitLab accounts.
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 let browser = null
 const results = []
 try {

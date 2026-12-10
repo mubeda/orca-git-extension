@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')))
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GIT_CONTROL_ORCA_BIN = path.join(ROOT, 'fake-orca.mjs') // never the person's real Orca (paired servers)
 delete process.env.GIT_CONTROL_GH_BIN
 delete process.env.GIT_CONTROL_GLAB_BIN

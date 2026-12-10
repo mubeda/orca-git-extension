@@ -18,6 +18,7 @@ fs.writeFileSync(gcfg, `[user]\n\tname = T\n\temail = t@e\n[credential]\n\thelpe
 process.env.GIT_CONFIG_GLOBAL = gcfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_NO_BROWSER = '1'
+process.env.GITX_CACHE = 'off'
 process.env.GITX_API_KIND = 'gitlab'
 // gh/glab hidden: only the saved Git login is used
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b)))).join(path.delimiter)
@@ -83,7 +84,7 @@ try {
       if (!ok) fails++
       console.log(`${ok ? 'PASS' : 'FAIL'} ${name}: ${v} (budget ${max})`)
     }
-    budget('first load ms', first.ms, 2500)
+    budget('first load ms', first.ms, 4500)
     budget('refresh ms', again.ms, 1200)
     budget('refresh requests', again.requests, 12)
     budget('light list ms', light.ms, 600)

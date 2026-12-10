@@ -192,6 +192,7 @@ writeFileSync(GLOBAL_CFG, `[user]\n\tname = Tester\n\temail = t@e2e.test\n[init]
 process.env.GIT_CONFIG_GLOBAL = GLOBAL_CFG
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_TERMINAL_PROMPT = '0'
+process.env.GITX_CACHE_DIR = path.join(root, 'cache')
 // gh and glab out of PATH: never the person's real accounts
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
 const repo = path.join(root, 'app')
