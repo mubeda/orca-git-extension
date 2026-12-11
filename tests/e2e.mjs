@@ -27,6 +27,7 @@ process.env.GIT_CONTROL_ORCA_BIN = fileURLToPath(new URL('./fake-orca.mjs', impo
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
 process.env.GITX_NO_BROWSER = '1' // the merge request step must not open a real browser
 process.env.GITX_CACHE = 'off'
+delete process.env.GITX_CACHE_DIR
 let browser = null
 const results = []
 try {

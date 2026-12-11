@@ -23,6 +23,7 @@ process.env.GIT_CONTROL_ORCA_BIN = fileURLToPath(new URL('./fake-orca.mjs', impo
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
 process.env.GITX_NO_BROWSER = '1'
 process.env.GITX_CACHE = 'off'
+delete process.env.GITX_CACHE_DIR
 let browser = null
 const results = []
 try {
@@ -52,6 +53,9 @@ try {
   let focusedRepo = repo
   let slowStatus = 0
   let slowReviews = 0
+  let reviewsOverride = null
+  let pipelinesOverride = null
+  let pipeWatchOverride = null
   let rewrite = null // { from, to }: requests naming the locator `from` run on the local repository `to`, except the ones recorded as sent
   const RAW = new Set(['reviews.detail', 'reviews.act', 'reviews.queue'])
 
@@ -92,7 +96,21 @@ try {
   }
   await page.exposeFunction('__orcaRequest', async (name, input) => {
     try {
-      if (name === 'reviews.list') return (slowReviews && (await new Promise((res) => setTimeout(res, slowReviews))), { out: fakeReviews })
+      if (name === 'reviews.list') {
+        if (reviewsOverride) {
+          const out = typeof reviewsOverride === 'function' ? await reviewsOverride(input) : reviewsOverride
+          return { out }
+        }
+        return (slowReviews && (await new Promise((res) => setTimeout(res, slowReviews))), { out: fakeReviews })
+      }
+      if (name === 'git' && input?.op === 'pipelines' && pipelinesOverride) {
+        const out = typeof pipelinesOverride === 'function' ? await pipelinesOverride(input) : pipelinesOverride
+        return { out }
+      }
+      if (name === 'pipelines.watch' && pipeWatchOverride) {
+        const out = typeof pipeWatchOverride === 'function' ? await pipeWatchOverride(input) : pipeWatchOverride
+        return { out }
+      }
       if (slowStatus && name === 'git' && input?.op === 'status') await new Promise((res) => setTimeout(res, slowStatus))
       if (rewrite && !RAW.has(name)) input = Object.fromEntries(Object.entries(input || {}).map(([k, v]) => [k, v === rewrite.from ? rewrite.to : v]))
       return { out: await handlers[name](input) }
@@ -102,6 +120,22 @@ try {
   })
   await page.evaluateOnNewDocument(() => {
     document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
+    const nativeSI = window.setInterval.bind(window)
+    const nativeCI = window.clearInterval.bind(window)
+    window.__allIntervals = []
+    window.setInterval = (fn, ms, ...a) => {
+      const id = nativeSI(fn, ms, ...a)
+      if (typeof fn === 'function') window.__allIntervals.push({ id, fn: () => fn(...a), ms: Number(ms) || 0, cleared: false })
+      return id
+    }
+    window.clearInterval = (id) => {
+      for (const it of window.__allIntervals) if (it.id === id) it.cleared = true
+      return nativeCI(id)
+    }
+    const listeners = new Map()
+    window.__post = (name, data) => {
+      for (const fn of listeners.get(name) || []) fn(data)
+    }
     window.orca = Object.freeze({
       api: { major: 1, minor: 3 },
       locale: 'en',
@@ -110,6 +144,11 @@ try {
           const r = await window.__orcaRequest(name, input ?? null)
           if (r.error) throw new Error(r.error)
           return r.out
+        },
+        on: (name, fn) => {
+          if (!listeners.has(name)) listeners.set(name, new Set())
+          listeners.get(name).add(fn)
+          return { dispose: () => listeners.get(name)?.delete(fn) }
         }
       },
       host: { has: () => false, call: async () => ({}) },
@@ -1060,6 +1099,1371 @@ try {
     slowReviews = 0
     await closeSheets()
   })
+
+  // ---------- MR / PR tab on the worker's cached answer (Task 6.1) ----------
+  const rvItem = (n, over = {}) => ({
+    provider: 'gitlab',
+    host: 'gitlab.test',
+    url: `https://gitlab.test/team/app/-/merge_requests/${n}`,
+    number: n,
+    projectId: 1,
+    title: `Review item ${n}`,
+    repo: 'team/app',
+    author: 'dev',
+    source: `feat-${n}`,
+    target: 'main',
+    updated: Math.floor(Date.now() / 1000) - 60,
+    roles: ['review'],
+    ci: 'passed',
+    ...over
+  })
+  const rvAnswer = (items, over = {}) => ({
+    items,
+    providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true }],
+    errors: [],
+    repoPath: null,
+    repoHost: null,
+    cache: { at: Date.now() - 60_000, interval: 180000, failed: false, fromCache: true },
+    holds: [],
+    ...over
+  })
+  const clickTab = (label) => page.evaluate((l) => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes(l))?.click(), label)
+  const twoFrames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+  await step('reviews: cached answer is drawn', async () => {
+    const items12 = Array.from({ length: 12 }, (_, i) => rvItem(i + 1))
+    reviewsOverride = () => rvAnswer(items12, { cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true } })
+    await page.evaluate(() => localStorage.clear())
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded')
+    const out = await page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          let sawSkeleton = false
+          const main = document.querySelector('#main')
+          const check = () => {
+            if (main.querySelector('.skeleton-list')) sawSkeleton = true
+            const rows = document.querySelectorAll('.review-row').length
+            const badge = document.querySelector('.badge.tb-reviews')?.textContent.trim()
+            if (rows === 12 && badge === '12') {
+              obs.disconnect()
+              clearTimeout(timer)
+              resolve({ elapsed: performance.now() - t0, sawSkeleton, rows, badge })
+            }
+          }
+          const obs = new MutationObserver(check)
+          obs.observe(document.body, { childList: true, subtree: true, characterData: true })
+          const timer = setTimeout(() => {
+            obs.disconnect()
+            reject(new Error(`timed out: rows=${document.querySelectorAll('.review-row').length} badge=${document.querySelector('.badge.tb-reviews')?.textContent}`))
+          }, 3000)
+          const t0 = performance.now()
+          ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('MR / PR')).click()
+          check()
+        })
+    )
+    if (out.sawSkeleton) throw new Error('loading state was shown before cached rows')
+    if (out.elapsed > 300) throw new Error(`took ${Math.round(out.elapsed)}ms (> 300ms)`)
+  })
+
+  await step('reviews: nothing cached', async () => {
+    let asked = 0
+    reviewsOverride = async () => {
+      asked++
+      await sleep(1000)
+      return rvAnswer([rvItem(101, { title: 'Fresh worker row' })], { cache: { at: Date.now(), interval: 180000, failed: false, fromCache: false } })
+    }
+    await page.evaluate((r) => {
+      localStorage.setItem('gitx.tab', JSON.stringify('reviews'))
+      localStorage.setItem(
+        'gitx.reviewsCache',
+        JSON.stringify({
+          repo: r,
+          at: Date.now(),
+          items: [{ provider: 'gitlab', host: 'gitlab.test', url: 'https://gitlab.test/p/q/-/merge_requests/999', number: 999, title: 'STALE LOCALSTORAGE ROW', repo: 'p/q', author: 'old', updated: Date.now() / 1000, roles: ['review'] }],
+          providers: [],
+          errors: []
+        })
+      )
+    }, repo)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    let sawStale = false
+    await until(
+      async () => {
+        const s = await page.evaluate(() => ({
+          stale: document.body.textContent.includes('STALE LOCALSTORAGE ROW'),
+          skel: !!document.querySelector('#main .skeleton-list')
+        }))
+        if (s.stale) return (sawStale = true)
+        return s.skel
+      },
+      'loading state while uncached'
+    )
+    if (sawStale) throw new Error('planted localStorage row was drawn')
+    const during = await page.evaluate(() => ({
+      key: localStorage.getItem('gitx.reviewsCache'),
+      stale: document.body.textContent.includes('STALE LOCALSTORAGE ROW'),
+      rows: document.querySelectorAll('.review-row').length
+    }))
+    if (during.stale || during.rows > 0) throw new Error('rows appeared before answer: ' + JSON.stringify(during))
+    if (during.key !== null) throw new Error('gitx.reviewsCache was not removed on load')
+    await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Fresh worker row')).catch(() => false), 'worker row arrived')
+    if (await page.$('#main .skeleton-list')) throw new Error('loading state remained after answer')
+    if (await page.evaluate(() => localStorage.getItem('gitx.reviewsCache') !== null)) throw new Error('gitx.reviewsCache was written back')
+    if (asked < 1) throw new Error('reviews.list was not asked')
+  })
+
+  await step('reviews: failed refresh', async () => {
+    reviewsOverride = () => rvAnswer([rvItem(1)], { cache: { at: Date.now() - 10 * 60_000, interval: 180000, failed: true, fromCache: true } })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => !!e.querySelector('[role="status"]') && e.textContent.includes('10m')).catch(() => false), 'status shows 10m')
+  })
+
+  await step('reviews: current data', async () => {
+    reviewsOverride = () => rvAnswer([rvItem(2)], { cache: { at: Date.now() - 60_000, interval: 180000, failed: false, fromCache: true } })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Review item 2')).catch(() => false), 'item 2 drawn')
+    const statusText = await page.evaluate(() => document.querySelector('[data-rv-status]')?.textContent.trim() || '')
+    if (statusText) throw new Error('expected empty status, got: ' + statusText)
+    if (await page.$('.rv-updated')) throw new Error('.rv-updated element still present')
+  })
+
+  await step('reviews: old without failure', async () => {
+    reviewsOverride = () => rvAnswer([rvItem(3)], { cache: { at: Date.now() - 7 * 60_000, interval: 180000, failed: false, fromCache: true } })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('7m')).catch(() => false), 'status shows 7m')
+  })
+
+  await step('reviews: hold notice', async () => {
+    let freshCalls = 0
+    reviewsOverride = (input) => {
+      if (input?.fresh) freshCalls++
+      return rvAnswer([rvItem(4)], {
+        cache: { at: Date.now() - 60_000, interval: 180000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 30_000, scope: 'host' }]
+      })
+    }
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('gitlab.test') && /\d{1,2}:\d{2}/.test(e.textContent)).catch(() => false), 'hold notice shown')
+    await page.evaluate(() => [...document.querySelectorAll('.reviews .history-bar button')].find((b) => b.textContent.includes('Refresh'))?.click())
+    await until(() => freshCalls >= 1, 'Refresh sent fresh: true')
+    await until(() => page.evaluate(() => ![...document.querySelectorAll('.reviews .history-bar button')].find((b) => b.textContent.includes('Refresh'))?.disabled), 'Refresh button enabled')
+    const txt = await page.$eval('[data-rv-status]', (e) => e.textContent)
+    if (!txt.includes('gitlab.test') || !/\d{1,2}:\d{2}/.test(txt)) throw new Error('hold notice lost after Refresh: ' + txt)
+  })
+
+  await step('reviews: action during a hold', async () => {
+    const savedAct = handlers['reviews.act']
+    const holdMsg = 'gitlab.test asked Git Control to wait. Requests resume at 10:30.'
+    handlers['reviews.act'] = async () => {
+      throw new Error(holdMsg)
+    }
+    try {
+      await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()))
+      await until(() => page.$('.review-row .rv-approve').then(Boolean), 'Approve button present')
+      await page.evaluate(() => document.querySelector('.review-row .rv-approve').click())
+      await until(() => page.$$eval('#toasts .toast', (ts, msg) => ts.some((t) => t.textContent.includes(msg)), holdMsg), 'hold message in toast')
+    } finally {
+      handlers['reviews.act'] = savedAct
+    }
+  })
+
+  await step('reviews: access revoked', async () => {
+    const ghItem = rvItem(11, { provider: 'github', host: 'github.test', url: 'https://github.test/team/app/pull/11', title: 'GitHub host item' })
+    const glItem = rvItem(10, { host: 'gitlab.test', title: 'GitLab host item' })
+    reviewsOverride = () =>
+      rvAnswer([glItem, ghItem], {
+        providers: [
+          { provider: 'gitlab', host: 'gitlab.test', signedIn: true },
+          { provider: 'github', host: 'github.test', signedIn: true }
+        ]
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$$eval('.review-row', (rs) => rs.length === 2 && rs.some((r) => r.textContent.includes('GitLab host item')) && rs.some((r) => r.textContent.includes('GitHub host item'))), 'both hosts drawn')
+    reviewsOverride = () =>
+      rvAnswer([ghItem], {
+        providers: [
+          { provider: 'gitlab', host: 'gitlab.test', signedIn: true },
+          { provider: 'github', host: 'github.test', signedIn: true }
+        ],
+        errors: ['gitlab.test: Sign-in error (HTTP 401)']
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$$eval('.reviews .banner', (bs) => bs.some((b) => b.textContent.includes('gitlab.test: Sign-in error (HTTP 401)'))), 'revoked error shown')
+    const rows = await page.$$eval('.review-row', (rs) => rs.map((r) => r.textContent))
+    if (rows.length !== 1 || !rows[0].includes('GitHub host item') || rows.some((t) => t.includes('GitLab host item'))) throw new Error('wrong rows after revoke: ' + JSON.stringify(rows))
+  })
+
+  await step('reviews: changed post', async () => {
+    const fixed = rvAnswer([rvItem(20, { title: 'Stable row' })])
+    reviewsOverride = () => fixed
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$$eval('.review-row', (rs) => rs.length === 1 && rs[0].textContent.includes('Stable row')), 'stable row drawn')
+    const calls = []
+    reviewsOverride = (input) => (calls.push(input), fixed)
+    await page.evaluate(() => {
+      window.__rvList = document.querySelector('.rv-list')
+      window.__rvFirst = document.querySelector('.review-row')
+      window.__rvMuts = 0
+      window.__rvObs = new MutationObserver((ms) => (window.__rvMuts += ms.length))
+      window.__rvObs.observe(window.__rvList, { childList: true, subtree: true, attributes: true, characterData: true })
+    })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => calls.length >= 1, 'reviews.list asked once')
+    await twoFrames()
+    const rvCheck = await page.evaluate(() => ({
+      muts: (window.__rvObs.disconnect(), window.__rvMuts),
+      connected: Boolean(window.__rvList?.isConnected && window.__rvFirst?.isConnected),
+      sameList: document.querySelector('.rv-list') === window.__rvList,
+      sameFirst: document.querySelector('.review-row') === window.__rvFirst
+    }))
+    if (calls.length !== 1) throw new Error(`expected 1 request, got ${calls.length}`)
+    if (calls[0]?.fresh) throw new Error('reviews.changed sent fresh: true')
+    if (!rvCheck.connected || !rvCheck.sameList || !rvCheck.sameFirst) throw new Error('identical answer replaced the reviews list node: ' + JSON.stringify(rvCheck))
+    if (rvCheck.muts !== 0) throw new Error(`identical answer caused ${rvCheck.muts} list mutations`)
+    // Changed items redraw
+    reviewsOverride = () => rvAnswer([rvItem(20), rvItem(21), rvItem(22)])
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$$eval('.review-row', (rs) => rs.length === 3), '3 rows after change')
+    // Another tab in front: badge still follows
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes tab')
+    calls.length = 0
+    reviewsOverride = (input) => (calls.push(input), rvAnswer([rvItem(30), rvItem(31), rvItem(32), rvItem(33), rvItem(34)]))
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '5').catch(() => false), 'badge updated to 5 while on Changes')
+    if (calls.length !== 1 || calls[0]?.fresh) throw new Error('bad background request: ' + JSON.stringify(calls))
+  })
+
+  await step('reviews: no fresh from timers', async () => {
+    await clickTab('MR / PR')
+    await until(() => page.$('.reviews .rv-list').then(Boolean), 'on MR / PR tab')
+    const calls = []
+    let settle = null
+    reviewsOverride = (input) => {
+      calls.push(input)
+      const out = rvAnswer([rvItem(40)], { cache: { at: Date.now() - 60_000, interval: 180000, failed: false, fromCache: true } })
+      settle?.()
+      return out
+    }
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => calls.length >= 1, 'synced once')
+    await twoFrames()
+    calls.length = 0
+    await page.evaluate(() => {
+      window.__savedDateNow = Date.now
+      window.__nowOffset = 0
+      Date.now = () => window.__savedDateNow() + window.__nowOffset
+    })
+    try {
+      for (let m = 1; m <= 10; m++) {
+        const before = calls.length
+        const waited = new Promise((r) => (settle = r))
+        await page.evaluate(() => {
+          window.__nowOffset += 60_000
+          window.__gitxTick()
+        })
+        if (calls.length > before) await waited
+        await twoFrames()
+      }
+    } finally {
+      settle = null
+      await page.evaluate(() => {
+        if (window.__savedDateNow) Date.now = window.__savedDateNow
+      })
+    }
+    if (calls.some((c) => c?.fresh)) throw new Error('timer sent fresh: ' + JSON.stringify(calls))
+    if (calls.length === 0 || calls.length > 4) throw new Error(`expected 1..4 requests in 10m, got ${calls.length}`)
+  })
+
+  await step('reviews: age moves without a redraw', async () => {
+    const tenMinAgo = Date.now() - 10 * 60_000
+    const aged = rvAnswer([rvItem(50, { title: 'Aged row' })], { cache: { at: tenMinAgo, interval: 180000, failed: true, fromCache: true } })
+    reviewsOverride = () => aged
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('10m')).catch(() => false), 'age shows 10m')
+    await page.evaluate(() => {
+      window.__rvList = document.querySelector('.rv-list')
+      window.__rvFirst = document.querySelector('.review-row')
+      window.__rvMuts = 0
+      window.__rvObs = new MutationObserver((ms) => (window.__rvMuts += ms.length))
+      window.__rvObs.observe(window.__rvList, { childList: true, subtree: true, attributes: true, characterData: true })
+      window.__savedDateNow = Date.now
+      Date.now = () => window.__savedDateNow() + 3 * 60_000
+      window.__gitxTick()
+    })
+    try {
+      await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('13m')).catch(() => false), 'age moved to 13m')
+      await twoFrames()
+      const ageCheck = await page.evaluate(() => ({
+        muts: (window.__rvObs.disconnect(), window.__rvMuts),
+        connected: Boolean(window.__rvList?.isConnected && window.__rvFirst?.isConnected),
+        sameList: document.querySelector('.rv-list') === window.__rvList,
+        sameFirst: document.querySelector('.review-row') === window.__rvFirst
+      }))
+      if (!ageCheck.connected || !ageCheck.sameList || !ageCheck.sameFirst) throw new Error('age tick replaced the reviews list node: ' + JSON.stringify(ageCheck))
+      if (ageCheck.muts !== 0) throw new Error(`age tick caused ${ageCheck.muts} list mutations`)
+    } finally {
+      await page.evaluate(() => {
+        window.__rvObs?.disconnect()
+        if (window.__savedDateNow) Date.now = window.__savedDateNow
+      })
+    }
+  })
+
+  await step('reviews: empty inbox', async () => {
+    reviewsOverride = () => rvAnswer([], { cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true } })
+    await page.evaluate(() => localStorage.clear())
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded')
+    const out = await page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          let sawSkeleton = false
+          const main = document.querySelector('#main')
+          const check = () => {
+            if (main.querySelector('.skeleton-list')) sawSkeleton = true
+            if (document.querySelector('.reviews .empty')) {
+              obs.disconnect()
+              clearTimeout(timer)
+              resolve({ sawSkeleton, rows: document.querySelectorAll('.review-row').length })
+            }
+          }
+          const obs = new MutationObserver(check)
+          obs.observe(document.body, { childList: true, subtree: true })
+          const timer = setTimeout(() => {
+            obs.disconnect()
+            reject(new Error('timed out waiting for empty state'))
+          }, 3000)
+          ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('MR / PR')).click()
+          check()
+        })
+    )
+    if (out.sawSkeleton) throw new Error('loading state shown for cached empty inbox')
+    if (out.rows !== 0) throw new Error(`expected 0 rows, got ${out.rows}`)
+  })
+
+  await step('reviews: age during a hold', async () => {
+    reviewsOverride = () =>
+      rvAnswer([rvItem(60)], {
+        cache: { at: Date.now() - 60_000, interval: 180000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 60_000, scope: 'host' }]
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('gitlab.test') && e.textContent.includes('1m')).catch(() => false), 'age shown beside hold notice')
+  })
+
+  await step('reviews: old reply', async () => {
+    let req = 0
+    let releaseOld = null
+    const oldGate = new Promise((r) => (releaseOld = r))
+    let oldReturned = false
+    reviewsOverride = async () => {
+      const n = ++req
+      if (n === 1) {
+        await oldGate
+        oldReturned = true
+        return rvAnswer([rvItem(71, { title: 'OLDER REPLY ROW' })])
+      }
+      return rvAnswer([rvItem(72, { title: 'NEWER REPLY ROW' })])
+    }
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => req >= 1, 'first request sent')
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$$eval('.review-row', (rs) => rs.length === 1 && rs[0].textContent.includes('NEWER REPLY ROW')), 'newer reply drawn')
+    releaseOld()
+    await until(() => oldReturned, 'older reply returned')
+    await twoFrames()
+    const texts = await page.$$eval('.review-row', (rs) => rs.map((r) => r.textContent))
+    if (texts.length !== 1 || !texts[0].includes('NEWER REPLY ROW') || texts.some((t) => t.includes('OLDER REPLY ROW'))) throw new Error('older reply overwrote newer: ' + JSON.stringify(texts))
+  })
+  reviewsOverride = null
+
+  // ---------- Pipelines tab on the worker's cached answer (Task 6.2) ----------
+  const pipeItem = (n, over = {}) => ({
+    id: n,
+    name: `#${n}`,
+    state: 'passed',
+    branch: 'main',
+    sha: `abc${String(n).padStart(5, '0')}`,
+    title: over.title ?? `Pipeline commit ${n}`,
+    commitTitle: over.commitTitle ?? over.title ?? `Pipeline commit ${n}`,
+    event: 'push',
+    at: Math.floor(Date.now() / 1000) - 60,
+    finished: Math.floor(Date.now() / 1000) - 30,
+    duration: 30,
+    by: 'dev',
+    byName: 'Dev',
+    stages: [{ name: 'test', state: 'passed', jobs: 1 }],
+    url: `https://gitlab.test/team/app/-/pipelines/${n}`,
+    ...over
+  })
+  const pipeAnswer = (items, over = {}) => ({
+    kind: 'gitlab',
+    host: 'gitlab.test',
+    branch: null,
+    web: 'https://gitlab.test/team/app/-/pipelines',
+    items,
+    cache: { at: Date.now() - 60_000, interval: null, failed: false, fromCache: true },
+    holds: [],
+    ...over
+  })
+
+  await step('pipelines: cached answer is drawn', async () => {
+    const items50 = Array.from({ length: 50 }, (_, i) => pipeItem(500 - i))
+    pipelinesOverride = () => pipeAnswer(items50, { cache: { at: Date.now(), interval: null, failed: false, fromCache: true } })
+    pipeWatchOverride = () => ({ ok: true, at: null })
+    await page.evaluate(() => localStorage.clear())
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded')
+    const out = await page.evaluate(
+      () =>
+        new Promise((resolve, reject) => {
+          let sawSkeleton = false
+          const main = document.querySelector('#main')
+          const check = () => {
+            if (main.querySelector('.skeleton-list')) sawSkeleton = true
+            const rows = document.querySelectorAll('.pipe-row').length
+            if (rows === 50) {
+              obs.disconnect()
+              clearTimeout(timer)
+              resolve({ elapsed: performance.now() - t0, sawSkeleton, rows })
+            }
+          }
+          const obs = new MutationObserver(check)
+          obs.observe(document.body, { childList: true, subtree: true })
+          const timer = setTimeout(() => {
+            obs.disconnect()
+            reject(new Error(`timed out: rows=${document.querySelectorAll('.pipe-row').length}`))
+          }, 3000)
+          const t0 = performance.now()
+          ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Pipelines')).click()
+          check()
+        })
+    )
+    if (out.sawSkeleton) throw new Error('loading state was shown before cached pipeline rows')
+    if (out.elapsed > 300) throw new Error(`took ${Math.round(out.elapsed)}ms (> 300ms)`)
+  })
+
+  await step('pipelines: watch reports', async () => {
+    const watchCalls = []
+    pipeWatchOverride = (input) => (watchCalls.push(input), { ok: true, at: null })
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    watchCalls.length = 0
+    await clickTab('Pipelines')
+    await until(() => watchCalls.some((c) => c.visible === true && c.repo === repo && typeof c.id === 'string' && c.id.length > 0), 'watch visible true on open')
+    const sid = watchCalls.find((c) => c.visible === true).id
+    await clickTab('Changes')
+    await until(() => watchCalls.some((c) => c.visible === false && c.repo === repo && c.id === sid), 'watch visible false on tab switch')
+    watchCalls.length = 0
+    await clickTab('Pipelines')
+    await until(() => watchCalls.some((c) => c.visible === true && c.repo === repo && c.id === sid), 'watch visible true on reopen')
+    try {
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await until(() => watchCalls.some((c) => c.visible === false && c.repo === repo && c.id === sid), 'watch visible false on hidden')
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await until(() => watchCalls.filter((c) => c.visible === true && c.repo === repo && c.id === sid).length >= 2, 'watch visible true on visible')
+    } finally {
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+    }
+  })
+
+  await step('pipelines: changed post', async () => {
+    const calls = []
+    pipelinesOverride = (input) => (calls.push(input), pipeAnswer([pipeItem(101, { state: 'running', title: 'Run 101' })], { cache: { at: Date.now() - 5000, interval: 15000, failed: false, fromCache: true } }))
+    pipeWatchOverride = () => ({ ok: true, at: null })
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    await clickTab('Pipelines')
+    await until(() => page.$('.pipe-row.pr-running').then(Boolean), 'running row drawn')
+    calls.length = 0
+    pipelinesOverride = (input) => (calls.push(input), pipeAnswer([pipeItem(101, { state: 'passed', title: 'Run 101' })]))
+    await page.evaluate((other) => window.__post('pipelines.changed', { repo: other }), repo2)
+    await twoFrames()
+    if (calls.length !== 0) throw new Error('pipelines.changed for another repo triggered a request: ' + JSON.stringify(calls))
+    if (!(await page.$('.pipe-row.pr-running'))) throw new Error('row changed on post for another repo')
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => calls.length >= 1 && page.$('.pipe-row.pr-passed').then(Boolean), 'row updated to passed')
+    if (calls[0]?.args?.fresh) throw new Error('pipelines.changed sent fresh: true')
+  })
+
+  await step('pipelines: no redraw when unchanged', async () => {
+    const items50 = Array.from({ length: 50 }, (_, i) => pipeItem(700 - i))
+    const fixed = pipeAnswer(items50)
+    pipelinesOverride = () => fixed
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => page.$$eval('.pipe-row', (rs) => rs.length === 50), '50 rows drawn')
+    const scrollBefore = await page.evaluate(() => {
+      const m = document.querySelector('#main')
+      m.scrollTop = 240
+      return m.scrollTop
+    })
+    if (scrollBefore < 100) throw new Error('list did not scroll: ' + scrollBefore)
+    let asked = 0
+    pipelinesOverride = () => (asked++, fixed)
+    await page.evaluate(() => {
+      window.__plList = document.querySelector('.pipe-list')
+      window.__plFirst = document.querySelector('.pipe-row')
+      window.__plMuts = 0
+      window.__plObs = new MutationObserver((ms) => (window.__plMuts += ms.length))
+      window.__plObs.observe(window.__plList, { childList: true, subtree: true, attributes: true, characterData: true })
+    })
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => asked >= 1, 'pipelines asked once')
+    await twoFrames()
+    const res = await page.evaluate(() => ({
+      muts: (window.__plObs.disconnect(), window.__plMuts),
+      connected: Boolean(window.__plList?.isConnected && window.__plFirst?.isConnected),
+      sameList: document.querySelector('.pipe-list') === window.__plList,
+      sameFirst: document.querySelector('.pipe-row') === window.__plFirst,
+      scroll: document.querySelector('#main').scrollTop
+    }))
+    if (!res.connected || !res.sameList || !res.sameFirst) throw new Error('identical answer replaced the pipe-list node: ' + JSON.stringify(res))
+    if (res.muts !== 0) throw new Error(`identical answer caused ${res.muts} list mutations`)
+    if (res.scroll !== scrollBefore) throw new Error(`scroll moved from ${scrollBefore} to ${res.scroll}`)
+  })
+
+  await step('pipelines: refresh', async () => {
+    const calls = []
+    pipelinesOverride = (input) => (calls.push(input), pipeAnswer([pipeItem(201, { title: 'Refreshed 201' })]))
+    await page.evaluate(() => document.querySelector('.pipes-refresh')?.click())
+    await until(() => calls.length >= 1, 'Refresh sent pipelines request')
+    if (calls[0]?.args?.fresh !== true) throw new Error('Refresh did not send fresh: true: ' + JSON.stringify(calls[0]))
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Refreshed 201')).catch(() => false), 'refreshed row shown')
+  })
+
+  await step('pipelines: age and hold', async () => {
+    // (c) failed refresh -> 10m in [data-pl-status]
+    pipelinesOverride = () => pipeAnswer([pipeItem(210)], { cache: { at: Date.now() - 10 * 60_000, interval: 15000, failed: true, fromCache: true } })
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => page.$eval('[data-pl-status]', (e) => !!e.querySelector('[role="status"]') && e.textContent.includes('10m')).catch(() => false), 'pl status shows 10m')
+    // (d) current data -> [data-pl-status] empty
+    pipelinesOverride = () => pipeAnswer([pipeItem(211)], { cache: { at: Date.now() - 60_000, interval: null, failed: false, fromCache: true } })
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Pipeline commit 211')).catch(() => false), 'item 211 drawn')
+    const emptyText = await page.evaluate(() => document.querySelector('[data-pl-status]')?.textContent.trim() || '')
+    if (emptyText) throw new Error('expected empty [data-pl-status], got: ' + emptyText)
+    // (f) hold notice -> host + time, survives Refresh
+    let freshCalls = 0
+    pipelinesOverride = (input) => {
+      if (input?.args?.fresh) freshCalls++
+      return pipeAnswer([pipeItem(212)], {
+        cache: { at: Date.now() - 60_000, interval: 15000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 30_000, scope: 'host' }]
+      })
+    }
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => page.$eval('[data-pl-status]', (e) => e.textContent.includes('gitlab.test') && /\d{1,2}:\d{2}/.test(e.textContent)).catch(() => false), 'pl hold notice shown')
+    await page.evaluate(() => document.querySelector('.pipes-refresh')?.click())
+    await until(() => freshCalls >= 1, 'pl Refresh sent fresh: true')
+    await until(() => page.$eval('.pipes-refresh', (b) => !b.disabled).catch(() => false), 'pl Refresh re-enabled')
+    const txt = await page.$eval('[data-pl-status]', (e) => e.textContent)
+    if (!txt.includes('gitlab.test') || !/\d{1,2}:\d{2}/.test(txt)) throw new Error('pl hold notice lost after Refresh: ' + txt)
+  })
+
+  await step('pipelines: no own timer', async () => {
+    const runAt = Date.now() - 1000
+    let asked = 0
+    pipelinesOverride = () => (asked++, pipeAnswer([pipeItem(301, { state: 'running', title: 'Running 301' })], { cache: { at: runAt, interval: 15000, failed: false, fromCache: true } }))
+    pipeWatchOverride = () => ({ ok: true, at: runAt })
+    await page.evaluate(() => {
+      window.__origSetTimeout = window.setTimeout
+      window.__origClearTimeout = window.clearTimeout
+      window.__origDateNow = Date.now
+      window.__capturedTimers = []
+      window.setTimeout = (fn, ms, ...a) => {
+        const id = window.__origSetTimeout(fn, ms, ...a)
+        if (typeof fn === 'function' && ms >= 1000) window.__capturedTimers.push({ id, fn: () => fn(...a), ms, cleared: false })
+        return id
+      }
+      window.clearTimeout = (id) => {
+        for (const t of window.__capturedTimers) if (t.id === id) t.cleared = true
+        return window.__origClearTimeout(id)
+      }
+    })
+    try {
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await until(() => page.$('.pipe-row.pr-running').then(Boolean), 'running 301 drawn')
+      await twoFrames()
+      asked = 0
+      await page.evaluate(() => {
+        Date.now = () => window.__origDateNow() + 20_000
+        for (const t of [...window.__capturedTimers]) {
+          if (!t.cleared && t.ms <= 20_000) {
+            t.cleared = true
+            window.__origClearTimeout(t.id)
+            t.fn()
+          }
+        }
+        for (const it of [...(window.__allIntervals || [])]) {
+          if (!it.cleared && it.ms > 0 && it.ms <= 20_000) {
+            it.fn()
+          }
+        }
+      })
+      await twoFrames()
+      if (asked !== 0) throw new Error(`panel timer triggered ${asked} pipelines request(s) in 20 patched seconds`)
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origSetTimeout) window.setTimeout = window.__origSetTimeout
+        if (window.__origClearTimeout) window.clearTimeout = window.__origClearTimeout
+        if (window.__origDateNow) Date.now = window.__origDateNow
+      })
+    }
+  })
+
+  await step('pipelines: sign-in error', async () => {
+    const errMsg = 'Sign-in error for gitlab.test (HTTP 401)'
+    pipelinesOverride = () => pipeAnswer([pipeItem(401, { title: 'Before sign-in error' })])
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Before sign-in error')).catch(() => false), 'row before error')
+    pipelinesOverride = () => {
+      throw new Error(errMsg)
+    }
+    await page.evaluate(() => document.querySelector('.pipes-refresh')?.click())
+    await until(() => page.$eval('.pipes-tab .empty', (e, m) => e.textContent.includes(m), errMsg).catch(() => false), 'sign-in error shown')
+    const rows = await page.$$('.pipe-row')
+    if (rows.length !== 0) throw new Error(`expected 0 rows after sign-in error, got ${rows.length}`)
+  })
+
+  await step('pipelines: repository switch', async () => {
+    pipelinesOverride = () => pipeAnswer([pipeItem(501, { title: 'Switch row' })])
+    const watchCalls = []
+    pipeWatchOverride = (input) => (watchCalls.push(input), { ok: true, at: null })
+    await page.evaluate(() => {
+      for (const k of Object.keys(localStorage)) if (k.startsWith('gitx.view.')) localStorage.removeItem(k)
+      document.querySelector('.pipes-tab .empty button')?.click()
+    })
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Switch row')).catch(() => false), 'recovered on app')
+    watchCalls.length = 0
+    focusedRepo = repo2
+    await refresh()
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'switched to other')
+    await until(() => watchCalls.some((c) => c.repo === repo && c.visible === false) && watchCalls.some((c) => c.repo === repo2 && c.visible === true), 'watch false for old repo and true for new repo')
+    focusedRepo = repo
+    await refresh()
+    await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'switched back to app')
+  })
+
+  await step('pipelines: no post', async () => {
+    const t1 = 1_700_000_000_000
+    const t2 = 1_700_000_020_000
+    let asked = 0
+    let lastArgs = null
+    pipelinesOverride = (input) => {
+      asked++
+      lastArgs = input?.args
+      return pipeAnswer([pipeItem(601, { state: 'running', title: 'Before watch tick' })], { cache: { at: t1, interval: 15000, failed: false, fromCache: true } })
+    }
+    pipeWatchOverride = () => ({ ok: true, at: t1 })
+    await page.evaluate(() => {
+      window.__origSetInterval = window.setInterval
+      window.__origClearInterval = window.clearInterval
+      window.__watchIntervals = []
+      window.setInterval = (fn, ms, ...a) => {
+        const id = window.__origSetInterval(fn, ms, ...a)
+        if (typeof fn === 'function' && ms === 10000) window.__watchIntervals.push({ id, fn: () => fn(...a), cleared: false })
+        return id
+      }
+      window.clearInterval = (id) => {
+        for (const it of window.__watchIntervals) if (it.id === id) it.cleared = true
+        return window.__origClearInterval(id)
+      }
+    })
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Before watch tick')).catch(() => false), 'initial row shown')
+      asked = 0
+      lastArgs = null
+      pipelinesOverride = (input) => {
+        asked++
+        lastArgs = input?.args
+        return pipeAnswer([pipeItem(601, { state: 'passed', title: 'After watch tick' })], { cache: { at: t2, interval: null, failed: false, fromCache: true } })
+      }
+      pipeWatchOverride = () => ({ ok: true, at: t2 })
+      const fired = await page.evaluate(() => {
+        const active = window.__watchIntervals.filter((x) => !x.cleared)
+        for (const x of active) x.fn()
+        return active.length
+      })
+      if (!fired) throw new Error('no 10-second pipelines.watch heartbeat interval registered')
+      await until(() => asked >= 1 && page.$eval('.pipes-tab', (e) => e.textContent.includes('After watch tick')).catch(() => false), 'list updated from watch at')
+      if (lastArgs?.fresh) throw new Error('watch-triggered reload sent fresh: true')
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origSetInterval) window.setInterval = window.__origSetInterval
+        if (window.__origClearInterval) window.clearInterval = window.__origClearInterval
+      })
+    }
+  })
+
+  await step('pipelines: cache.cleared shows loading and asks fresh', async () => {
+    let release
+    const gate = new Promise((r) => (release = r))
+    const calls = []
+    pipelinesOverride = async (input) => {
+      calls.push(input)
+      await gate
+      return pipeAnswer([pipeItem(699, { title: 'After cache clear' })], { cache: { at: Date.now(), interval: null, failed: false, fromCache: false } })
+    }
+    pipeWatchOverride = () => ({ ok: true, at: null })
+    await page.evaluate(() => window.__post('cache.cleared', {}))
+    await until(() => page.$('#main .skeleton-list').then(Boolean), 'loading state shown after cache.cleared')
+    await until(() => calls.length >= 1, 'pipelines asked after cache.cleared')
+    if (calls[0]?.args?.fresh !== true) throw new Error('cache.cleared did not send fresh: true: ' + JSON.stringify(calls[0]))
+    if (calls.length !== 1) throw new Error(`expected 1 request after cache.cleared, got ${calls.length}`)
+    release()
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('After cache clear')).catch(() => false), 'fresh row shown after clear')
+    if (await page.$('#main .skeleton-list')) throw new Error('loading state remained after fresh answer')
+  })
+  pipelinesOverride = null
+  pipeWatchOverride = null
+
+  // ---------- Fix round 1, part A (A1..A9) ----------
+  await step('A1a pipelines: changed post while away drops cached rows', async () => {
+    pipelinesOverride = () => pipeAnswer([pipeItem(801, { title: 'Secret row 801' })])
+    pipeWatchOverride = () => ({ ok: true, at: null })
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    await clickTab('Pipelines')
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Secret row 801')).catch(() => false), 'row 801 drawn')
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'back on Changes')
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await twoFrames()
+    let onEntered
+    const entered = new Promise((r) => (onEntered = r))
+    let release
+    const gate = new Promise((r) => (release = r))
+    pipelinesOverride = async () => {
+      onEntered()
+      await gate
+      throw new Error('Sign-in error after revoke (HTTP 401)')
+    }
+    await clickTab('Pipelines')
+    await entered
+    await twoFrames()
+    const whileInFlight = await page.evaluate(() => ({
+      hasOld: document.querySelector('#main')?.textContent.includes('Secret row 801') || false,
+      rows: document.querySelectorAll('#main .pipe-row').length
+    }))
+    release()
+    if (whileInFlight.hasOld || whileInFlight.rows > 0) throw new Error('stale rows drawn while refusal in flight: ' + JSON.stringify(whileInFlight))
+    await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('Sign-in error after revoke (HTTP 401)')).catch(() => false), 'revocation error drawn')
+  })
+
+  await step('A1b pipelines: watch at going from known time to null invalidates once', async () => {
+    const t1 = 1_700_000_010_000
+    const t2 = 1_700_000_020_000
+    await page.evaluate(() => {
+      window.__origSetInterval = window.setInterval
+      window.__origClearInterval = window.clearInterval
+      window.__watchIntervals = []
+      window.setInterval = (fn, ms, ...a) => {
+        const id = window.__origSetInterval(fn, ms, ...a)
+        if (typeof fn === 'function' && ms === 10000) window.__watchIntervals.push({ id, fn: () => fn(...a), cleared: false })
+        return id
+      }
+      window.clearInterval = (id) => {
+        for (const it of window.__watchIntervals) if (it.id === id) it.cleared = true
+        return window.__origClearInterval(id)
+      }
+    })
+    try {
+      let watchHits = 0
+      pipelinesOverride = () => pipeAnswer([pipeItem(802, { title: 'Watch row 802' })], { cache: { at: t1, interval: 15000, failed: false, fromCache: true } })
+      pipeWatchOverride = () => (watchHits++, { ok: true, at: t1 })
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      watchHits = 0
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Watch row 802')).catch(() => false), 'row 802 drawn')
+      await until(() => watchHits >= 1, 'watch received t1')
+      const fireHeartbeat = () =>
+        page.evaluate(() => {
+          const active = window.__watchIntervals.filter((x) => !x.cleared)
+          for (const x of active) x.fn()
+          return active.length
+        })
+      // First transition t1 -> null when rows still return (verifies no repeat on next null ping)
+      let asks = 0
+      let nullPings = 0
+      pipelinesOverride = () => (asks++, pipeAnswer([pipeItem(802, { title: 'Watch row 802 updated' })], { cache: { at: t2, interval: 15000, failed: false, fromCache: true } }))
+      pipeWatchOverride = () => (nullPings++, { ok: true, at: null })
+      if (!(await fireHeartbeat())) throw new Error('no watch interval')
+      await until(() => asks >= 1 && page.$eval('.pipes-tab', (e) => e.textContent.includes('Watch row 802 updated')).catch(() => false), 't1 -> null triggered one reload', 2000)
+      await fireHeartbeat()
+      await until(() => nullPings >= 2, 'second null ping completed')
+      await twoFrames()
+      if (asks !== 1) throw new Error(`expected 1 reload across repeated null pings, got ${asks}`)
+      // Next: watch reports known t2, then null on 401 -> error drawn and rows removed once
+      let t2Pings = 0
+      pipeWatchOverride = () => (t2Pings++, { ok: true, at: t2 })
+      await fireHeartbeat()
+      await until(() => t2Pings >= 1, 'watch received t2')
+      asks = 0
+      nullPings = 0
+      pipelinesOverride = () => {
+        asks++
+        throw new Error('Watch 401 error')
+      }
+      pipeWatchOverride = () => (nullPings++, { ok: true, at: null })
+      await fireHeartbeat()
+      await until(() => asks >= 1 && page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('Watch 401 error')).catch(() => false), '401 error drawn after t2 -> null', 2000)
+      if ((await page.$$('.pipe-row')).length !== 0) throw new Error('rows remained after watch 401')
+      await fireHeartbeat()
+      await until(() => nullPings >= 2, 'extra null ping after 401')
+      await twoFrames()
+      if (asks !== 1) throw new Error(`expected 1 request after 401 null pings, got ${asks}`)
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origSetInterval) window.setInterval = window.__origSetInterval
+        if (window.__origClearInterval) window.clearInterval = window.__origClearInterval
+      })
+    }
+  })
+
+  await step('A1c pipelines: sign-in error is drawn immediately under an open sheet', async () => {
+    const item = pipeItem(803, { title: 'Under sheet row 803' })
+    pipelinesOverride = () => pipeAnswer([item])
+    pipeWatchOverride = () => ({ ok: true, at: null })
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    await clickTab('Pipelines')
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Under sheet row 803')).catch(() => false), 'row 803 drawn')
+    await page.evaluate(() => document.querySelector('.pipe-row')?.click())
+    await until(() => page.$('.sheet').then(Boolean), 'details sheet opened')
+    try {
+      pipelinesOverride = (input) => {
+        if (input?.args?.all) throw new Error('Sign-in error under sheet (HTTP 401)')
+        return pipeAnswer([item])
+      }
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await until(() => page.$eval('#main .pipes-tab .empty', (e) => e.textContent.includes('Sign-in error under sheet (HTTP 401)')).catch(() => false), 'error drawn while sheet is open', 2000)
+      if (!(await page.$('.sheet'))) throw new Error('sheet unexpectedly closed')
+      if ((await page.$$('#main .pipe-row')).length !== 0) throw new Error('stale rows still under open sheet')
+    } finally {
+      await page.evaluate(() => document.querySelector('.sheet .sheet-close')?.click())
+      await until(() => page.$('.sheet').then((s) => !s), 'sheet closed').catch(() => {})
+    }
+  })
+
+  await step('A2 pipelines: updates and Clear cache under a sheet draw when closed', async () => {
+    const t1 = 1_700_000_030_000
+    const t2 = 1_700_000_040_000
+    const running = pipeItem(804, { state: 'running', title: 'Sheet run 804' })
+    const passed = pipeItem(804, { state: 'passed', title: 'Sheet run 804' })
+    pipelinesOverride = () => pipeAnswer([running], { cache: { at: t1, interval: 15000, failed: false, fromCache: true } })
+    pipeWatchOverride = () => ({ ok: true, at: t1 })
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    await clickTab('Pipelines')
+    await until(() => page.$('.pipe-row.pr-running').then(Boolean), 'running row drawn')
+    await page.evaluate(() => document.querySelector('.pipe-row')?.click())
+    await until(() => page.$('.sheet').then(Boolean), 'sheet opened')
+    let gotPassed = 0
+    pipelinesOverride = (input) => {
+      if (input?.args?.all) gotPassed++
+      return pipeAnswer([passed], { cache: { at: t2, interval: null, failed: false, fromCache: true } })
+    }
+    await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+    await until(() => gotPassed >= 1, 'passed answer received while sheet open')
+    await twoFrames()
+    await page.evaluate(() => document.querySelector('.sheet .sheet-close')?.click())
+    await until(() => page.$('.sheet').then((s) => !s), 'sheet closed')
+    await until(() => page.$('.pipe-row.pr-passed').then(Boolean), 'passed row drawn after sheet closes', 2000)
+    // Clear cache under a sheet
+    await page.evaluate(() => document.querySelector('.pipe-row')?.click())
+    await until(() => page.$('.sheet').then(Boolean), 'sheet reopened')
+    let gotClear = 0
+    pipelinesOverride = (input) => {
+      if (input?.args?.all) gotClear++
+      return pipeAnswer([pipeItem(805, { title: 'Cleared under sheet 805' })], { cache: { at: Date.now(), interval: null, failed: false, fromCache: false } })
+    }
+    await page.evaluate(() => window.__post('cache.cleared', {}))
+    await until(() => gotClear >= 1, 'fresh list arrived while sheet open')
+    await twoFrames()
+    await page.evaluate(() => document.querySelector('.sheet .sheet-close')?.click())
+    await until(() => page.$('.sheet').then((s) => !s), 'sheet closed after clear')
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Cleared under sheet 805')).catch(() => false), 'cleared list drawn after sheet closes', 2000)
+    if (await page.$('#main .skeleton-list')) throw new Error('skeleton remained after closing sheet')
+  })
+
+  await step('A3 pipelines: overlapping renders do not stick on loading state', async () => {
+    pipelinesOverride = () => pipeAnswer([pipeItem(806, { title: 'Dummy' })])
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    await page.evaluate(() => window.__post('cache.cleared', {}))
+    await twoFrames()
+    let onEntered
+    const entered = new Promise((r) => (onEntered = r))
+    let release
+    const gate = new Promise((r) => (release = r))
+    pipelinesOverride = async () => {
+      onEntered()
+      await gate
+      return pipeAnswer([pipeItem(806, { title: 'Overlap row 806' })])
+    }
+    // Render #1 opens Pipelines and starts the 60ms race
+    await clickTab('Pipelines')
+    await entered
+    // Render #2 overlaps inside the 60ms window
+    await clickTab('Pipelines')
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)))
+    release()
+    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Overlap row 806')).catch(() => false), 'overlap row drawn', 2000)
+    if (await page.$('#main .skeleton-list')) throw new Error('skeleton stuck after overlapping renders')
+  })
+
+  await step('A4 cache.cleared: drops pending promises and reloads the badge', async () => {
+    // 1. Reviews in-flight on Changes -> Clear cache -> open MR / PR before old reply settles
+    await clickTab('Changes')
+    await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+    let req = 0
+    let onReq1
+    const req1Entered = new Promise((r) => (onReq1 = r))
+    let release1
+    const gate1 = new Promise((r) => (release1 = r))
+    let release2
+    const gate2 = new Promise((r) => (release2 = r))
+    let releaseP1
+    const pGate1 = new Promise((r) => (releaseP1 = r))
+    let releaseP2
+    const pGate2 = new Promise((r) => (releaseP2 = r))
+    try {
+      reviewsOverride = async () => {
+        const n = ++req
+        if (n === 1) {
+          onReq1()
+          await gate1
+          return rvAnswer([rvItem(810, { title: 'Old pre-clear MR' })])
+        }
+        await gate2
+        return rvAnswer([rvItem(811, { title: 'Post-clear MR 811' }), rvItem(812, { title: 'Post-clear MR 812' })])
+      }
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await req1Entered
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await until(() => req >= 2, 'cache.cleared dropped reviewsPending and asked badge again', 2000)
+      await clickTab('MR / PR')
+      // Release old pre-clear answer first: must NOT throw TypeError or draw error
+      release1()
+      await twoFrames()
+      const errAfterOld = await page.$eval('.reviews .empty', (e) => e.textContent).catch(() => null)
+      if (errAfterOld) throw new Error('error shown after old reply settled: ' + errAfterOld)
+      release2()
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Post-clear MR 811')).catch(() => false), 'post-clear reviews drawn', 2000)
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '2').catch(() => false), 'badge updated to 2')
+
+      // 2. Badge reloads on Changes without opening MR / PR
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'back on Changes')
+      reviewsOverride = () => rvAnswer([rvItem(813), rvItem(814), rvItem(815), rvItem(816)])
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '4').catch(() => false), 'badge reloaded to 4 while on Changes', 2000)
+
+      // 3. Pipelines in-flight -> leave tab -> Clear cache -> reopen Pipelines before old reply
+      let pReq = 0
+      let onP1
+      const p1Entered = new Promise((r) => (onP1 = r))
+      pipelinesOverride = async () => {
+        const n = ++pReq
+        if (n === 1) {
+          onP1()
+          await pGate1
+          return pipeAnswer([pipeItem(817, { title: 'Old pre-clear pipe' })])
+        }
+        await pGate2
+        return pipeAnswer([pipeItem(818, { title: 'Post-clear pipe 818' })])
+      }
+      await clickTab('Pipelines')
+      await p1Entered
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'left Pipelines while loading')
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await clickTab('Pipelines')
+      await until(() => pReq >= 2, 'new pipelines request started after cache.cleared', 2000)
+      releaseP1()
+      await twoFrames()
+      releaseP2()
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Post-clear pipe 818')).catch(() => false), 'post-clear pipe drawn', 2000)
+    } finally {
+      release1?.()
+      release2?.()
+      releaseP1?.()
+      releaseP2?.()
+    }
+  })
+
+  await step('A5 reviews: late error from Clear cache does not replace a newer inbox', async () => {
+    reviewsOverride = () => rvAnswer([rvItem(820, { title: 'Initial 820' })])
+    await clickTab('MR / PR')
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Initial 820')).catch(() => false), 'initial 820 drawn')
+    let req = 0
+    let onClearReq
+    const clearEntered = new Promise((r) => (onClearReq = r))
+    let releaseClear
+    const clearGate = new Promise((r) => (releaseClear = r))
+    let releaseClear2
+    const clear2Gate = new Promise((r) => (releaseClear2 = r))
+    try {
+      reviewsOverride = async () => {
+        const n = ++req
+        if (n === 1) {
+          onClearReq()
+          await clearGate
+          throw new Error('LATE CLEAR ERROR')
+        }
+        return rvAnswer([rvItem(821, { title: 'Newer inbox 821' })])
+      }
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await clearEntered
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Newer inbox 821')).catch(() => false), 'newer inbox drawn')
+      releaseClear()
+      await twoFrames()
+      await twoFrames()
+      const state1 = await page.evaluate(() => ({
+        hasNewer: document.querySelector('#main')?.textContent.includes('Newer inbox 821') || false,
+        hasErr: document.querySelector('#main')?.textContent.includes('LATE CLEAR ERROR') || false
+      }))
+      if (!state1.hasNewer || state1.hasErr) throw new Error('late clear error clobbered newer inbox: ' + JSON.stringify(state1))
+      // Also across repository switch
+      let onClear2
+      const clear2Entered = new Promise((r) => (onClear2 = r))
+      reviewsOverride = async (input) => {
+        if (input?.repo === repo && input?.fresh) {
+          onClear2()
+          await clear2Gate
+          throw new Error('OTHER REPO CLEAR ERROR')
+        }
+        return rvAnswer([rvItem(822, { title: 'Repo2 inbox 822' })])
+      }
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await clear2Entered
+      focusedRepo = repo2
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'switched to other')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Repo2 inbox 822')).catch(() => false), 'repo2 inbox drawn')
+      releaseClear2()
+      await twoFrames()
+      await twoFrames()
+      const state2 = await page.evaluate(() => ({
+        hasRepo2: document.querySelector('#main')?.textContent.includes('Repo2 inbox 822') || false,
+        hasErr: document.querySelector('#main')?.textContent.includes('OTHER REPO CLEAR ERROR') || false
+      }))
+      if (!state2.hasRepo2 || state2.hasErr) throw new Error('late clear error from previous repo clobbered new repo: ' + JSON.stringify(state2))
+    } finally {
+      releaseClear?.()
+      releaseClear2?.()
+      if (focusedRepo !== repo) {
+        focusedRepo = repo
+        await refresh()
+        await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'back to app')
+      }
+    }
+  })
+
+  await step('A6 reviews: unchanged inbox keeps Show more merged working', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    let releasePage2
+    const page2Gate = new Promise((r) => (releasePage2 = r))
+    try {
+      const base = rvAnswer([rvItem(830, { title: 'Base MR 830' })])
+      let listCalls = 0
+      reviewsOverride = () => (listCalls++, base)
+      let onPage2
+      const page2Entered = new Promise((r) => (onPage2 = r))
+      handlers['reviews.moreMerged'] = async ({ page: pg } = {}) => {
+        if (pg === 1) return { items: [rvItem(831, { state: 'merged', title: 'Merged page 1' })], moreMerged: true }
+        onPage2()
+        await page2Gate
+        return { items: [rvItem(832, { state: 'merged', title: 'Merged page 2' })], moreMerged: true }
+      }
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Base MR 830')).catch(() => false), 'base 830 drawn')
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await until(() => page.$eval('.rv-more-btn', (b) => !b.disabled && b.textContent.includes('Show more merged')).catch(() => false), 'Show more merged ready')
+      await page.evaluate(() => document.querySelector('.rv-more-btn')?.click())
+      await page2Entered
+      listCalls = 0
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => listCalls >= 1, 'identical reviews.list answered during page 2')
+      await twoFrames()
+      releasePage2()
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Merged page 2')).catch(() => false), 'page 2 merged item drawn', 2000)
+      await until(() => page.$eval('.rv-more-btn', (b) => !b.disabled && b.textContent.includes('Show more merged')).catch(() => false), 'Show more button re-enabled', 2000)
+    } finally {
+      releasePage2?.()
+      handlers['reviews.moreMerged'] = savedMore
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+    }
+  })
+
+  await step('A7 reviews: changed post does not force branch MR lookup', async () => {
+    await ask({ eligible: true, kind: 'gitlab', items: [] })
+    const before = mr.n
+    let rvCalls = 0
+    reviewsOverride = () => (rvCalls++, rvAnswer([rvItem(840, { title: 'Post item 840' })]))
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => rvCalls >= 1, 'reviews.list answered for visible post')
+    await twoFrames()
+    if (mr.n !== before) throw new Error(`visible reviews.changed forced ${mr.n - before} mr.branch call(s)`)
+    try {
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        window.__post('reviews.changed', {})
+      })
+      await until(() => rvCalls >= 2, 'reviews.list answered for hidden post')
+      await twoFrames()
+      if (mr.n !== before) throw new Error(`hidden reviews.changed forced ${mr.n - before} mr.branch call(s)`)
+    } finally {
+      await page.evaluate(() => {
+        delete document.visibilityState
+      })
+    }
+    // User Refresh still updates branch MR
+    await refresh()
+    await until(() => mr.n > before, 'toolbar Refresh forced mr.branch')
+  })
+
+  await step('A8 status: age line is outside live region and ticks quietly', async () => {
+    const startAt = Date.now() - 60_000
+    reviewsOverride = () =>
+      rvAnswer([rvItem(850, { title: 'Live region item' })], {
+        cache: { at: startAt, interval: 180000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 10 * 60_000, scope: 'host' }]
+      })
+    await clickTab('MR / PR')
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('gitlab.test') && e.textContent.includes('1m')).catch(() => false), 'hold + 1m age shown')
+    const checkDom = (sel) =>
+      page.evaluate((s) => {
+        const host = document.querySelector(s)
+        const live = host?.querySelector('[role="status"]')
+        const age = host?.querySelector('.cache-age-line, .cache-age')
+        return {
+          outerRole: host?.getAttribute('role') || null,
+          hasLive: !!live,
+          liveText: live?.textContent || '',
+          hasAge: !!age,
+          ageText: age?.textContent || '',
+          ageLiveAttr: age?.getAttribute('aria-live') || null,
+          ageInsideLive: !!age?.closest('[role="status"], [aria-live="polite"], [aria-live="assertive"]')
+        }
+      }, sel)
+    const rvDom = await checkDom('[data-rv-status]')
+    if (rvDom.outerRole === 'status' || rvDom.ageInsideLive || rvDom.ageLiveAttr !== 'off' || !rvDom.hasLive || !rvDom.liveText.includes('gitlab.test') || rvDom.liveText.includes('Updated')) {
+      throw new Error('bad reviews live region layout: ' + JSON.stringify(rvDom))
+    }
+    await page.evaluate(() => {
+      window.__liveMuts = 0
+      window.__liveObs = new MutationObserver((ms) => (window.__liveMuts += ms.length))
+      window.__liveObs.observe(document.querySelector('[data-rv-status] [role="status"]'), { childList: true, subtree: true, attributes: true, characterData: true })
+      window.__savedDateNow = Date.now
+      Date.now = () => window.__savedDateNow() + 2 * 60_000
+      window.__gitxTick()
+    })
+    try {
+      await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('3m')).catch(() => false), 'age ticked to 3m')
+      await twoFrames()
+      const liveMuts = await page.evaluate(() => (window.__liveObs.disconnect(), window.__liveMuts))
+      if (liveMuts !== 0) throw new Error(`minute tick mutated live region ${liveMuts} time(s)`)
+    } finally {
+      await page.evaluate(() => {
+        window.__liveObs?.disconnect()
+        if (window.__savedDateNow) Date.now = window.__savedDateNow
+      })
+    }
+    // Same isolation on Pipelines status
+    pipelinesOverride = () =>
+      pipeAnswer([pipeItem(851)], {
+        cache: { at: startAt, interval: 15000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 10 * 60_000, scope: 'host' }]
+      })
+    await clickTab('Pipelines')
+    await until(() => page.$eval('[data-pl-status]', (e) => e.textContent.includes('gitlab.test') && e.textContent.includes('1m')).catch(() => false), 'pl hold + age shown')
+    const plDom = await checkDom('[data-pl-status]')
+    if (plDom.outerRole === 'status' || plDom.ageInsideLive || plDom.ageLiveAttr !== 'off' || !plDom.hasLive || !plDom.liveText.includes('gitlab.test') || plDom.liveText.includes('Updated')) {
+      throw new Error('bad pipelines live region layout: ' + JSON.stringify(plDom))
+    }
+  })
+
+  await step('A9 holds: search-only wording, one per host with latest until, clears at until', async () => {
+    await clickTab('MR / PR')
+    // (a1) Search-only hold gets search-specific text
+    const searchUntil = Date.now() + 120_000
+    reviewsOverride = () =>
+      rvAnswer([rvItem(860)], {
+        cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+        holds: [{ host: 'github.test', until: searchUntil, scope: 'search' }]
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('github.test')).catch(() => false), 'search hold shown')
+    const searchTxt = await page.$eval('[data-rv-status]', (e) => e.textContent)
+    if (!/search/i.test(searchTxt) || searchTxt.includes('Requests resume at')) {
+      throw new Error('search-only hold used host-wide wording: ' + searchTxt)
+    }
+    // (a2) Both scopes for one host -> one sentence with latest until
+    const tEarly = Date.now() + 120_000
+    const tLate = Date.now() + 300_000
+    const lateFormatted = await page.evaluate((ms) => new Date(ms).toLocaleTimeString('en'), tLate)
+    reviewsOverride = () =>
+      rvAnswer([rvItem(861)], {
+        cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+        holds: [
+          { host: 'github.test', until: tEarly, scope: 'host' },
+          { host: 'github.test', until: tLate, scope: 'search' }
+        ]
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e, t) => e.textContent.includes(t), lateFormatted).catch(() => false), 'latest until shown', 2000)
+    const bothTxt = await page.$eval('[data-rv-status]', (e) => e.textContent)
+    const hostCount = (bothTxt.match(/github\.test/g) || []).length
+    if (hostCount !== 1) throw new Error(`expected github.test once, got ${hostCount}: ${bothTxt}`)
+    if (!bothTxt.includes('Requests resume at')) throw new Error('expected host-wide text when host scope is active: ' + bothTxt)
+    // (b) Hold clears automatically at until without waiting for minute tick
+    reviewsOverride = () =>
+      rvAnswer([rvItem(862)], {
+        cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+        holds: [{ host: 'gitlab.test', until: Date.now() + 300, scope: 'host' }]
+      })
+    await page.evaluate(() => window.__post('reviews.changed', {}))
+    await until(() => page.$eval('[data-rv-status]', (e) => e.textContent.includes('gitlab.test')).catch(() => false), 'short hold shown')
+    await until(() => page.$eval('[data-rv-status]', (e) => !e.textContent.includes('gitlab.test')).catch(() => false), 'short hold cleared at until', 2000)
+  })
+  reviewsOverride = null
+  pipelinesOverride = null
+  pipeWatchOverride = null
+
+  // ---------- Fix round 1, part B (B2 panel + B3 checks) ----------
+  await step('B2 pipelines: watch with older timestamp does not reload', async () => {
+    const t1 = 1_700_000_040_000
+    const t2 = 1_700_000_050_000
+    const t3 = 1_700_000_060_000
+    await page.evaluate(() => {
+      window.__origSetInterval = window.setInterval
+      window.__origClearInterval = window.clearInterval
+      window.__watchIntervals = []
+      window.setInterval = (fn, ms, ...a) => {
+        const id = window.__origSetInterval(fn, ms, ...a)
+        if (typeof fn === 'function' && ms === 10000) window.__watchIntervals.push({ id, fn: () => fn(...a), cleared: false })
+        return id
+      }
+      window.clearInterval = (id) => {
+        for (const it of window.__watchIntervals) if (it.id === id) it.cleared = true
+        return window.__origClearInterval(id)
+      }
+    })
+    try {
+      let asks = 0
+      let watchHits = 0
+      pipelinesOverride = () => (asks++, pipeAnswer([pipeItem(901, { title: 'Current at t2' })], { cache: { at: t2, interval: 15000, failed: false, fromCache: true } }))
+      pipeWatchOverride = () => (watchHits++, { ok: true, at: t2 })
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      watchHits = 0
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Current at t2')).catch(() => false), 't2 row drawn')
+      await until(() => watchHits >= 1, 'initial watch answered')
+      const fireHeartbeat = () =>
+        page.evaluate(() => {
+          const active = window.__watchIntervals.filter((x) => !x.cleared)
+          for (const x of active) x.fn()
+          return active.length
+        })
+      // Older watch time (t1 < t2) must NOT trigger a reload
+      asks = 0
+      watchHits = 0
+      pipeWatchOverride = () => (watchHits++, { ok: true, at: t1 })
+      if (!(await fireHeartbeat())) throw new Error('no watch interval registered')
+      await until(() => watchHits >= 1, 'older watch answered')
+      await twoFrames()
+      if (asks !== 0) throw new Error(`older watch timestamp triggered ${asks} reload(s)`)
+      // Newer watch time (t3 > t2) DOES trigger one reload
+      pipelinesOverride = () => (asks++, pipeAnswer([pipeItem(902, { title: 'Newer at t3' })], { cache: { at: t3, interval: 15000, failed: false, fromCache: true } }))
+      watchHits = 0
+      pipeWatchOverride = () => (watchHits++, { ok: true, at: t3 })
+      await fireHeartbeat()
+      await until(() => asks >= 1 && page.$eval('.pipes-tab', (e) => e.textContent.includes('Newer at t3')).catch(() => false), 'newer watch timestamp reloaded list', 2000)
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origSetInterval) window.setInterval = window.__origSetInterval
+        if (window.__origClearInterval) window.clearInterval = window.__origClearInterval
+      })
+    }
+  })
+
+  await step('B3 reviews: changed post host filtering (desktop vs remote)', async () => {
+    const LOC = locator('test-host', repo)
+    try {
+      // Desktop repo: a remote machine's post must not ask or redraw
+      await clickTab('MR / PR')
+      reviewsOverride = () => rvAnswer([rvItem(910, { title: 'Desktop only item' })])
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Desktop only item')).catch(() => false), 'desktop item drawn')
+      let desktopCalls = 0
+      reviewsOverride = () => (desktopCalls++, rvAnswer([rvItem(911, { title: 'Leaked remote item' })]))
+      await page.evaluate(() => window.__post('reviews.changed', { host: 'test-host' }))
+      await twoFrames()
+      if (desktopCalls !== 0) throw new Error(`remote post triggered ${desktopCalls} request(s) on desktop repo`)
+      if (await page.$eval('.reviews', (e) => e.textContent.includes('Leaked remote item'))) throw new Error('remote post redrew desktop list')
+
+      // Remote repo: a desktop post (no host) and another host's post must not ask or redraw; matching host must
+      handlers['repo.resolve'] = async () => ({ focused: LOC, workspaces: [{ name: 'main', branch: 'main', path: LOC, repoName: 'app', main: true }] })
+      rewrite = { from: LOC, to: repo }
+      reviewsOverride = () => rvAnswer([rvItem(912, { title: 'Remote host item' })])
+      await page.evaluate(() => localStorage.clear())
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app'), 'remote repo loaded')
+      await clickTab('MR / PR')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Remote host item')).catch(() => false), 'remote item drawn')
+      let remoteCalls = 0
+      reviewsOverride = () => (remoteCalls++, rvAnswer([rvItem(913, { title: 'Updated remote item' })]))
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await page.evaluate(() => window.__post('reviews.changed', { host: 'other-host' }))
+      await twoFrames()
+      if (remoteCalls !== 0) throw new Error(`desktop or other-host post triggered ${remoteCalls} request(s) on remote repo`)
+      await page.evaluate(() => window.__post('reviews.changed', { host: 'test-host' }))
+      await until(() => remoteCalls === 1 && page.$eval('.reviews', (e) => e.textContent.includes('Updated remote item')).catch(() => false), 'matching remote host post redrew list', 2000)
+    } finally {
+      rewrite = null
+      handlers['repo.resolve'] = realResolve
+      reviewsOverride = null
+      await page.evaluate(() => localStorage.clear())
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app'), 'restored local repo')
+    }
+  })
+
+  await step('B3 pipelines: pagehide sends watch visible false', async () => {
+    const watchCalls = []
+    pipelinesOverride = () => pipeAnswer([pipeItem(920, { title: 'Pagehide row' })])
+    pipeWatchOverride = (input) => (watchCalls.push(input), { ok: true, at: null })
+    await clickTab('Pipelines')
+    await until(() => watchCalls.some((c) => c.visible === true && c.repo === repo && typeof c.id === 'string' && c.id.length > 0), 'watch visible true sent')
+    const sid = watchCalls.find((c) => c.visible === true).id
+    watchCalls.length = 0
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await until(() => watchCalls.some((c) => c.visible === false && c.repo === repo && c.id === sid), 'pagehide sent watch visible false', 2000)
+  })
+  reviewsOverride = null
+  pipelinesOverride = null
+  pipeWatchOverride = null
 
   if (errors.length) results.push([false, 'page errors: ' + errors.join(' | ')]), console.log('FAIL  page errors', errors)
 } catch (e) {

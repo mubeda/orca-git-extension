@@ -155,8 +155,8 @@ const dirname = (p) => {
   const i = p.lastIndexOf('/')
   return i < 0 ? '' : p.slice(0, i)
 }
-function ago(ts) {
-  const s = Date.now() / 1000 - ts
+function ago(ts, now = Date.now()) {
+  const s = now / 1000 - ts
   if (s < 60) return t('just now')
   const units = [
     [31536000, (n) => t('{n}y ago', { n })],
@@ -237,6 +237,9 @@ const store = {
     } catch {}
   }
 }
+try {
+  localStorage.removeItem('gitx.reviewsCache')
+} catch {}
 
 const state = {
   repo: null,
@@ -368,6 +371,12 @@ const isTopOverlay = (o) => {
 function mountOverlay(overlay, dispose, stack = false) {
   overlay.dispose = dispose
   if (stack) overlay.classList.add('stacked')
+  const origRemove = overlay.remove.bind(overlay)
+  overlay.remove = () => {
+    const wasConnected = overlay.isConnected
+    origRemove()
+    if (wasConnected) onModalClosed()
+  }
   document.body.append(overlay)
   return overlay
 }
@@ -847,7 +856,7 @@ function setRepo(p) {
   // switching projects: the whole page shows a loading skeleton until the new repository answers
   // (its remembered tab, scroll and open commit still come back once it does)
   const switching = !!state.repo && !!p && p !== state.repo
-  if (p !== state.repo) rowCache?.clear()
+  if (p !== state.repo) (rowCache?.clear(), (pipesShownRepo = null), pipesCache.clear())
   state.repo = p
   state.loadingRepo = switching
   state.status = null
@@ -863,6 +872,7 @@ function setRepo(p) {
     state.history.open = m.open || null
     viewRestore = m.scroll || m.open ? { ...m } : null
   }
+  syncPipeWatch()
   if (switching) return showLoadingSkeleton()
   const s = p && snap.load(p)
   if (s) {
@@ -2192,12 +2202,14 @@ function renderTabs() {
 }
 function setTab(id) {
   state.tab = id
+  if (id !== 'pipelines') pipesShownRepo = null
   document.querySelector('.rov-nav-btn')?.classList.toggle('on', id === 'repos')
   clearSheets()
   if (id !== 'history') state.history.open = null
   store.set('tab', id)
   viewRestore = null
   viewMem.set({ tab: id, scroll: 0, scrollTab: id, open: id === 'history' ? state.history.open : null })
+  syncPipeWatch()
   renderTabs()
   renderView({ force: true })
 }
@@ -2338,7 +2350,7 @@ async function renderView({ force = false } = {}) {
   const views = { changes: viewChanges, history: viewHistory, branches: viewBranches, worktrees: viewWorktrees, stash: viewStash, reflog: viewReflog, reviews: viewReviews, pipelines: viewPipelinesTab, repos: viewRepos, settings: viewSettings }
   if (!views[state.tab]) state.tab = 'history'
   // Nothing on screen yet (first open, no snapshot): show placeholder rows instead of a blank area.
-  if (!main.querySelector('.view')) {
+  if (!main.querySelector('.view') && state.tab !== 'reviews' && state.tab !== 'pipelines') {
     clear(main).append(h('div', { class: 'view skeleton-list' }, Array.from({ length: 14 }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${35 + ((i * 37) % 45)}%` } })))))
     if (loading) main.prepend(loading)
   }
@@ -2466,6 +2478,7 @@ function closeSheet() {
   const prev = state.sheets[state.sheets.length - 1]
   if (prev) placeSheet(prev.el)
   syncDock()
+  onModalClosed()
 }
 // A press outside the open sheet closes it (the merge request page, pipelines, diffs), like a modal.
 // The docked commit details stay: the graph beside them is meant to be clicked while they are open.
@@ -2486,6 +2499,7 @@ function clearSheets() {
   state.sheets = []
   document.querySelectorAll('.sheet-host > .sheet').forEach((x) => x.remove())
   syncDock()
+  onModalClosed()
 }
 
 /* ---------- split view: on a wide graph the commit details dock to the right ---------- */
@@ -6719,10 +6733,160 @@ async function mergeRequestDialog(target, source, swapped, { fromButton = false 
 
 
 /* =========================================================================
+   Cached list status (age and rate-limit hold notice)
+   ========================================================================= */
+function activeHolds(holds, now = Date.now()) {
+  return (holds || []).filter((x) => x && x.host && x.until > now)
+}
+function ageLine(cache, now = Date.now(), held = false) {
+  if (!cache || cache.at == null) return null
+  const old = typeof cache.interval === 'number' && now - cache.at > 2 * cache.interval
+  if (!cache.failed && !old && !held) return null
+  return t('Updated {when}', { when: ago(cache.at / 1000, now) })
+}
+function holdNotice(holds, now = Date.now()) {
+  const active = activeHolds(holds, now)
+  if (!active.length) return null
+  const byHost = new Map()
+  for (const x of active) {
+    const prev = byHost.get(x.host)
+    const hostScope = x.scope !== 'search'
+    if (!prev) byHost.set(x.host, { until: x.until, hostScope })
+    else {
+      if (x.until > prev.until) prev.until = x.until
+      if (hostScope) prev.hostScope = true
+    }
+  }
+  return [...byHost.entries()]
+    .map(([host, info]) => {
+      const time = new Date(info.until).toLocaleTimeString(LANG)
+      return info.hostScope
+        ? t('{host} asked Git Control to wait. Requests resume at {time}.', { host, time })
+        : t('{host} asked Git Control to pause search requests. Search resumes at {time}.', { host, time })
+    })
+    .join(' ')
+}
+let holdExpireTimer = null
+let holdExpireAt = 0
+function scheduleHoldExpire(now = Date.now()) {
+  const allHolds = [
+    ...(state.reviews?.holds || []),
+    ...(state.repo && pipesCache.get(state.repo)?.data?.holds ? pipesCache.get(state.repo).data.holds : [])
+  ]
+  let earliest = Infinity
+  for (const x of allHolds) {
+    if (x && x.host && x.until > now && x.until < earliest) earliest = x.until
+  }
+  if (!Number.isFinite(earliest)) {
+    clearTimeout(holdExpireTimer)
+    holdExpireTimer = null
+    holdExpireAt = 0
+    return
+  }
+  if (holdExpireTimer && holdExpireAt === earliest) return
+  clearTimeout(holdExpireTimer)
+  holdExpireAt = earliest
+  const delay = Math.max(0, earliest - now) + 25
+  holdExpireTimer = setTimeout(() => {
+    holdExpireTimer = null
+    holdExpireAt = 0
+    updateReviewsStatus()
+    updatePipelinesStatus()
+    scheduleHoldExpire()
+  }, delay)
+}
+function ensureCacheStatusParts(el) {
+  let live = el.querySelector(':scope > .cache-live')
+  if (!live) {
+    clear(el)
+    live = h('div', { class: 'cache-live', role: 'status', 'aria-atomic': 'true' })
+    el.append(live)
+    el.dataset.noticeSig = ''
+    el.dataset.ageSig = ''
+  }
+  return live
+}
+function renderCacheStatus(el, cache, holds, now = Date.now()) {
+  if (!el) return
+  const active = activeHolds(holds, now)
+  const notice = holdNotice(active, now) || ''
+  const age = ageLine(cache, now, active.length > 0) || ''
+  const live = ensureCacheStatusParts(el)
+  if (el.dataset.noticeSig !== notice) {
+    el.dataset.noticeSig = notice
+    clear(live)
+    if (notice) {
+      const ic = icon('alert')
+      ic.setAttribute('aria-hidden', 'true')
+      live.append(h('div', { class: 'banner' }, h('div', { class: 'row' }, ic, h('span', null, notice))))
+    }
+  }
+  if (el.dataset.ageSig !== age) {
+    el.dataset.ageSig = age
+    let ageEl = el.querySelector(':scope > .cache-age-line')
+    if (age) {
+      if (!ageEl) {
+        ageEl = h('div', { class: 'dim cache-age-line', 'aria-live': 'off' })
+        el.append(ageEl)
+      }
+      ageEl.textContent = age
+    } else if (ageEl) {
+      ageEl.remove()
+    }
+  }
+  scheduleHoldExpire(now)
+}
+
+/* =========================================================================
    Reviews: every open pull/merge request you are asked to review or assigned
    ========================================================================= */
-let reviewsLoading = null
+let reviewsPending = null // { repo, seq, p }
+let reviewsInFlight = 0
+let reviewsSeq = 0
+let reviewsDrawnSeq = 0
+let reviewsMoreSeq = 0
+let reviewsMoreFloor = 0
+let reviewsDrawnSig = null
+let reviewsPrefetchedRepo = null
+let lastReviewsAskAt = 0
+let reviewsPollTimer = null
 let rvSearchBox = null
+const reviewsSig = (d) => (d ? JSON.stringify({ repo: d.repo, items: d.items || [], errors: d.errors || [], providers: d.providers || [] }) : null)
+function reviewInterval() {
+  const n = state.reviews?.cache?.interval
+  return typeof n === 'number' && n > 0 ? Math.max(1000, n) : 180000
+}
+function scheduleReviewsPoll() {
+  clearTimeout(reviewsPollTimer)
+  reviewsPollTimer = setTimeout(() => pollReviewsIfDue(), reviewInterval())
+}
+function updateReviewsStatus(now = Date.now()) {
+  const el = document.querySelector('#main .view.reviews [data-rv-status]')
+  if (!el || !state.reviews) return
+  renderCacheStatus(el, state.reviews.cache, state.reviews.holds, now)
+}
+function syncReviewsView() {
+  if (state.tab !== 'reviews') return
+  const drawn = document.querySelector('#main .view.reviews .rv-list')
+  if (drawn && state.reviews && reviewsSig(state.reviews) === reviewsDrawnSig) {
+    updateReviewsStatus()
+    return
+  }
+  renderView({ force: true })
+}
+function remoteHostKey(repo) {
+  const m = typeof repo === 'string' && repo.match(/^ssh:\/\/([^/]+)\//)
+  if (!m) return null
+  try {
+    return decodeURIComponent(m[1])
+  } catch {
+    return m[1]
+  }
+}
+function reviewsEventMatches(msg) {
+  const want = msg && typeof msg === 'object' && msg.host ? String(msg.host) : null
+  return remoteHostKey(state.repo) === want
+}
 /** Comment counts seen per merge request (this device): more than that is "new". */
 const rvSeen = () => store.get('rvSeen', {})
 function rvNewComments(it) {
@@ -6770,36 +6934,49 @@ function mergedStillRunning(it) {
   return it.state === 'merged' && !!it.recent && ciBusy(it) && (it.watched || isMine(it) || it.roles.includes('review') || it.roles.includes('assigned') || it.roles.includes('repo'))
 }
 /**
- * The Review & MR count without opening the tab: the last list at once (from this device), then a
- * fresh one in the background, at most every two minutes per repository.
+ * The Review & MR count without opening the tab: asks the worker once when the panel opens and on a
+ * repository switch (without fresh, so the worker answers from its cache).
  */
 function prefetchReviews() {
-  if (!IN_TAB || !state.repo) return
-  if (!state.reviews || state.reviews.repo !== state.repo) {
-    const cached = store.get('reviewsCache', null)
-    if (cached?.repo === state.repo) (state.reviews = cached), renderTabs()
-  }
-  const fresh = state.reviews?.repo === state.repo && Date.now() - state.reviews.at < 120000
-  if (!fresh && !reviewsLoading) loadReviews(true).catch(() => {})
+  if (!state.repo) return
+  if (reviewsPrefetchedRepo === state.repo && (state.reviews?.repo === state.repo || reviewsPending?.repo === state.repo)) return
+  reviewsPrefetchedRepo = state.repo
+  loadReviews(false, false).catch(() => {})
 }
-async function loadReviews(force, fresh = false) {
-  if (!force && state.reviews && state.reviews.repo === state.repo && Date.now() - state.reviews.at < 120000) return state.reviews
-  if (force && state.rvMore?.repo === state.repo && !mergedLoading) state.rvMore = null // a fresh list: merged ones again too
+function loadReviews(force = false, fresh = false) {
   const repo = state.repo
-  reviewsLoading ||= request('reviews.list', { repo, fresh }, 90000) // fresh: the Refresh button, past the shared answer
+  if (!repo) return Promise.resolve(state.reviews)
+  if (!force && !fresh && reviewsPending?.repo === repo) return reviewsPending.p
+  if (!force && !fresh && state.reviews?.repo === repo && Date.now() - lastReviewsAskAt < reviewInterval()) return Promise.resolve(state.reviews)
+  const seq = ++reviewsSeq
+  lastReviewsAskAt = Date.now()
+  reviewsInFlight++
+  const input = fresh ? { repo, fresh: true } : { repo }
+  const p = request('reviews.list', input, 90000)
     .then((r) => {
-      // a host that did not answer this time keeps its last list (and its error shows above it)
-      const failed = new Set((r.errors || []).map((e) => String(e).split(': ')[0]))
-      const prev = state.reviews?.items || []
-      const kept = prev.filter((it) => failed.has(it.host) && !r.items.some((x) => x.url === it.url))
-      if (kept.length) r = { ...r, items: [...r.items, ...kept].sort((a, b) => b.updated - a.updated) }
-      state.reviews = { ...r, repo, at: Date.now() }
-      store.set('reviewsCache', state.reviews)
+      if (seq < reviewsDrawnSeq || repo !== state.repo) return state.reviews
+      reviewsDrawnSeq = seq
+      const next = { ...r, repo, at: r.cache?.at ?? Date.now() }
+      const changed = !state.reviews || state.reviews.repo !== repo || reviewsSig(next) !== reviewsSig(state.reviews)
+      if (changed) {
+        if (force && state.rvMore?.repo === repo && !mergedLoading) state.rvMore = null
+        reviewsMoreFloor = seq
+        reviewsMoreSeq = Math.max(reviewsMoreSeq, seq)
+      }
+      state.reviews = next
       renderTabs()
+      updateReviewsStatus()
       return state.reviews
     })
-    .finally(() => (reviewsLoading = null))
-  return reviewsLoading
+    .finally(() => {
+      reviewsInFlight = Math.max(0, reviewsInFlight - 1)
+      if (reviewsPending?.seq === seq) reviewsPending = null
+      scheduleReviewsPoll()
+    })
+  p.seq = seq
+  p.repo = repo
+  reviewsPending = { repo, seq, p }
+  return p
 }
 
 let queueChecked = false
@@ -6808,17 +6985,46 @@ async function viewReviews() {
   if (!queueChecked) (queueChecked = true), watchQueue()
   state.rvSel ||= new Set()
   const root = h('div', { class: 'view reviews' })
-  // Show at once: the last list (even from an earlier session) while a fresh one loads behind it.
-  if (!state.reviews) state.reviews = store.get('reviewsCache', null)
-  const stale = !state.reviews || state.reviews.repo !== state.repo || Date.now() - state.reviews.at >= 120000
-  if (stale) {
-    const p = loadReviews(true).then(() => state.tab === 'reviews' && renderView({ force: true }))
-    if (!state.reviews) {
-      p.catch((e) => state.tab === 'reviews' && clear(root).append(h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))))
+  const reqRepo = state.repo
+  const need = !state.reviews || state.reviews.repo !== reqRepo
+  if (need) {
+    const p = loadReviews(false, false)
+    const settled = await Promise.race([p.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 60))])
+    if (!settled && (!state.reviews || state.reviews.repo !== state.repo)) {
+      reviewsDrawnSig = null
+      p.then(
+        () => state.tab === 'reviews' && state.repo === reqRepo && (p.seq == null || p.seq >= reviewsDrawnSeq) && syncReviewsView(),
+        (e) => {
+          if (state.tab !== 'reviews' || state.repo !== reqRepo || (p.seq != null && p.seq < reviewsDrawnSeq)) return
+          if (p.seq != null) reviewsDrawnSeq = Math.max(reviewsDrawnSeq, p.seq)
+          if (root.isConnected) clear(root).append(h('div', { class: 'empty', role: 'status', 'aria-atomic': 'true' }, icon('alert', 28), h('div', null, e.message)))
+        }
+      )
       root.append(h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
       return root
     }
-    p.catch(() => {})
+    if (!state.reviews || state.reviews.repo !== state.repo) {
+      reviewsDrawnSig = null
+      const err = await p.then(() => null, (e) => e)
+      if (err) {
+        if (state.repo !== reqRepo || (p.seq != null && p.seq < reviewsDrawnSeq)) {
+          root.append(h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
+          return root
+        }
+        if (p.seq != null) reviewsDrawnSeq = Math.max(reviewsDrawnSeq, p.seq)
+        root.append(h('div', { class: 'empty', role: 'status', 'aria-atomic': 'true' }, icon('alert', 28), h('div', null, err.message)))
+        return root
+      }
+      if (!state.reviews || state.reviews.repo !== state.repo) {
+        if (reviewsPending?.repo === state.repo) {
+          reviewsPending.p.then(() => state.tab === 'reviews' && syncReviewsView(), () => {})
+        }
+        root.append(h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
+        return root
+      }
+    }
+  } else {
+    pollReviewsIfDue()
   }
   const data = state.reviews
   const filter = RV_TABS.some(([k]) => k === state.reviewFilter) ? state.reviewFilter : 'todo'
@@ -6868,8 +7074,27 @@ async function viewReviews() {
           [['all', t('Everyone'), t('Every open one')], ['me', t('For me'), t('Asked to review or assigned to me')], ['can', t('Can merge'), t('The ones you may merge, assigned to you or not')], ['mine', t('Mine'), t('Opened by me')]].map(([k, l, tip]) => h('button', { class: who === k ? 'on' : '', title: tip, onClick: () => (store.set('rvWho', k), state.rvSel.clear(), renderView({ force: true })) }, l, k === 'me' && scoped.some(needsMe) ? h('span', { class: 'rv-n hot' }, String(scoped.filter(needsMe).length)) : null))
         ),
       h('span', { class: 'grow' }),
-      h('span', { class: 'dim rv-updated', style: { fontSize: '11.5px' } }, t('Updated {when}', { when: ago(data.at / 1000) })),
-      h('button', { class: 'btn sm', onClick: async (e) => ((e.currentTarget.disabled = true), await loadReviews(true, true).catch((err) => toast(err.message, 'error')), renderView({ force: true })) }, icon('refresh', 12), t('Refresh'))
+      h(
+        'button',
+        {
+          class: 'btn sm',
+          onClick: async (e) => {
+            const b = e.currentTarget
+            b.disabled = true
+            try {
+              loadBranchMr({ force: true })
+              await loadReviews(true, true)
+            } catch (err) {
+              toast(err.message, 'error')
+            } finally {
+              b.disabled = false
+              syncReviewsView()
+            }
+          }
+        },
+        icon('refresh', 12),
+        t('Refresh')
+      )
     )
   )
 
@@ -6931,7 +7156,10 @@ async function viewReviews() {
       )
     )
   }
-  for (const e of data.errors || []) root.append(h('div', { class: 'banner' }, h('div', { class: 'row' }, icon('alert'), h('span', null, e))))
+  for (const e of data.errors || []) root.append(h('div', { class: 'banner', role: 'status', 'aria-atomic': 'true' }, h('div', { class: 'row' }, icon('alert'), h('span', null, e))))
+  const statusEl = h('div', { 'data-rv-status': '', class: 'cache-status' })
+  renderCacheStatus(statusEl, data.cache, data.holds)
+  root.append(statusEl)
 
   const whoFn = { me: (it) => forMe(it) || mergedStillRunning(it), can: (it) => it.canMerge === true && isOpenMr(it), mine: (it) => isMine(it), all: () => true }[who] || (() => true)
   const fn0 = RV_TABS.find(([k]) => k === filter)[2]
@@ -7057,6 +7285,7 @@ async function viewReviews() {
   }
   root.append(bulk)
   drawBulk()
+  reviewsDrawnSig = reviewsSig(data)
   return root
 }
 
@@ -7235,8 +7464,8 @@ async function refreshReviewsAfterAction() {
   renderTabs()
   await new Promise((r) => setTimeout(r, 700))
   loadBranchMr({ force: true }) // a merge, close or approval may have changed the branch's open merge requests; not behind the slow list
-  await loadReviews(true).catch(() => {})
-  if (state.tab === 'reviews') renderView({ force: true })
+  await loadReviews(true, false).catch(() => {})
+  if (state.tab === 'reviews') syncReviewsView()
 }
 
 /** Merged ones grouped by day: Today, Yesterday, This week, then the month. */
@@ -7257,20 +7486,24 @@ let mergedLoading = null
 /** One page of merged ones into state.rvMore; the list redraws when it lands. */
 function loadMerged(page) {
   const repo = state.repo
+  const seq = ++reviewsSeq
   mergedLoading = request('reviews.moreMerged', { repo, page }, 60000)
     .then((r) => {
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) return
+      reviewsMoreSeq = seq
       const prev = page > 1 && state.rvMore?.repo === repo ? state.rvMore.items : []
       const got = r.items || []
       state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
       if (page > 1 && !got.length) toast(t('No older merged merge requests'))
     })
     .catch((e) => {
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) return
       if (page === 1) state.rvMore = { repo, page: 1, more: false, items: [], error: e.message }
       else toast(e.message, 'error')
     })
     .finally(() => {
       mergedLoading = null
-      if (state.tab === 'reviews' && state.repo === repo) renderView({ force: true })
+      if (state.tab === 'reviews' && state.repo === repo && seq >= reviewsMoreFloor) renderView({ force: true })
     })
   return mergedLoading
 }
@@ -7290,21 +7523,36 @@ function moreMergedFooter(data, extra, filtering) {
     return foot
   }
   const btn = h('button', { class: 'btn rv-more-btn', title: t('Load the next older merged merge requests') }, icon('down', 12), t('Show more merged'))
+  const resetBtn = () => {
+    if (!btn.isConnected) return
+    btn.disabled = false
+    clear(btn).append(icon('down', 12), t('Show more merged'))
+  }
   btn.addEventListener('click', async () => {
     btn.disabled = true
     clear(btn).append(h('span', { class: 'spinner sm' }), t('Loading older merged…'))
+    const repo = state.repo
     const page = (extra?.page || 1) + 1
+    const seq = ++reviewsSeq
     try {
-      const r = await request('reviews.moreMerged', { repo: state.repo, page }, 60000)
-      const prev = state.rvMore?.repo === state.repo ? state.rvMore.items : []
+      const r = await request('reviews.moreMerged', { repo, page }, 60000)
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+        resetBtn()
+        return
+      }
+      reviewsMoreSeq = seq
+      const prev = state.rvMore?.repo === repo ? state.rvMore.items : []
       const got = r.items || []
-      state.rvMore = { repo: state.repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+      state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
       renderView({ force: true })
       if (!got.length) toast(t('No older merged merge requests'))
     } catch (e) {
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+        resetBtn()
+        return
+      }
       toast(e.message, 'error')
-      btn.disabled = false
-      clear(btn).append(icon('down', 12), t('Show more merged'))
+      resetBtn()
     }
   })
   foot.append(btn)
@@ -7879,7 +8127,6 @@ const pipeBadge = (st) => h('span', { class: `ci ci-${st} pipe-state` }, ciIcon(
 /* =========================================================================
    Pipelines tab: the latest runs of every branch in one place
    ========================================================================= */
-let pipesTimer = null
 const PIPE_SRC = { push: t('push'), merge_request_event: t('merge request'), pull_request: t('pull request'), schedule: t('schedule'), web: t('run by hand'), api: 'API', trigger: t('trigger'), pipeline: t('downstream'), parent_pipeline: t('child'), workflow_dispatch: t('run by hand'), chat: t('chat'), external: t('external') }
 /** A pipeline's ref the way GitLab shows it: a merge request as !N, a tag with its icon, else the branch. */
 function refChip(p) {
@@ -7889,51 +8136,173 @@ function refChip(p) {
   if (p.tag) return h('span', { class: 'ref tag', title: t('Tag {name}', { name: p.branch }) }, icon('tag', 10), h('span', { class: 'ref-t' }, p.branch))
   return h('span', { class: 'ref', title: p.branch }, icon('branch', 10), h('span', { class: 'ref-t' }, p.branch || '?'))
 }
-// The last list per repository: the tab shows it at once, then refreshes in the background.
-const pipesCache = new Map() // repo → { at, data, full }
-let pipesLoading = null
-function refreshPipes(repo) {
-  if (pipesLoading?.repo === repo) return pipesLoading.p
-  const had = pipesCache.get(repo)
-  // first time: the bare list first (one request), so rows show while the details load
-  const steps = had?.full ? [{ all: true }] : [{ all: true, light: true }, { all: true }]
-  const redraw = () => state.repo === repo && state.tab === 'pipelines' && !document.querySelector('.overlay, .sheet') && renderView({ force: true })
-  const p = (async () => {
-    try {
-      for (const args of steps) {
-        const data = await call('pipelines', args)
-        pipesCache.set(repo, { at: Date.now(), data, full: !args.light })
-        if (args.light) redraw() // the rows now; the details follow
+// Keeps only what is currently on screen for the active repository, to compare before redrawing.
+const pipesCache = new Map() // repo -> { at, data, error, sig }
+let pipesLoading = null // { repo, seq, p }
+let pipesSeq = 0
+let pipesDrawnSeq = 0
+let pipesDrawnSig = null
+let pipesDrawnRepo = null
+let pipesShownRepo = null
+const pipeSurfaceId =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `p-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
+let pipeWatchRepo = null
+let pipeWatchTimer = null
+let pipeWatchAt = { repo: null, at: null }
+
+const pipesSig = (d) => (d ? JSON.stringify({ kind: d.kind, host: d.host, web: d.web, items: d.items || [] }) : null)
+const shouldWatchPipes = () => Boolean(state.repo && state.tab === 'pipelines' && isShown())
+
+function updatePipelinesStatus(now = Date.now()) {
+  const el = document.querySelector('#main .view.pipes-tab [data-pl-status]')
+  const data = state.repo && pipesCache.get(state.repo)?.data
+  if (!el || !data) return
+  renderCacheStatus(el, data.cache, data.holds, now)
+}
+
+function onModalClosed() {
+  if (document.querySelector('.overlay, .sheet')) return
+  if (state.tab === 'pipelines' && state.repo && document.querySelector('#main .view.pipes-tab')) {
+    syncPipesView(state.repo)
+  }
+}
+
+function syncPipesView(repo) {
+  if (state.repo !== repo || state.tab !== 'pipelines') return
+  const c = pipesCache.get(repo)
+  if (!c) return
+  if (c.error && pipesLoading?.repo !== repo) {
+    const drawn = document.querySelector('#main .view.pipes-tab .pipe-list')
+    const errShown = document.querySelector('#main .view.pipes-tab .empty')?.textContent?.includes(c.error)
+    if (drawn || !errShown) renderView({ force: true })
+    return
+  }
+  if (document.querySelector('.overlay, .sheet')) return
+  const drawn = document.querySelector('#main .view.pipes-tab .pipe-list')
+  if (drawn && c.data && pipesDrawnRepo === repo && c.sig === pipesDrawnSig) {
+    updatePipelinesStatus()
+    return
+  }
+  renderView({ force: true })
+}
+
+function sendPipeWatch(repo, visible) {
+  if (!repo) return
+  request('pipelines.watch', { repo, visible, id: pipeSurfaceId }, 15000)
+    .then((r) => {
+      if (!visible || !r || !('at' in r)) return
+      if (repo !== state.repo || state.tab !== 'pipelines') return
+      const prevAt = pipeWatchAt.repo === repo ? pipeWatchAt.at : null
+      const nextAt = r.at ?? null
+      pipeWatchAt = { repo, at: nextAt }
+      const shownAt = pipesCache.get(repo)?.data?.cache?.at ?? null
+      if (nextAt == null) {
+        if (prevAt != null && shownAt != null) {
+          refreshPipes(repo, { force: true }).catch(() => {})
+        }
+        return
       }
-    } catch (e) {
-      // no list yet: the tab says why; a list already shown stays, with a toast
-      if (!pipesCache.get(repo)?.data) pipesCache.set(repo, { at: Date.now(), error: e.message })
-      else if (state.tab === 'pipelines' && state.repo === repo) toast(e.message, 'error') // not for a repo left behind
-    } finally {
-      pipesLoading = null
-      redraw()
-    }
-  })()
-  pipesLoading = { repo, p }
+      if (shownAt != null && nextAt > shownAt && pipesLoading?.repo !== repo) {
+        refreshPipes(repo, { force: true }).catch(() => {})
+      }
+    })
+    .catch(() => {})
+}
+
+function syncPipeWatch() {
+  const want = shouldWatchPipes() ? state.repo : null
+  if (want === pipeWatchRepo) return
+  const prev = pipeWatchRepo
+  pipeWatchRepo = want
+  clearInterval(pipeWatchTimer)
+  pipeWatchTimer = null
+  if (prev) sendPipeWatch(prev, false)
+  if (want) {
+    sendPipeWatch(want, true)
+    pipeWatchTimer = setInterval(() => {
+      if (shouldWatchPipes() && state.repo === pipeWatchRepo) sendPipeWatch(pipeWatchRepo, true)
+      else syncPipeWatch()
+    }, 10000)
+  }
+}
+
+function stopPipeWatch() {
+  if (!pipeWatchRepo) return
+  const prev = pipeWatchRepo
+  pipeWatchRepo = null
+  clearInterval(pipeWatchTimer)
+  pipeWatchTimer = null
+  sendPipeWatch(prev, false)
+}
+
+function refreshPipes(repo, { force = false, fresh = false, sync = true } = {}) {
+  if (!repo) return Promise.resolve()
+  if (!force && !fresh && pipesLoading?.repo === repo) return pipesLoading.p
+  const seq = ++pipesSeq
+  const args = fresh ? { all: true, fresh: true } : { all: true }
+  const p = request('git', { op: 'pipelines', repo, args }, 120000)
+    .then((data) => {
+      if (pipesLoading?.seq === seq) pipesLoading = null
+      if (seq < pipesDrawnSeq || repo !== state.repo) return
+      pipesDrawnSeq = seq
+      const sig = pipesSig(data)
+      pipesCache.clear()
+      pipesCache.set(repo, { at: data.cache?.at ?? Date.now(), data, sig })
+      if (sync) syncPipesView(repo)
+    })
+    .catch((e) => {
+      if (pipesLoading?.seq === seq) pipesLoading = null
+      if (seq < pipesDrawnSeq || repo !== state.repo) return
+      pipesDrawnSeq = seq
+      pipesCache.clear()
+      pipesCache.set(repo, { at: Date.now(), error: e.message })
+      if (pipesDrawnRepo === repo) pipesDrawnSig = null
+      if (sync) syncPipesView(repo)
+    })
+    .finally(() => {
+      if (pipesLoading?.seq === seq) pipesLoading = null
+    })
+  pipesLoading = { repo, seq, p }
   return p
 }
+
 async function viewPipelinesTab() {
-  clearTimeout(pipesTimer)
+  syncPipeWatch()
   const root = h('div', { class: 'view pipes-tab' })
   const repo = state.repo
-  const c = pipesCache.get(repo)
-  // stale (or details missing): refresh in the background; a failure waits for Try again
-  if (!pipesLoading && !c?.error && (!c || !c.full || Date.now() - c.at > 4000)) refreshPipes(repo)
-  if (!c?.data) {
-    if (c?.error && !pipesLoading) {
-      root.append(h('div', { class: 'empty' }, icon('pipeline', 28), h('div', null, c.error), h('div', { class: 'dim' }, t('Pipelines show for repositories on GitHub, GitLab or Bitbucket that your Git login can reach.')), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: () => (pipesCache.delete(repo), renderView({ force: true })) }, icon('refresh', 12), t('Try again'))))
+  let pending = null
+  if (pipesShownRepo !== repo) {
+    pipesShownRepo = repo
+    const had = pipesCache.get(repo)
+    pending = refreshPipes(repo, { sync: !!(had?.data || had?.error) })
+  } else if (!pipesCache.get(repo)?.data && !pipesCache.get(repo)?.error) {
+    pending = pipesLoading?.repo === repo ? pipesLoading.p : refreshPipes(repo, { sync: false })
+  }
+  if (pending && !pipesCache.get(repo)?.data && !pipesCache.get(repo)?.error) {
+    const settled = await Promise.race([pending.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 60))])
+    if (!settled && !pipesCache.get(repo)?.data && !pipesCache.get(repo)?.error) {
+      pipesDrawnSig = null
+      pipesDrawnRepo = null
+      pending.finally(() => syncPipesView(repo))
+      root.append(h('div', { class: 'skeleton-list' }, ...Array.from({ length: 6 }, () => h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })))))
       return root
     }
+  }
+  const c = pipesCache.get(repo)
+  if (!c?.data) {
+    pipesDrawnSig = null
+    pipesDrawnRepo = null
+    if (c?.error && pipesLoading?.repo !== repo) {
+      root.append(h('div', { class: 'empty', role: 'status', 'aria-atomic': 'true' }, icon('pipeline', 28), h('div', null, c.error), h('div', { class: 'dim' }, t('Pipelines show for repositories on GitHub, GitLab or Bitbucket that your Git login can reach.')), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: () => (pipesCache.delete(repo), (pipesShownRepo = null), renderView({ force: true })) }, icon('refresh', 12), t('Try again'))))
+      return root
+    }
+    if (pipesLoading?.repo === repo) pipesLoading.p.finally(() => syncPipesView(repo))
     root.append(h('div', { class: 'skeleton-list' }, ...Array.from({ length: 6 }, () => h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })))))
     return root
   }
   const data = c.data
-  const updating = !!pipesLoading && pipesLoading.repo === repo
   const f = (state.pipeFilter ||= { state: 'all', text: '' })
   const counts = { all: data.items.length, running: 0, failed: 0, passed: 0 }
   for (const p of data.items) {
@@ -7952,9 +8321,37 @@ async function viewPipelinesTab() {
     ].map(([k, l]) => h('button', { class: f.state === k ? 'on' : '', onClick: () => ((f.state = k), renderView({ force: true })) }, l, h('span', { class: `rv-n ${k === 'failed' && counts.failed ? 'hot-bad' : k === 'running' && counts.running ? 'hot' : ''}` }, String(counts[k]))))
   )
   const search = h('input', { type: 'text', class: 'rv-search', placeholder: t('Filter by branch, title or who started it…'), value: f.text, onInput: (e) => ((f.text = e.target.value), draw()) })
+  const statusEl = h('div', { 'data-pl-status': '', class: 'cache-status' })
+  renderCacheStatus(statusEl, data.cache, data.holds)
   root.append(
-    h('div', { class: 'history-bar' }, chips, h('span', { class: 'grow' }), h('span', { class: 'dim', style: { fontSize: '11.5px' } }, `${{ github: 'GitHub Actions', bitbucket: 'Bitbucket Pipelines' }[data.kind] || 'GitLab CI'} · ${data.host}`), h('button', { class: 'btn sm', onClick: () => openLink(data.web) }, icon('open', 12), t('Open in browser')), h('button', { class: 'btn sm pipes-refresh', disabled: updating, title: updating ? t('Updating…') : t('Refresh'), onClick: () => refreshPipes(repo).then(() => {}) }, updating ? h('span', { class: 'spinner sm' }) : icon('refresh', 12), updating ? t('Updating') : t('Refresh'))),
-    h('div', { class: 'rv-filters' }, h('div', { class: 'rv-search-wrap' }, icon('search', 12), search))
+    h(
+      'div',
+      { class: 'history-bar' },
+      chips,
+      h('span', { class: 'grow' }),
+      h('span', { class: 'dim', style: { fontSize: '11.5px' } }, `${{ github: 'GitHub Actions', bitbucket: 'Bitbucket Pipelines' }[data.kind] || 'GitLab CI'} · ${data.host}`),
+      h('button', { class: 'btn sm', onClick: () => openLink(data.web) }, icon('open', 12), t('Open in browser')),
+      h(
+        'button',
+        {
+          class: 'btn sm pipes-refresh',
+          title: t('Refresh'),
+          onClick: async (e) => {
+            const b = e.currentTarget
+            b.disabled = true
+            try {
+              await refreshPipes(repo, { force: true, fresh: true })
+            } finally {
+              b.disabled = false
+            }
+          }
+        },
+        icon('refresh', 12),
+        t('Refresh')
+      )
+    ),
+    h('div', { class: 'rv-filters' }, h('div', { class: 'rv-search-wrap' }, icon('search', 12), search)),
+    statusEl
   )
   const list = h('div', { class: 'pipe-list' })
   root.append(list)
@@ -7984,8 +8381,8 @@ async function viewPipelinesTab() {
       )
   }
   draw()
-  // runs still going: look again shortly while the tab is open
-  if (counts.running) pipesTimer = setTimeout(() => state.tab === 'pipelines' && !document.querySelector('.overlay, .sheet') && renderView({ force: true }), 15000)
+  pipesDrawnSig = c.sig
+  pipesDrawnRepo = repo
   return root
 }
 
@@ -8325,20 +8722,22 @@ async function loadCi() {
   }
 }
 setInterval(loadCi, 15000)
-// The Review & MR count: fetched in the background (soon after opening, on a repo switch, then every
-// 3 minutes) so the tab shows how many wait for you without opening it.
-let reviewsPolledFor = null
-function pollReviews() {
-  if (!state.repo || !isShown() || reviewsLoading) return
-  const fresh = state.reviews && state.reviews.repo === state.repo && Date.now() - state.reviews.at < 170000
-  if (fresh && reviewsPolledFor === state.repo) return
-  reviewsPolledFor = state.repo
-  loadReviews(true)
-    .then(() => state.tab === 'reviews' && renderView({ force: true }))
+// Re-read the worker's cached inbox at most once per cache.interval while shown (for clients that
+// receive no worker posts), without passing fresh so no service request is added.
+function pollReviewsIfDue() {
+  if (!state.repo || !isShown() || reviewsInFlight > 0) return
+  if (Date.now() - lastReviewsAskAt < reviewInterval()) return
+  loadReviews(true, false)
+    .then(() => state.tab === 'reviews' && syncReviewsView())
     .catch(() => {})
 }
-setTimeout(pollReviews, 4000)
-setInterval(() => ((reviewsPolledFor = state.reviews?.repo === state.repo && Date.now() - (state.reviews?.at || 0) < 170000 ? state.repo : null), pollReviews()), 15000)
+function minuteTick() {
+  updateReviewsStatus()
+  updatePipelinesStatus()
+  pollReviewsIfDue()
+}
+setInterval(minuteTick, 60000)
+window.__gitxTick = minuteTick
 
 async function undoLast() {
   let u
@@ -9036,8 +9435,82 @@ if (hasOrca) {
   try {
     // shown now: at once; hidden (another tab in front, Orca brings this one up next): when it shows
     window.orca.plugin?.on?.('ui.show', (ui = {}) => (isShown() ? applyUi(ui) : (queuedUi = ui)))
-    // the status bar's ↻ checked MR / PR now: an open MR / PR tab reads the new list
-    window.orca.plugin?.on?.('reviews.changed', () => (loadBranchMr({ force: true }), state.tab === 'reviews' && loadReviews(true, true).then(() => renderView({ force: true }), () => {})))
+    // the worker updated the inbox: re-read from the cache (without fresh) and update badge and view
+    window.orca.plugin?.on?.('reviews.changed', (msg) => {
+      if (!reviewsEventMatches(msg)) return
+      if (!state.repo) return
+      loadReviews(true, false)
+        .then(() => state.tab === 'reviews' && syncReviewsView())
+        .catch(() => {})
+    })
+    window.orca.plugin?.on?.('pipelines.changed', (msg) => {
+      const repo = msg && typeof msg === 'object' ? msg.repo : null
+      if (!repo || !state.repo || !sameRepoPath(repo, state.repo)) return
+      if (state.tab !== 'pipelines') {
+        pipesDrawnSeq = ++pipesSeq
+        pipesLoading = null
+        pipesCache.clear()
+        pipesDrawnSig = null
+        pipesDrawnRepo = null
+        pipesShownRepo = null
+        pipeWatchAt = { repo: null, at: null }
+        return
+      }
+      refreshPipes(state.repo, { force: true }).catch(() => {})
+    })
+    window.orca.plugin?.on?.('cache.cleared', () => {
+      reviewsDrawnSeq = ++reviewsSeq
+      reviewsMoreSeq = reviewsDrawnSeq
+      reviewsMoreFloor = reviewsDrawnSeq
+      pipesDrawnSeq = ++pipesSeq
+      reviewsPending = null
+      pipesLoading = null
+      pipeWatchAt = { repo: null, at: null }
+      state.reviews = null
+      state.rvMore = null
+      reviewsDrawnSig = null
+      reviewsPrefetchedRepo = null
+      pipesCache.clear()
+      pipesDrawnSig = null
+      pipesDrawnRepo = null
+      pipesShownRepo = null
+      scheduleHoldExpire()
+      renderTabs()
+      if (!state.repo) return
+      if (state.tab === 'reviews') {
+        clear($('#main')).append(
+          h(
+            'div',
+            { class: 'view reviews' },
+            h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })))
+          )
+        )
+        const reqRepo = state.repo
+        const p = loadReviews(true, true)
+        p.then(
+          () => state.tab === 'reviews' && state.repo === reqRepo && (p.seq == null || p.seq >= reviewsDrawnSeq) && syncReviewsView(),
+          (e) => {
+            if (state.tab !== 'reviews' || state.repo !== reqRepo || (p.seq != null && p.seq < reviewsDrawnSeq)) return
+            if (p.seq != null) reviewsDrawnSeq = Math.max(reviewsDrawnSeq, p.seq)
+            clear($('#main')).append(h('div', { class: 'view reviews' }, h('div', { class: 'empty', role: 'status', 'aria-atomic': 'true' }, icon('alert', 28), h('div', null, e.message))))
+          }
+        )
+      } else {
+        if (state.tab === 'pipelines') {
+          pipesShownRepo = state.repo
+          clear($('#main')).append(
+            h(
+              'div',
+              { class: 'view pipes-tab' },
+              h('div', { class: 'skeleton-list' }, ...Array.from({ length: 6 }, () => h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
+            )
+          )
+          refreshPipes(state.repo, { force: true, fresh: true }).catch(() => {})
+        }
+        reviewsPrefetchedRepo = state.repo
+        loadReviews(true, false).catch(() => {})
+      }
+    })
   } catch {}
   setTimeout(() => request('ui.pending', {}).then((p) => p && applyUi(p), () => {}), 800)
 }
@@ -9138,6 +9611,7 @@ if (IN_TAB) {
     const wasHidden = shown === false
     shown = now
     request('graph.visible', { visible: now }).catch(() => {})
+    syncPipeWatch()
     // back on screen after another project: one quiet check instead of polling while hidden
     if (now && wasHidden) pollStatus(true)
     if (now && queuedUi) (applyUi(queuedUi), (queuedUi = null)) // asked for while it was hidden
@@ -9151,9 +9625,13 @@ window.addEventListener('focus', () => (state.pinned ? pollStatus() : followFocu
 // workspace.changed may not fire for every switch, so also re-check the focused worktree now and then.
 setInterval(() => followFocus(), 5000)
 setInterval(pollStatus, 4000)
+window.addEventListener('pagehide', stopPipeWatch)
 // back from another panel (e.g. a push in Orca's own Git view): look for changes at once
 window.addEventListener('focus', () => pollStatus())
-document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && pollStatus())
+document.addEventListener('visibilitychange', () => {
+  syncPipeWatch()
+  if (document.visibilityState === 'visible') (pollStatus(), updateReviewsStatus(), updatePipelinesStatus(), pollReviewsIfDue())
+})
 /**
  * Light theme: Orca passes its colors as --orca-* variables, not a class. Read the background's
  * luminance and set html.light, again whenever Orca rewrites the variables (theme switch).

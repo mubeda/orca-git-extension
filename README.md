@@ -209,6 +209,23 @@ the sidebar each keep their own level.
 
 AI features use the Claude Code or Codex CLI you have installed (Settings → Plugins → Git Control).
 
+### Local cache and Clear cache
+After a restart or reload, **MR / PR** and **Pipelines** show their last known lists at once and refresh in the
+background within each service's request limits. When a list is older than expected or its last refresh failed, a line
+above it shows its age (`Updated 10m ago`); when a host asks Git Control to pause because a rate limit was reached,
+a notice names the host and when it resumes (for a host-wide limit, nothing is sent to that host until then; for a
+search-only limit such as GitHub search, only search requests pause while other requests continue).
+
+Run **Git Control: Clear cache** from Orca's command palette to empty the cache and load open views from the service
+again (active rate-limit holds stay in place).
+
+The cache stores the merge request inbox, pipeline lists and details of finished pipelines, tied to your signed-in
+account and machine. Merge request diffs, job logs and credentials are never written to disk. The cache file
+(`cache-v1.sqlite`) lives in `~/Library/Caches/git-control` on macOS, `%LOCALAPPDATA%\git-control\Cache` on Windows
+and `$XDG_CACHE_HOME/git-control` (or `~/.cache/git-control`) on Linux. Unused entries are removed after 30 days, the
+file is capped at 100 MB (least recently read entries removed first), and if the file cannot be used Git Control falls
+back to memory only without error. Set `GITX_CACHE=off` in the environment to run without a cache file.
+
 ## Languages
 
 Git Control speaks English, 简体中文 (Simplified Chinese), 日本語 (Japanese), Español (Spanish) and ไทย (Thai).

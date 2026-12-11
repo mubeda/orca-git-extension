@@ -1565,6 +1565,10 @@ body.compact .rb-row, .side-panel .rb-row { flex-wrap: wrap; }
 
 /* Review & MR filters */
 .rv-filters { display: flex; align-items: center; gap: 8px; padding: 0 16px 10px; flex-wrap: wrap; }
+.cache-status .banner { margin: 0 16px 8px; }
+.cache-live:empty { display: none; }
+.cache-age { font-size: 11.5px; }
+.cache-age-line { padding: 0 16px 6px; font-size: 11.5px; }
 .rv-search-wrap { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--raised); color: var(--t3); }
 .rv-search { flex: 1; min-width: 0; border: 0 !important; background: transparent !important; box-shadow: none !important; padding-left: 0 !important; }
 .rv-sel { max-width: 200px; }

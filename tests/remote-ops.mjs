@@ -17,6 +17,7 @@ fs.writeFileSync(gcfg, `[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBran
 process.env.GIT_CONFIG_GLOBAL = gcfg
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GITX_CACHE = 'off'
+delete process.env.GITX_CACHE_DIR
 
 // the stand-ins for ssh and Orca's CLI: Node scripts, so the test runs on Windows, macOS and Linux
 const sshLog = path.join(W, 'ssh.log')
@@ -454,6 +455,97 @@ try {
   ok(asks() === asked + 1, 'and it is asked again in the background', `asked ${asks() - asked} more`)
   Date.now = realNow
   fs.rmSync(orcaSlow)
+
+  // Task 6.4(c): same path, two machines (with GITX_CACHE_DIR enabled on a fresh worker)
+  {
+    const srvApp = path.join(W, 'srv', 'app')
+    fs.mkdirSync(srvApp, { recursive: true })
+    g(srvApp, 'init', '-q', '-b', 'main')
+    fs.writeFileSync(path.join(srvApp, 'f.txt'), '1\n')
+    g(srvApp, 'add', '.')
+    g(srvApp, 'commit', '-qm', 'init')
+
+    let pipeId = 100
+    let pipeTitle = 'Pipeline V1'
+    let pipeReqs = 0
+    const gl = http.createServer((rq, rs) => {
+      rq.resume()
+      rq.on('end', () => {
+        const u = new URL(rq.url, 'http://127.0.0.1')
+        const p = u.pathname.replace(/^\/api\/v4/, '')
+        const send = (code, obj) => (rs.writeHead(code, { 'Content-Type': 'application/json' }), rs.end(JSON.stringify(obj)))
+        if (p === '/user') return send(200, { id: 1, username: 'me' })
+        if (p.endsWith('/pipelines')) {
+          pipeReqs++
+          return send(200, [{ id: pipeId, status: 'success', ref: 'main', sha: `sha${pipeId}00000`, web_url: `http://${glHost}/team/app/-/pipelines/${pipeId}`, created_at: '2026-12-10T10:00:00Z', updated_at: '2026-12-10T10:01:00Z', source: 'push', user: { username: 'me' } }])
+        }
+        if (/\/pipelines\/\d+\/jobs$/.test(p)) return send(200, [{ id: 500 + pipeId, name: pipeTitle, stage: pipeTitle, status: 'success', duration: 10, web_url: `http://${glHost}/team/app/-/jobs/${500 + pipeId}` }])
+        if (/\/repository\/commits\//.test(p)) return send(200, { id: `sha${pipeId}00000`, title: pipeTitle })
+        send(200, [])
+      })
+    })
+    await new Promise((r) => gl.listen(0, '127.0.0.1', r))
+    const glHost = `127.0.0.1:${gl.address().port}`
+    g(srvApp, 'remote', 'add', 'origin', `http://${glHost}/team/app.git`)
+    g(srvApp, 'config', 'gitcontrol.provider', 'gitlab')
+    // Hide real gh/glab and configure the server home's Git login for this fake GitLab host
+    const savedPath = process.env.PATH
+    process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b)))).join(path.delimiter)
+    fs.writeFileSync(path.join(W, 'home', '.gitconfig'), `[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBranch = main\n[credential "http://${glHost}"]\n\thelper = "!f() { echo username=me; echo password=shared-token; }; f"\n`)
+
+    const prevCache = process.env.GITX_CACHE
+    const prevCacheDir = process.env.GITX_CACHE_DIR
+    delete process.env.GITX_CACHE
+    process.env.GITX_CACHE_DIR = path.join(W, 'remote-cache')
+
+    const cHandlers = {}
+    const cStorage = new Map()
+    const cMod = await import(pathToFileURL(path.resolve(ROOT, '../worker/main.mjs')).href + '?remoteCache=1')
+    cMod.default({
+      panels: { handle: (n, f) => (cHandlers[n] = f), post() {} },
+      host: {
+        has: (m) => ['storage.get', 'storage.set', 'settings.get'].includes(m),
+        call: async (m, p) => {
+          if (m === 'storage.get') return { value: cStorage.has(p.key) ? structuredClone(cStorage.get(p.key)) : undefined }
+          if (m === 'storage.set') return (cStorage.set(p.key, structuredClone(p.value)), { ok: true })
+          return { settings: {} }
+        }
+      },
+      commands: { register() {} },
+      events: { on() {} },
+      log() {}
+    })
+    await cMod._test.ready
+    try {
+      const locA = `ssh://server-a${sp(srvApp)}`
+      const locB = `ssh://server-b${sp(srvApp)}`
+      const a1 = await cHandlers.git({ op: 'pipelines', repo: locA, args: { all: true } })
+      const reqAfterA = pipeReqs
+      ok(a1.items?.[0]?.commitTitle === 'Pipeline V1' && reqAfterA >= 1, 'same path, two machines: server A loads from service', JSON.stringify({ title: a1.items?.[0]?.commitTitle, reqAfterA }))
+
+      const b1 = await cHandlers.git({ op: 'pipelines', repo: locB, args: { all: true } })
+      ok(pipeReqs > reqAfterA && b1.cache?.fromCache === false && b1.items?.[0]?.commitTitle === 'Pipeline V1', 'same path, two machines: first call for B reaches server despite A cached', JSON.stringify({ pipeReqs, reqAfterA, cache: b1.cache }))
+
+      pipeId = 101
+      pipeTitle = 'Pipeline V2'
+      const a2 = await cHandlers.git({ op: 'pipelines', repo: locA, args: { all: true, fresh: true } })
+      const bCached = await cHandlers.git({ op: 'pipelines', repo: locB, args: { all: true } })
+      const b2 = await cHandlers.git({ op: 'pipelines', repo: locB, args: { all: true, fresh: true } })
+      ok(
+        a2.items?.[0]?.commitTitle === 'Pipeline V2' && bCached.items?.[0]?.commitTitle === 'Pipeline V1' && bCached.cache?.fromCache === true && b2.items?.[0]?.commitTitle === 'Pipeline V2',
+        'same path, two machines: refreshing A leaves B on its earlier answer until B refreshes',
+        JSON.stringify({ a2: a2.items?.[0]?.commitTitle, bCached: bCached.items?.[0]?.commitTitle, bFromCache: bCached.cache?.fromCache, b2: b2.items?.[0]?.commitTitle })
+      )
+    } finally {
+      await cMod._test.stop()
+      await new Promise((r) => gl.close(r))
+      process.env.PATH = savedPath
+      if (prevCache === undefined) delete process.env.GITX_CACHE
+      else process.env.GITX_CACHE = prevCache
+      if (prevCacheDir === undefined) delete process.env.GITX_CACHE_DIR
+      else process.env.GITX_CACHE_DIR = prevCacheDir
+    }
+  }
 } catch (e) {
   fails++
   console.log('FAIL (crash)', e.stack)

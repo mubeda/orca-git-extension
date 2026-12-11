@@ -23,6 +23,7 @@ process.env.GIT_CONFIG_NOSYSTEM = '1' // nor the machine's system config
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
 process.env.GITX_NO_BROWSER = '1'
 process.env.GITX_CACHE = 'off'
+delete process.env.GITX_CACHE_DIR
 let browser = null
 const results = []
 try {
@@ -64,8 +65,13 @@ const extraRequests = []
 page.on('pageerror', (e) => errors.push(String(e)))
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()))
 page.on('request', (r) => !r.url().startsWith('data:') && extraRequests.push(r.url()))
+let reviewsOverride = null
 await page.exposeFunction('__orcaRequest', async (name, input) => {
   try {
+    if (name === 'reviews.list' && reviewsOverride) {
+      const out = typeof reviewsOverride === 'function' ? await reviewsOverride(input) : reviewsOverride
+      return { out }
+    }
     return { out: await handlers[name](input) }
   } catch (e) {
     return { error: e.message }
@@ -197,6 +203,105 @@ await step('every tab fits the phone: no sideways scroll, nothing cut off', asyn
 
 await step('no other files requested (works as one document in the web client)', async () => {
   if (extraRequests.length) throw new Error(extraRequests.slice(0, 3).join(', '))
+})
+
+await step('first load without stored data: cached reviews draw within 300ms with no loading state', async () => {
+  const items = Array.from({ length: 5 }, (_, i) => ({
+    provider: 'gitlab',
+    host: 'gitlab.test',
+    url: `https://gitlab.test/team/app/-/merge_requests/${i + 1}`,
+    number: i + 1,
+    projectId: 1,
+    title: `Mobile MR ${i + 1}`,
+    repo: 'team/app',
+    author: 'dev',
+    source: `feat-${i + 1}`,
+    target: 'main',
+    updated: Math.floor(Date.now() / 1000) - 60,
+    roles: ['review'],
+    ci: 'passed'
+  }))
+  reviewsOverride = () => ({
+    items,
+    providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true }],
+    errors: [],
+    repoPath: null,
+    repoHost: null,
+    cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+    holds: []
+  })
+  await page.goto('data:text/html;base64,' + html.toString('base64'), { waitUntil: 'domcontentloaded' })
+  await until(() => page.$$eval('.tab', (ts) => ts.some((t) => t.textContent.includes('MR / PR'))), 'tabs ready')
+  await until(() => page.evaluate(() => !!document.querySelector('#main .view') && !document.querySelector('#main .skeleton-list')), 'first view settled')
+  const out = await page.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        let sawSkeleton = false
+        const main = document.querySelector('#main')
+        const check = () => {
+          if (main.querySelector('.view.reviews .skeleton-list')) sawSkeleton = true
+          const rows = document.querySelectorAll('.review-row').length
+          if (rows === 5) {
+            obs.disconnect()
+            clearTimeout(timer)
+            resolve({ elapsed: performance.now() - t0, sawSkeleton, rows })
+          }
+        }
+        const obs = new MutationObserver(check)
+        obs.observe(document.body, { childList: true, subtree: true })
+        const timer = setTimeout(() => {
+          obs.disconnect()
+          reject(new Error(`timed out: rows=${document.querySelectorAll('.review-row').length}`))
+        }, 3000)
+        const t0 = performance.now()
+        ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('MR / PR')).click()
+        check()
+      })
+  )
+  if (out.sawSkeleton) throw new Error('loading state was shown before cached rows')
+  if (out.elapsed > 300) throw new Error(`took ${Math.round(out.elapsed)}ms (> 300ms)`)
+})
+
+await step('no posts: after one patched interval the panel asks again without fresh', async () => {
+  const calls = []
+  reviewsOverride = (input) => {
+    calls.push(input)
+    return {
+      items: [
+        {
+          provider: 'gitlab',
+          host: 'gitlab.test',
+          url: 'https://gitlab.test/team/app/-/merge_requests/99',
+          number: 99,
+          projectId: 1,
+          title: 'Updated without post',
+          repo: 'team/app',
+          author: 'dev',
+          source: 'feat-99',
+          target: 'main',
+          updated: Math.floor(Date.now() / 1000),
+          roles: ['review'],
+          ci: 'passed'
+        }
+      ],
+      providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true }],
+      errors: [],
+      repoPath: null,
+      repoHost: null,
+      cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+      holds: []
+    }
+  }
+  await page.evaluate(() => {
+    const orig = Date.now
+    Date.now = () => orig() + 185_000
+    window.__gitxTick()
+    Date.now = orig
+  })
+  await until(() => calls.length >= 1, 'panel asked again after one patched interval')
+  if (calls.some((c) => c?.fresh)) throw new Error('timer poll sent fresh: ' + JSON.stringify(calls))
+  await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Updated without post')).catch(() => false), 'new item drawn')
+  reviewsOverride = null
 })
 
 await step('no page errors', async () => {

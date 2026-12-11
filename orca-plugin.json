@@ -137,6 +137,10 @@
       {
         "id": "openRepos",
         "title": "Git: Open Repo Overview"
+      },
+      {
+        "id": "clearCache",
+        "title": "Git Control: Clear cache"
       }
     ],
     "statusBarItems": [
