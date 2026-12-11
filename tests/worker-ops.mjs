@@ -3,7 +3,8 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')))
-const W = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'gitx-ops-'))
+// the real path: git lists a worktree by it, and /tmp is a link on macOS
+const W = fs.realpathSync(fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'gitx-ops-')))
 fs.rmSync(W, { recursive: true, force: true })
 fs.mkdirSync(W, { recursive: true })
 const gcfg = path.join(W, 'global.gitconfig')
@@ -71,7 +72,7 @@ try {
   g(repo, 'checkout', '--', 'a.txt')
   // squashSince failure restores HEAD
   const head = g(repo, 'rev-parse', 'HEAD')
-  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n')
+  fs.writeFileSync(path.join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 }) // git skips a hook that is not executable
   const se = await op('squashSince', { base: g(repo, 'rev-parse', 'HEAD~2'), message: 'sq' }).then(() => null, (x) => x)
   ok(se && g(repo, 'rev-parse', 'HEAD') === head, 'squash failure restores HEAD', se?.message)
   fs.rmSync(path.join(repo, '.git', 'hooks', 'pre-commit'))

@@ -238,7 +238,8 @@ await step('opens the graph with every branch and marks the checked-out one', as
 await step('graph columns: a header edge drags to resize, kept after reopening, double-click resets', async () => {
   await until(() => exists('.graph-head .col-grip'), 'column titles with resize handles')
   const widths = () => page.$eval('.commit-row', (r) => Object.fromEntries(['col-graph', 'commit-text', 'col-author', 'col-date', 'col-hash'].map((c) => [c, Math.round(r.querySelector('.' + c).getBoundingClientRect().width)])))
-  const gripAt = (col) => page.$eval(`.graph-head .${col} .col-grip`, (e) => { const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 } })
+  // a reset lays the header out again: wait until the handle has its place, or the click lands on nothing
+  const gripAt = async (col) => (await page.waitForFunction((s) => { const b = document.querySelector(s)?.getBoundingClientRect(); return b?.width > 0 && { x: b.x + b.width / 2, y: b.y + b.height / 2 } }, {}, `.graph-head .${col} .col-grip`)).jsonValue()
   async function drag(col, dx) {
     const p = await gripAt(col)
     await page.mouse.move(p.x, p.y)
