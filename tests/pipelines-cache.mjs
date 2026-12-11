@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
@@ -98,6 +99,7 @@ async function startWorker({
   for (const [k, v] of Object.entries(env)) setEnv(k, v)
 
   const handlers = {}
+  const commands = {}
   const posts = []
   const postWaiters = []
   const logs = []
@@ -133,7 +135,7 @@ async function startWorker({
         return {}
       }
     },
-    commands: { register() {} },
+    commands: { register: (n, f) => (commands[n] = f) },
     events: { on() {} },
     log: (m) => logs.push(m)
   }
@@ -147,6 +149,7 @@ async function startWorker({
     return {
       mod,
       handlers,
+      commands,
       posts,
       logs,
       waitForPost: (pred, timeoutMs = 3000) => {
@@ -4018,6 +4021,170 @@ await check('C6 malformed Bitbucket step without uuid or state rejected on fetch
     const r3 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
     assert(r3.items[0].stages?.[0]?.state === 'passed', `expected re-fetched valid stage state, got ${JSON.stringify(r3.items[0].stages)}`)
     assert(srv.totalRequests - srv.listRequests >= 1, 'expected steps re-fetched when cached record had malformed step')
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// R1 bitbucketSteps cleared during its first request must not write login metadata on the steps call
+await check('R1 Bitbucket pipelineJobs cleared during first request writes no login metadata', async () => {
+  let t = T0
+  const srv = createPipesServer('bitbucket', { count: 1, runningCount: 0 })
+  await srv.listen()
+  const { apiBase, remoteUrl, origin } = providerEnv('bitbucket', srv)
+  const repo = makeRepo('r1-bb-steps', remoteUrl, 'bitbucket')
+  writeCreds([{ origin, token: 'TOK_R1_BB' }])
+  const cacheDir = newCacheDir('r1-bb-steps')
+  const w = await startWorker({
+    cacheDir,
+    clock: () => t,
+    env: { GITX_API_KIND: 'bitbucket', GITX_API_BASE: apiBase }
+  })
+  const countRows = () => {
+    const db = new DatabaseSync(path.join(cacheDir, 'cache-v1.sqlite'))
+    try {
+      return db.prepare('SELECT count(*) AS n FROM entries').get().n
+    } finally {
+      db.close()
+    }
+  }
+  try {
+    const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    const uuid = r1.items[0].id
+    assert(countRows() > 0, 'expected cached entries before clear')
+
+    srv.resetCounts()
+    srv.state.hold = true
+    const firstReqP = srv.waitForRequest((e) => /\/pipelines\/[^/]+$/.test(e.path))
+    const jobsP = w.handlers.git({ op: 'pipelineJobs', repo, args: { id: uuid } })
+    await new Promise((resolve, reject) => {
+      let done = false
+      const finish = (fn, v) => {
+        if (done) return
+        done = true
+        fn(v)
+      }
+      firstReqP.then(() => finish(resolve), (e) => finish(reject, e))
+      jobsP.then(
+        (v) => finish(reject, new Error(`pipelineJobs settled before reaching gate: ${JSON.stringify(v?.length ?? v)}`)),
+        (e) => finish(reject, new Error(`pipelineJobs rejected before reaching gate: ${e?.message || e}`))
+      )
+    })
+
+    await w.commands.clearCache()
+    assert(countRows() === 0, 'expected 0 entries immediately after clearCache')
+    srv.releaseAll()
+
+    const res = await jobsP.then(
+      (v) => ({ ok: true, v }),
+      (e) => ({ ok: false, e })
+    )
+    assert(countRows() === 0, `expected 0 entries after pre-clear bitbucketSteps resumed, got ${countRows()}`)
+    const stepsCalls = srv.log.filter((e) => e.path.endsWith('/steps/'))
+    assert(stepsCalls.length === 0, `expected 0 post-clear /steps/ calls, got ${stepsCalls.length}`)
+    assert(!res.ok, `expected pre-clear pipelineJobs to abort after clearCache, got ${JSON.stringify(res.v?.length)}`)
+  } finally {
+    srv.releaseAll()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// C3 cache on with no cache identity (CLI + env token): unchanged ticks post nothing
+await check('C3 no cache identity: unchanged watch ticks post nothing', async () => {
+  let t = T0
+  const srv = createPipesServer('github', { count: 1, runningCount: 1 })
+  await srv.listen()
+  const { apiBase } = providerEnv('github', srv)
+  const repo = makeRepo('c3-noid-unchanged', 'https://github.com/o/r.git', 'github')
+  writeCreds()
+  const cacheDir = newCacheDir('c3-noid-unchanged')
+  const w = await startWorker({
+    cacheDir,
+    clock: () => t,
+    env: {
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: apiBase,
+      FAKE_FORGE_CLI_USER: 'ana',
+      GH_TOKEN: 'tok-c3-noid-1'
+    }
+  })
+  try {
+    assert(w.mod._test.cache !== null, 'expected cache to be enabled')
+    const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(r1.items[0]?.state === 'running', `expected running initially, got ${r1.items[0]?.state}`)
+    const wa = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-noid-u' })
+    assert(wa?.ok === true && wa.at === null, `expected at: null with no cache identity, got ${JSON.stringify(wa)}`)
+
+    const reqsBefore = srv.listRequests
+    w.posts.length = 0
+    for (let tick = 1; tick <= 3; tick++) {
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-noid-u' })
+      await w.mod._test.tickWatch()
+    }
+    assert(srv.listRequests === reqsBefore + 3, `expected 3 watch list fetches, got ${srv.listRequests - reqsBefore}`)
+    const posts = w.posts.filter((p) => p.name === 'pipelines.changed')
+    assert(posts.length === 0, `expected 0 pipelines.changed posts when unchanged, got ${JSON.stringify(posts)}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// C3 cache on with no cache identity (CLI + env token): running -> passed posts pipelines.changed once
+await check('C3 no cache identity: running pipeline finishing posts pipelines.changed once', async () => {
+  let t = T0
+  const srv = createPipesServer('github', { count: 1, runningCount: 1 })
+  await srv.listen()
+  const { apiBase } = providerEnv('github', srv)
+  const repo = makeRepo('c3-noid-finish', 'https://github.com/o/r.git', 'github')
+  writeCreds()
+  const cacheDir = newCacheDir('c3-noid-finish')
+  const w = await startWorker({
+    cacheDir,
+    clock: () => t,
+    env: {
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: apiBase,
+      FAKE_FORGE_CLI_USER: 'ana',
+      GH_TOKEN: 'tok-c3-noid-2'
+    }
+  })
+  try {
+    assert(w.mod._test.cache !== null, 'expected cache to be enabled')
+    const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(r1.items[0]?.state === 'running', `expected running initially, got ${r1.items[0]?.state}`)
+    const wa = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-noid-f' })
+    assert(wa?.ok === true && wa.at === null, `expected at: null with no cache identity, got ${JSON.stringify(wa)}`)
+
+    srv.state.pipes[0].state = 'passed'
+    srv.state.pipes[0].duration = 120
+    w.posts.length = 0
+    t += 15_000
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-noid-f' })
+    await w.mod._test.tickWatch()
+
+    const changedPosts = w.posts.filter((p) => p.name === 'pipelines.changed' && p.data?.repo === repo)
+    assert(changedPosts.length === 1, `expected 1 pipelines.changed post when running finished without cache identity, got ${JSON.stringify(w.posts)}`)
+
+    w.posts.length = 0
+    const r2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(r2.items[0]?.state === 'passed', `expected passed after reload, got ${r2.items[0]?.state}`)
+    assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, `panel list request must not post pipelines.changed: ${JSON.stringify(w.posts)}`)
+
+    const reqsAfterDone = srv.listRequests
+    t += 15_000
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-noid-f' })
+    await w.mod._test.tickWatch()
+    assert(srv.listRequests === reqsAfterDone, `expected watch to stop after finish, got ${srv.listRequests - reqsAfterDone} extra list requests`)
+    assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, 'unexpected post after pipeline finished')
   } finally {
     await w.mod._test.stop()
     w.restoreEnv()

@@ -64,7 +64,8 @@ async function startWorker({
   cacheDir,
   cacheOff = false,
   clock = () => Date.now(),
-  inboxInterval = 60_000
+  inboxInterval = 60_000,
+  env = {}
 } = {}) {
   const prev = {}
   const setEnv = (k, v) => {
@@ -80,6 +81,7 @@ async function startWorker({
     setEnv('GITX_CACHE_DIR', cacheDir || newCacheDir('run'))
   }
   setEnv('GITX_INBOX_INTERVAL', inboxInterval)
+  for (const [k, v] of Object.entries(env)) setEnv(k, v)
 
   const handlers = {}
   const commands = {}
@@ -181,7 +183,11 @@ async function startGitLabServer(opts = {}) {
     jobLog: opts.jobLog || 'plain log line\n',
     holdPipeGate: null,
     onPipeHold: null,
-    pipeListRequests: 0
+    pipeListRequests: 0,
+    failJobs: false,
+    mrStatusAfterHold: null,
+    mrFailOnce: false,
+    mrUrlHits: new Map()
   }
   const server = http.createServer(async (req, res) => {
     req.resume()
@@ -194,7 +200,9 @@ async function startGitLabServer(opts = {}) {
       res.end('Retry later')
       return
     }
+    let wasHeld = false
     if (state.holdGate && p.endsWith('/merge_requests')) {
+      wasHeld = true
       state.heldCount++
       state.onHold?.()
       await state.holdGate
@@ -210,6 +218,11 @@ async function startGitLabServer(opts = {}) {
     if (p === '/user') return send(200, { id: 1, username: 'me' })
     if (p === '/projects/team%2Fapp') return send(200, { id: 42, path_with_namespace: 'team/app', web_url: `http://${host}/team/app` })
     if (p === '/merge_requests' || p === '/projects/team%2Fapp/merge_requests' || p === '/projects/42/merge_requests') {
+      const hitNum = (state.mrUrlHits.get(req.url) || 0) + 1
+      state.mrUrlHits.set(req.url, hitNum)
+      if ((wasHeld && state.mrStatusAfterHold) || (state.mrFailOnce && hitNum === 1)) {
+        return send(state.mrStatusAfterHold || 500, { message: 'Temporary server error' })
+      }
       const mrs = state.mrs.map((m) => ({ ...m, web_url: `http://${host}/team/app/-/merge_requests/${m.iid}` }))
       return send(200, mrs)
     }
@@ -229,10 +242,14 @@ async function startGitLabServer(opts = {}) {
     }
     if (/\/pipelines\/\d+$/.test(p)) {
       const x = state.pipelines[0]
-      return send(200, { ...x, user: { username: 'me', name: 'Me' }, duration: 15, finished_at: x.updated_at })
+      const done = x.status !== 'running' && x.status !== 'pending'
+      return send(200, { ...x, user: { username: 'me', name: 'Me' }, duration: done ? 15 : null, finished_at: done ? x.updated_at : null })
     }
     if (/\/pipelines\/\d+\/jobs$/.test(p)) {
-      return send(200, [{ id: 501, name: 'test', stage: 'test', status: 'success', duration: 12, web_url: `http://${host}/team/app/-/jobs/501` }])
+      if (state.failJobs) return send(500, { message: 'jobs endpoint temporarily down' })
+      const x = state.pipelines[0]
+      const jobStatus = x.status === 'running' || x.status === 'pending' ? x.status : 'success'
+      return send(200, [{ id: 501, name: 'test', stage: 'test', status: jobStatus, duration: jobStatus === 'success' ? 12 : null, web_url: `http://${host}/team/app/-/jobs/501` }])
     }
     if (/\/jobs\/\d+\/trace$/.test(p)) {
       res.writeHead(200, { 'Content-Type': 'text/plain' })
@@ -248,7 +265,10 @@ async function startGitLabServer(opts = {}) {
     host,
     origin: `http://${host}`,
     state,
-    close: () => new Promise((r) => server.close(r))
+    close: () => {
+      server.closeAllConnections?.()
+      return new Promise((r) => server.close(r))
+    }
   }
 }
 
@@ -273,6 +293,44 @@ async function until(fn, label, ms = 5000) {
     await new Promise((r) => setTimeout(r, 25))
   }
   throw new Error('timed out: ' + label)
+}
+
+function awaitGate(gateP, reqP, label, ms = 5000) {
+  return new Promise((resolve, reject) => {
+    let done = false
+    const finish = (fn, val) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      fn(val)
+    }
+    const timer = setTimeout(() => finish(reject, new Error(`timed out waiting for ${label} to reach gate`)), ms)
+    gateP.then(
+      () => finish(resolve),
+      (e) => finish(reject, e)
+    )
+    reqP.then(
+      (v) => finish(reject, new Error(`${label} settled before reaching gate: ${JSON.stringify(v?.items?.length ?? v)}`)),
+      (e) => finish(reject, new Error(`${label} rejected before reaching gate: ${e?.message || e}`))
+    )
+  })
+}
+
+function withDeadline(promise, label, ms = 5000) {
+  return new Promise((resolve, reject) => {
+    let done = false
+    const finish = (fn, val) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      fn(val)
+    }
+    const timer = setTimeout(() => finish(reject, new Error(`timed out waiting for ${label}`)), ms)
+    Promise.resolve(promise).then(
+      (v) => finish(resolve, v),
+      (e) => finish(reject, e)
+    )
+  })
 }
 
 let fails = 0
@@ -442,9 +500,10 @@ try {
       const pipeHitP = new Promise((r) => (pipeHit = r))
       srv.state.onPipeHold = pipeHit
 
-      const inFlight = w.handlers['reviews.list']({ repo, fresh: true })
       const pipeInFlight = w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
-      await Promise.all([hitP, pipeHitP])
+      await awaitGate(pipeHitP, pipeInFlight, '6.3e pipelines')
+      const inFlight = w.handlers['reviews.list']({ repo, fresh: true })
+      await awaitGate(hitP, inFlight, '6.3e reviews.list')
 
       assert(typeof w.commands.clearCache === 'function', 'no command named clearCache was registered')
       w.posts.length = 0
@@ -473,6 +532,493 @@ try {
       releasePipe?.()
       await w.stop()
       await srv.close()
+    }
+  })
+
+  // 6.3(e) HTTP 500 retry: a GitLab retry after Clear cache must not write login metadata to disk
+  await check('6.3e-500 clear during GitLab 500 retry writes no login metadata', async () => {
+    const srv = await startGitLabServer()
+    const repo = makeRepo('gl-500-retry', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-retry-1' }])
+    const cacheDir = newCacheDir('clear-500-retry')
+    const w = await startWorker({ cacheDir, workspaces: [{ path: repo, name: 'app' }] })
+    let release
+    try {
+      await w.handlers['reviews.list']({ repo })
+      assert(entryCount(cacheDir) > 0, 'expected cached entries before refresh')
+
+      srv.state.heldCount = 0
+      srv.state.mrUrlHits.clear()
+      srv.state.mrStatusAfterHold = 500
+      srv.state.holdGate = new Promise((r) => (release = r))
+      let heldHit
+      const hitP = new Promise((r) => (heldHit = r))
+      srv.state.onHold = () => {
+        if (srv.state.heldCount >= 4) heldHit()
+      }
+
+      const inFlight = w.handlers['reviews.list']({ repo, fresh: true })
+      await awaitGate(hitP, inFlight, '6.3e-500 GitLab refresh')
+
+      await w.commands.clearCache()
+      assert(entryCount(cacheDir) === 0, 'expected 0 entries immediately after clearCache')
+      srv.state.holdGate = null
+      release()
+
+      const res = await inFlight.then(
+        (v) => ({ ok: true, v }),
+        (e) => ({ ok: false, e })
+      )
+      assert(!res.ok || !res.v?.items?.length, `pre-clear 500 retry returned rows: ${JSON.stringify(res.v?.items?.length)}`)
+      assert(entryCount(cacheDir) === 0, `expected 0 rows after GitLab 500 retry following clearCache, got ${entryCount(cacheDir)}`)
+      const maxUrlHits = Math.max(0, ...srv.state.mrUrlHits.values())
+      assert(maxUrlHits <= 1, `expected no post-clear retry of any MR URL, got hits=${JSON.stringify([...srv.state.mrUrlHits])}`)
+    } finally {
+      srv.state.holdGate = null
+      release?.()
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // R4 clear during the GitLab 500 retry delay exercises the post-delay guard without a fixed wait
+  await check('R4 clear during GitLab 500 retry wait sends no retry and writes no metadata', async () => {
+    const srv = await startGitLabServer()
+    const repo = makeRepo('gl-r4-wait', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-r4-1' }])
+    const cacheDir = newCacheDir('clear-r4-wait')
+    const w = await startWorker({ cacheDir, workspaces: [{ path: repo, name: 'app' }] })
+    const origSetTimeout = globalThis.setTimeout
+    const retryTimers = []
+    try {
+      await w.handlers['reviews.list']({ repo })
+      assert(entryCount(cacheDir) > 0, 'expected cached entries before refresh')
+
+      srv.state.mrUrlHits.clear()
+      srv.state.mrFailOnce = true
+      let allWaiting
+      const retryWaitP = new Promise((r) => (allWaiting = r))
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms === 800) {
+          retryTimers.push(() => fn(...args))
+          if (retryTimers.length >= 4) allWaiting()
+          return 0
+        }
+        return origSetTimeout(fn, ms, ...args)
+      }
+
+      const inFlight = w.handlers['reviews.list']({ repo, fresh: true })
+      await awaitGate(retryWaitP, inFlight, 'R4 GitLab retry wait')
+      globalThis.setTimeout = origSetTimeout
+
+      await w.commands.clearCache()
+      assert(entryCount(cacheDir) === 0, 'expected 0 entries immediately after clearCache')
+      while (retryTimers.length) retryTimers.shift()()
+
+      const res = await inFlight.then(
+        (v) => ({ ok: true, v }),
+        (e) => ({ ok: false, e })
+      )
+      assert(!res.ok || !res.v?.items?.length, `pre-clear retry after wait returned rows: ${JSON.stringify(res.v?.items?.length)}`)
+      assert(entryCount(cacheDir) === 0, `expected 0 rows after clear during retry wait, got ${entryCount(cacheDir)}`)
+      const maxUrlHits = Math.max(0, ...srv.state.mrUrlHits.values())
+      assert(maxUrlHits <= 1, `expected no post-clear retry after wait, got hits=${JSON.stringify([...srv.state.mrUrlHits])}`)
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      while (retryTimers.length) retryTimers.shift()()
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // C2 CLI pipelines request cleared while awaiting cliIdentityStillMatches returns no rows (forced and light)
+  await check('C2 CLI pipelines clear during cliIdentityStillMatches returns no rows', async () => {
+    let configCalls = 0
+    let apiCalls = 0
+    let holdOnConfigCall = 0
+    let cliIdGate = null
+    let onCliIdHold = null
+    const ctrl = http.createServer(async (req, res) => {
+      req.resume()
+      await new Promise((r) => req.on('end', r))
+      const u = new URL(req.url, 'http://127.0.0.1')
+      if (u.pathname === '/api-call') {
+        apiCalls++
+        res.writeHead(200)
+        res.end('ok')
+        return
+      }
+      if (u.pathname === '/config-user') {
+        configCalls++
+        if (holdOnConfigCall > 0 && configCalls === holdOnConfigCall && cliIdGate) {
+          onCliIdHold?.()
+          await cliIdGate
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('ana\n')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => ctrl.listen(0, '127.0.0.1', r))
+    const ctrlOrigin = `http://127.0.0.1:${ctrl.address().port}`
+    const fakeGh = path.join(W, 'fake-gh-c2.mjs')
+    fs.writeFileSync(
+      fakeGh,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args[0] === '--version') { console.log('gh version 2.60.0'); process.exit(0) }
+if (args[0] === 'auth' && args[1] === 'status') { console.log('Logged in to github.com as ana'); process.exit(0) }
+if (args[0] === 'config' && args[1] === 'get' && args[2] === 'user') {
+  const r = await fetch(${JSON.stringify(ctrlOrigin + '/config-user')})
+  process.stdout.write(await r.text())
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  await fetch(${JSON.stringify(ctrlOrigin + '/api-call')})
+  const out = {
+    workflow_runs: [
+      {
+        id: 701,
+        name: 'CI',
+        display_title: 'CLI pipeline row',
+        status: 'completed',
+        conclusion: 'success',
+        head_branch: 'main',
+        head_sha: 'deadbeef1234',
+        event: 'push',
+        actor: { login: 'ana' },
+        run_started_at: '2026-12-10T10:00:00Z',
+        created_at: '2026-12-10T10:00:00Z',
+        updated_at: '2026-12-10T10:01:00Z',
+        html_url: 'https://github.com/team/app/actions/runs/701'
+      }
+    ]
+  }
+  process.stdout.write(JSON.stringify(out))
+  process.exit(0)
+}
+process.exit(1)
+`,
+      { mode: 0o755 }
+    )
+    const repo = makeRepo('gh-cli-c2', 'https://github.com/team/app.git', 'github')
+    writeCreds()
+    const cacheDir = newCacheDir('clear-cli-c2')
+    const w = await startWorker({
+      cacheDir,
+      workspaces: [{ path: repo, name: 'app' }],
+      env: { GIT_CONTROL_GH_BIN: fakeGh }
+    })
+    const activeReleases = []
+    const makeGate = () => {
+      let rel
+      const p = new Promise((r) => (rel = r))
+      activeReleases.push(rel)
+      return [p, rel]
+    }
+    try {
+      const seed = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(seed.items.length === 1, `expected 1 seeded CLI pipeline, got ${seed.items.length}`)
+
+      configCalls = 0
+      apiCalls = 0
+      holdOnConfigCall = 0
+      const probeForced = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+      assert(probeForced.items.length === 1, `expected 1 forced CLI pipeline, got ${probeForced.items.length}`)
+      const forcedLastConfig = configCalls
+      assert(forcedLastConfig >= 2, `expected at least 2 config get user calls on forced CLI pipelines, got ${forcedLastConfig}`)
+
+      configCalls = 0
+      apiCalls = 0
+      holdOnConfigCall = forcedLastConfig
+      let releaseForced
+      ;[cliIdGate, releaseForced] = makeGate()
+      let hitForced
+      const hitForcedP = new Promise((r) => (hitForced = r))
+      onCliIdHold = hitForced
+
+      const forcedP = w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+      await awaitGate(hitForcedP, forcedP, 'C2 forced cliIdentityStillMatches')
+      assert(apiCalls === 1, `expected forced CLI pipelines to hold after api fetch, got apiCalls=${apiCalls}`)
+      await w.commands.clearCache()
+      cliIdGate = null
+      releaseForced()
+      const forcedRes = await forcedP.then(
+        (v) => ({ ok: true, v }),
+        (e) => ({ ok: false, e })
+      )
+      assert(!forcedRes.ok || !forcedRes.v?.items?.length, `forced CLI pipelines returned rows after clear during identity check: ${JSON.stringify(forcedRes.v?.items?.length)}`)
+      assert(entryCount(cacheDir) === 0, `expected 0 entries after forced CLI clear, got ${entryCount(cacheDir)}`)
+      assert(configCalls === forcedLastConfig, `expected held call ${forcedLastConfig} to be the last config get user call for forced request, got ${configCalls}`)
+
+      configCalls = 0
+      apiCalls = 0
+      holdOnConfigCall = 0
+      const probeLight = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, light: true, fresh: true } })
+      assert(probeLight.items.length === 1, `expected 1 light CLI pipeline, got ${probeLight.items.length}`)
+      const lightLastConfig = configCalls
+      assert(lightLastConfig >= 2, `expected at least 2 config get user calls on light CLI pipelines, got ${lightLastConfig}`)
+
+      configCalls = 0
+      apiCalls = 0
+      holdOnConfigCall = lightLastConfig
+      let releaseLight
+      ;[cliIdGate, releaseLight] = makeGate()
+      let hitLight
+      const hitLightP = new Promise((r) => (hitLight = r))
+      onCliIdHold = hitLight
+
+      const lightP = w.handlers.git({ op: 'pipelines', repo, args: { all: true, light: true, fresh: true } })
+      await awaitGate(hitLightP, lightP, 'C2 light cliIdentityStillMatches')
+      assert(apiCalls === 1, `expected light CLI pipelines to hold after api fetch, got apiCalls=${apiCalls}`)
+      await w.commands.clearCache()
+      cliIdGate = null
+      releaseLight()
+      const lightRes = await lightP.then(
+        (v) => ({ ok: true, v }),
+        (e) => ({ ok: false, e })
+      )
+      assert(!lightRes.ok || !lightRes.v?.items?.length, `light CLI pipelines returned rows after clear during identity check: ${JSON.stringify(lightRes.v?.items?.length)}`)
+      assert(configCalls === lightLastConfig, `expected held call ${lightLastConfig} to be the last config get user call for light request, got ${configCalls}`)
+    } finally {
+      cliIdGate = null
+      while (activeReleases.length) activeReleases.pop()()
+      await w.stop()
+      ctrl.closeAllConnections?.()
+      await new Promise((r) => ctrl.close(r))
+    }
+  })
+
+  // R2 queued forgeApi request with explicit startClearGen aborts at dispatch after Clear cache; unguarded callers still run
+  await check('R2 queued request aborts at dispatch after Clear cache while unguarded caller runs', async () => {
+    const srv = await startGitLabServer({ jobLog: 'queued-job-log-ok\n' })
+    const repo = makeRepo('gl-r2-queue', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-r2-1' }])
+    const cacheDir = newCacheDir('clear-r2-queue')
+    let w = null
+    let origRun = null
+    let onQueued = null
+    let release = null
+    try {
+      w = await startWorker({ cacheDir, workspaces: [{ path: repo, name: 'app' }] })
+      origRun = w.mod._test.budget.run
+      w.mod._test.budget.run = (host, fn, opts) => {
+        const wasFull = w.mod._test.budget.inFlight(host) >= 4
+        const p = origRun.call(w.mod._test.budget, host, fn, opts)
+        if (wasFull) onQueued?.()
+        return p
+      }
+
+      await w.handlers['reviews.list']({ repo })
+      await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+
+      srv.state.heldCount = 0
+      srv.state.holdGate = new Promise((r) => (release = r))
+      let heldHit
+      const hitP = new Promise((r) => (heldHit = r))
+      srv.state.onHold = () => {
+        if (srv.state.heldCount >= 4) heldHit()
+      }
+
+      const rvP = w.handlers['reviews.list']({ repo, fresh: true })
+      await awaitGate(hitP, rvP, 'R2 fill 4 host slots')
+
+      srv.state.pipeListRequests = 0
+      let queuedCount = 0
+      let bothQueued
+      const bothQueuedP = new Promise((r) => (bothQueued = r))
+      onQueued = () => {
+        if (++queuedCount >= 2) bothQueued()
+      }
+
+      const pipeP = w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+      const logP = w.handlers.git({ op: 'jobLog', repo, args: { id: 501 } })
+      await awaitGate(bothQueuedP, Promise.race([pipeP, logP]), 'R2 queue pipelines and jobLog')
+
+      await w.commands.clearCache()
+      srv.state.holdGate = null
+      release()
+
+      const [pipeRes, logRes] = await withDeadline(
+        Promise.all([
+          pipeP.then(
+            (v) => ({ ok: true, v }),
+            (e) => ({ ok: false, e })
+          ),
+          logP.then(
+            (v) => ({ ok: true, v }),
+            (e) => ({ ok: false, e })
+          )
+        ]),
+        'R2 queued jobs after release'
+      )
+      await withDeadline(rvP.catch(() => {}), 'R2 held reviews after release')
+      assert(srv.state.pipeListRequests === 0, `expected 0 queued /pipelines fetches after clearCache, got ${srv.state.pipeListRequests}`)
+      assert(!pipeRes.ok, `expected queued pipelines request to abort after clearCache, got ${JSON.stringify(pipeRes.v?.items?.length)}`)
+      assert(logRes.ok && String(logRes.v?.log ?? logRes.v ?? '').includes('queued-job-log-ok'), `expected unguarded jobLog to succeed after clearCache, got ${JSON.stringify(logRes)}`)
+    } finally {
+      onQueued = null
+      if (w && origRun) w.mod._test.budget.run = origRun
+      srv.state.holdGate = null
+      release?.()
+      try {
+        if (w) await w.stop()
+      } finally {
+        await srv.close()
+      }
+    }
+  })
+
+  // F5 queued forgeCli request with explicit startClearGen aborts before spawning the CLI tool after Clear cache
+  await check('F5 queued CLI request aborts at dispatch after Clear cache while unguarded caller runs', async () => {
+    let runsCalls = 0
+    let heldRuns = 0
+    let runsGate = null
+    let onRunsHold = null
+    const ctrl = http.createServer(async (req, res) => {
+      req.resume()
+      await new Promise((r) => req.on('end', r))
+      const u = new URL(req.url, 'http://127.0.0.1')
+      if (u.pathname === '/runs') {
+        runsCalls++
+        if (runsGate) {
+          heldRuns++
+          onRunsHold?.()
+          await runsGate
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 702,
+                name: 'CI',
+                display_title: 'CLI queued run',
+                status: 'completed',
+                conclusion: 'success',
+                head_branch: 'main',
+                head_sha: 'feedface1234',
+                event: 'push',
+                actor: { login: 'ana' },
+                run_started_at: '2026-12-10T10:00:00Z',
+                created_at: '2026-12-10T10:00:00Z',
+                updated_at: '2026-12-10T10:01:00Z',
+                html_url: 'https://github.com/team/app/actions/runs/702'
+              }
+            ]
+          })
+        )
+        return
+      }
+      if (u.pathname === '/log') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('cli-queued-log-ok\n')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => ctrl.listen(0, '127.0.0.1', r))
+    const ctrlOrigin = `http://127.0.0.1:${ctrl.address().port}`
+    const fakeGh = path.join(W, 'fake-gh-f5.mjs')
+    fs.writeFileSync(
+      fakeGh,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args[0] === '--version') { console.log('gh version 2.60.0'); process.exit(0) }
+if (args[0] === 'auth' && args[1] === 'status') { console.log('Logged in to github.com as ana'); process.exit(0) }
+if (args[0] === 'config' && args[1] === 'get' && args[2] === 'user') { console.log('ana'); process.exit(0) }
+if (args[0] === 'api') {
+  const isLog = args.some((a) => a.includes('/logs'))
+  const r = await fetch(${JSON.stringify(ctrlOrigin)} + (isLog ? '/log' : '/runs'))
+  process.stdout.write(await r.text())
+  process.exit(0)
+}
+process.exit(1)
+`,
+      { mode: 0o755 }
+    )
+    const repo = makeRepo('gh-cli-f5', 'https://github.com/team/app.git', 'github')
+    writeCreds()
+    const cacheDir = newCacheDir('clear-cli-f5')
+    let w = null
+    let origRun = null
+    let onQueued = null
+    let releaseRuns = null
+    try {
+      w = await startWorker({
+        cacheDir,
+        workspaces: [{ path: repo, name: 'app' }],
+        env: { GIT_CONTROL_GH_BIN: fakeGh }
+      })
+      origRun = w.mod._test.budget.run
+      w.mod._test.budget.run = (host, fn, opts) => {
+        const wasFull = w.mod._test.budget.inFlight(host) >= 4
+        const p = origRun.call(w.mod._test.budget, host, fn, opts)
+        if (wasFull) onQueued?.()
+        return p
+      }
+
+      const seed = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(seed.items.length === 1, `expected 1 seeded CLI pipeline, got ${seed.items.length}`)
+
+      heldRuns = 0
+      runsGate = new Promise((r) => (releaseRuns = r))
+      let slotsFilled
+      const slotsFilledP = new Promise((r) => (slotsFilled = r))
+      onRunsHold = () => {
+        if (heldRuns >= 4) slotsFilled()
+      }
+
+      const fillers = ['b1', 'b2', 'b3', 'b4'].map((branch) => w.handlers.git({ op: 'pipelines', repo, args: { branch } }))
+      await awaitGate(slotsFilledP, Promise.race(fillers), 'F5 fill 4 github.com CLI slots')
+
+      const runsBeforeQueue = runsCalls
+      let queuedCount = 0
+      let bothQueued
+      const bothQueuedP = new Promise((r) => (bothQueued = r))
+      onQueued = () => {
+        if (++queuedCount >= 2) bothQueued()
+      }
+
+      const pipeP = w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+      const logP = w.handlers.git({ op: 'jobLog', repo, args: { id: 702 } })
+      await awaitGate(bothQueuedP, Promise.race([pipeP, logP]), 'F5 queue CLI pipelines and jobLog')
+
+      await w.commands.clearCache()
+      runsGate = null
+      releaseRuns()
+
+      const [pipeRes, logRes] = await withDeadline(
+        Promise.all([
+          pipeP.then(
+            (v) => ({ ok: true, v }),
+            (e) => ({ ok: false, e })
+          ),
+          logP.then(
+            (v) => ({ ok: true, v }),
+            (e) => ({ ok: false, e })
+          )
+        ]),
+        'F5 queued CLI jobs after release'
+      )
+      await withDeadline(Promise.allSettled(fillers), 'F5 filler CLI jobs after release')
+      assert(runsCalls === runsBeforeQueue, `expected 0 post-clear queued gh api runs calls, got ${runsCalls - runsBeforeQueue}`)
+      assert(!pipeRes.ok, `expected queued CLI pipelines to abort after clearCache, got ${JSON.stringify(pipeRes.v?.items?.length)}`)
+      assert(logRes.ok && String(logRes.v?.log ?? logRes.v ?? '').includes('cli-queued-log-ok'), `expected unguarded CLI jobLog to succeed after clearCache, got ${JSON.stringify(logRes)}`)
+    } finally {
+      onQueued = null
+      if (w && origRun) w.mod._test.budget.run = origRun
+      runsGate = null
+      releaseRuns?.()
+      try {
+        if (w) await w.stop()
+      } finally {
+        ctrl.closeAllConnections?.()
+        await new Promise((r) => ctrl.close(r))
+      }
     }
   })
 
@@ -511,6 +1057,445 @@ try {
     } finally {
       await w.stop()
       await srv.close()
+    }
+  })
+
+  // C3 cache off, unchanged running pipeline: several watch ticks give no post
+  await check('C3 cache off: unchanged watch ticks post nothing', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 201,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-c3-unchanged', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-c3-u1' }])
+    let t = 1_700_000_000_000
+    const w = await startWorker({ cacheOff: true, clock: () => t, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0]?.state === 'running', `expected running initially, got ${r1.items[0]?.state}`)
+      const wa = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-u' })
+      assert(wa?.ok === true && wa.at === null, `expected at: null with cache off, got ${JSON.stringify(wa)}`)
+
+      const reqsBefore = srv.state.pipeListRequests
+      w.posts.length = 0
+      for (let tick = 1; tick <= 3; tick++) {
+        t += 15_000
+        await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-u' })
+        await w.mod._test.tickWatch()
+      }
+      assert(srv.state.pipeListRequests === reqsBefore + 3, `expected 3 watch list fetches, got ${srv.state.pipeListRequests - reqsBefore}`)
+      const posts = w.posts.filter((p) => p.name === 'pipelines.changed')
+      assert(posts.length === 0, `expected 0 pipelines.changed posts when unchanged, got ${JSON.stringify(posts)}`)
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // C3 cache off, running pipeline changes to passed: watch tick posts once, panel read gets passed without posting again
+  await check('C3 cache off: running pipeline finishing posts pipelines.changed once', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 202,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-c3-finish', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-c3-f1' }])
+    let t = 1_700_000_000_000
+    const w = await startWorker({ cacheOff: true, clock: () => t, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0]?.state === 'running', `expected running initially, got ${r1.items[0]?.state}`)
+      const wa = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-f' })
+      assert(wa?.ok === true && wa.at === null, `expected at: null with cache off, got ${JSON.stringify(wa)}`)
+
+      srv.state.pipelines[0].status = 'success'
+      srv.state.pipelines[0].updated_at = '2026-12-10T10:02:00Z'
+      w.posts.length = 0
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-f' })
+      await w.mod._test.tickWatch()
+
+      const changedPosts = w.posts.filter((p) => p.name === 'pipelines.changed' && p.data?.repo === repo)
+      assert(changedPosts.length === 1, `expected 1 pipelines.changed post when running finished with cache off, got ${JSON.stringify(w.posts)}`)
+
+      w.posts.length = 0
+      const r2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r2.items[0]?.state === 'passed', `expected passed after reload, got ${r2.items[0]?.state}`)
+      assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, `panel list request must not post pipelines.changed: ${JSON.stringify(w.posts)}`)
+
+      const reqsAfterDone = srv.state.pipeListRequests
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-c3-f' })
+      await w.mod._test.tickWatch()
+      assert(srv.state.pipeListRequests === reqsAfterDone, `expected watch to stop after finish, got ${srv.state.pipeListRequests - reqsAfterDone} extra list requests`)
+      assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, 'unexpected post after pipeline finished')
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // F7 failed jobs request on one tick and recovery on the next must not post when statuses are unchanged
+  await check('F7 watch signature ignores failed jobs fetch and recovery when statuses stay fixed', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 203,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-f7-jobs', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-f7-1' }])
+    let t = 1_700_000_000_000
+    const w = await startWorker({ cacheOff: true, clock: () => t, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0]?.state === 'running' && r1.items[0]?.stages?.length === 1, `expected running row with stage, got ${JSON.stringify(r1.items[0])}`)
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-f7' })
+
+      w.posts.length = 0
+      srv.state.failJobs = true
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-f7' })
+      await w.mod._test.tickWatch()
+
+      srv.state.failJobs = false
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-f7' })
+      await w.mod._test.tickWatch()
+
+      const posts = w.posts.filter((p) => p.name === 'pipelines.changed')
+      assert(posts.length === 0, `expected 0 pipelines.changed posts across transient jobs failure and recovery, got ${JSON.stringify(posts)}`)
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // F1 second panel reading after pipeline passes must still notify the first watching panel
+  await check('F1 second panel stopping watch still posts pipelines.changed for first panel', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 204,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-f1-second', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-f1-1' }])
+    let t = 1_700_000_000_000
+    const w = await startWorker({ cacheOff: true, clock: () => t, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const a1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(a1.items[0]?.state === 'running', `expected panel A running initially, got ${a1.items[0]?.state}`)
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-a' })
+
+      srv.state.pipelines[0].status = 'success'
+      srv.state.pipelines[0].updated_at = '2026-12-10T10:02:00Z'
+      w.posts.length = 0
+      t += 5_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-b' })
+      const b1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(b1.items[0]?.state === 'passed', `expected panel B passed, got ${b1.items[0]?.state}`)
+
+      const postsForA = w.posts.filter((p) => p.name === 'pipelines.changed' && p.data?.repo === repo)
+      assert(postsForA.length === 1, `expected 1 pipelines.changed post for watching panel A, got ${JSON.stringify(w.posts)}`)
+
+      w.posts.length = 0
+      const a2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(a2.items[0]?.state === 'passed', `expected panel A passed after reload, got ${a2.items[0]?.state}`)
+      assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, `follow-up read must not post again: ${JSON.stringify(w.posts)}`)
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // F1 two panels answering every pipelines.changed stay bounded (1 post, 3 list requests after 1 change; 0 posts when unchanged)
+  await check('F1 two panels answering every post stay bounded with no loop', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 205,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-f1-loop', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-f1-2' }])
+    let t = 1_700_000_000_000
+    const w = await startWorker({ cacheOff: true, clock: () => t, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      let stateA = (await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })).items[0]?.state
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-a' })
+      let stateB = (await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })).items[0]?.state
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-b' })
+      assert(stateA === 'running' && stateB === 'running', `expected both panels running, got ${stateA}/${stateB}`)
+
+      w.posts.length = 0
+      const reqsBeforeTicks = srv.state.pipeListRequests
+      for (let tick = 1; tick <= 3; tick++) {
+        t += 15_000
+        await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-a' })
+        await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-b' })
+        await w.mod._test.tickWatch()
+      }
+      assert(srv.state.pipeListRequests === reqsBeforeTicks + 3, `expected 3 unchanged watch ticks, got ${srv.state.pipeListRequests - reqsBeforeTicks}`)
+      assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, `expected 0 posts on unchanged ticks, got ${JSON.stringify(w.posts)}`)
+
+      // One change on the service fetched by panel B: design predicts 1 post and 3 list requests (1 trigger + 2 panel reloads)
+      srv.state.pipelines[0].status = 'success'
+      srv.state.pipelines[0].updated_at = '2026-12-10T10:02:00Z'
+      w.posts.length = 0
+      const reqsBeforeChange = srv.state.pipeListRequests
+      t += 5_000
+      stateB = (await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })).items[0]?.state
+
+      let handled = 0
+      const changedPosts = () => w.posts.filter((p) => p.name === 'pipelines.changed' && p.data?.repo === repo)
+      while (handled < changedPosts().length && handled < 10) {
+        handled++
+        stateA = (await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })).items[0]?.state
+        stateB = (await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })).items[0]?.state
+      }
+      const totalPosts = changedPosts().length
+      const totalReqs = srv.state.pipeListRequests - reqsBeforeChange
+      assert(totalPosts === 1, `expected exactly 1 pipelines.changed post after one change, got ${totalPosts}`)
+      assert(totalReqs === 3, `expected exactly 3 list requests after one change (1 trigger + 2 panel reloads), got ${totalReqs}`)
+      assert(stateA === 'passed' && stateB === 'passed', `expected both panels passed, got ${stateA}/${stateB}`)
+
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-a' })
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'panel-b' })
+      await w.mod._test.tickWatch()
+      assert(changedPosts().length === 1, `expected no further posts after settling, got ${changedPosts().length}`)
+      assert(srv.state.pipeListRequests - reqsBeforeChange === 3, `expected no further list requests after finish, got ${srv.state.pipeListRequests - reqsBeforeChange}`)
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
+  // S1 cache.stored is true when held in worker cache (watch.at matches) and false for cache off, no identity, and uncached light fetch
+  await check('S1 pipelines cache.stored is true when cached and false when cache off or no identity', async () => {
+    const srv = await startGitLabServer()
+    const repo = makeRepo('gl-s1', `${srv.origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin: srv.origin, user: 'me', token: 'tok-s1-1' }])
+    const cacheDir = newCacheDir('s1-cached')
+    const wCached = await startWorker({ cacheDir, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const r1 = await wCached.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.cache?.stored === true, `expected stored === true on cold cached load, got ${JSON.stringify(r1.cache)}`)
+      const wa1 = await wCached.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-s1' })
+      assert(wa1.at === r1.cache.at, `expected watch.at (${wa1.at}) to equal answer cache.at (${r1.cache.at})`)
+
+      const r2 = await wCached.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r2.cache?.fromCache === true && r2.cache?.stored === true, `expected stored === true on cache hit, got ${JSON.stringify(r2.cache)}`)
+
+      await wCached.commands.clearCache()
+      const rLight = await wCached.handlers.git({ op: 'pipelines', repo, args: { all: true, light: true, fresh: true } })
+      assert(rLight.cache?.stored === false, `expected stored === false on uncached light fetch, got ${JSON.stringify(rLight.cache)}`)
+    } finally {
+      await wCached.stop()
+    }
+
+    const wOff = await startWorker({ cacheOff: true, workspaces: [{ path: repo, name: 'app' }] })
+    try {
+      const rOff = await wOff.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(rOff.cache?.stored === false, `expected stored === false with cache off, got ${JSON.stringify(rOff.cache)}`)
+      const waOff = await wOff.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-s1-off' })
+      assert(waOff.at === null, `expected watch.at === null with cache off, got ${JSON.stringify(waOff)}`)
+    } finally {
+      await wOff.stop()
+      await srv.close()
+    }
+
+    const fakeGhS1 = path.join(W, 'fake-gh-s1.mjs')
+    fs.writeFileSync(
+      fakeGhS1,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args[0] === '--version') { console.log('gh version 2.60.0'); process.exit(0) }
+if (args[0] === 'auth' && args[1] === 'status') { console.log('Logged in to github.com as ana'); process.exit(0) }
+if (args[0] === 'api') {
+  process.stdout.write(JSON.stringify({ workflow_runs: [{ id: 801, name: 'CI', display_title: 'Run', status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'aaaa1111', event: 'push', actor: { login: 'ana' }, run_started_at: '2026-12-10T10:00:00Z', created_at: '2026-12-10T10:00:00Z', updated_at: '2026-12-10T10:01:00Z', html_url: 'https://github.com/team/app/actions/runs/801' }] }))
+  process.exit(0)
+}
+process.exit(1)
+`,
+      { mode: 0o755 }
+    )
+    const ghRepo = makeRepo('gh-s1-noid', 'https://github.com/team/app.git', 'github')
+    writeCreds()
+    const wNoId = await startWorker({
+      cacheDir: newCacheDir('s1-noid'),
+      workspaces: [{ path: ghRepo, name: 'app' }],
+      env: { GIT_CONTROL_GH_BIN: fakeGhS1, GH_TOKEN: 'tok-s1-noid' }
+    })
+    try {
+      const rNoId = await wNoId.handlers.git({ op: 'pipelines', repo: ghRepo, args: { all: true } })
+      assert(rNoId.cache?.stored === false, `expected stored === false with no cache identity, got ${JSON.stringify(rNoId.cache)}`)
+      const waNoId = await wNoId.handlers['pipelines.watch']({ repo: ghRepo, visible: true, id: 'tab-s1-noid' })
+      assert(waNoId.at === null, `expected watch.at === null with no cache identity, got ${JSON.stringify(waNoId)}`)
+    } finally {
+      await wNoId.stop()
+    }
+  })
+
+  // F2 watch seeded from a cached list has no signature; when CLI later loses identity, the first uncached tick announces the finish once
+  await check('F2 watch seeded from cached list posts once when first uncached tick finishes', async () => {
+    let dropIdentity = false
+    let pipeStatus = 'in_progress'
+    let pipeConclusion = null
+    const ctrl = http.createServer(async (req, res) => {
+      req.resume()
+      await new Promise((r) => req.on('end', r))
+      const u = new URL(req.url, 'http://127.0.0.1')
+      if (u.pathname === '/config-user') {
+        if (dropIdentity) {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('ana\n')
+        return
+      }
+      if (u.pathname === '/runs') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 805,
+                name: 'CI',
+                display_title: 'Seeded then uncached',
+                status: pipeStatus,
+                conclusion: pipeConclusion,
+                head_branch: 'main',
+                head_sha: 'cafebabe1234',
+                event: 'push',
+                actor: { login: 'ana' },
+                run_started_at: '2026-12-10T10:00:00Z',
+                created_at: '2026-12-10T10:00:00Z',
+                updated_at: '2026-12-10T10:01:00Z',
+                html_url: 'https://github.com/team/app/actions/runs/805'
+              }
+            ]
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => ctrl.listen(0, '127.0.0.1', r))
+    const ctrlOrigin = `http://127.0.0.1:${ctrl.address().port}`
+    const fakeGh = path.join(W, 'fake-gh-f2.mjs')
+    fs.writeFileSync(
+      fakeGh,
+      `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args[0] === '--version') { console.log('gh version 2.60.0'); process.exit(0) }
+if (args[0] === 'auth' && args[1] === 'status') { console.log('Logged in to github.com as ana'); process.exit(0) }
+if (args[0] === 'config' && args[1] === 'get' && args[2] === 'user') {
+  const r = await fetch(${JSON.stringify(ctrlOrigin + '/config-user')})
+  if (!r.ok) process.exit(1)
+  process.stdout.write(await r.text())
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  const r = await fetch(${JSON.stringify(ctrlOrigin + '/runs')})
+  process.stdout.write(await r.text())
+  process.exit(0)
+}
+process.exit(1)
+`,
+      { mode: 0o755 }
+    )
+    const repo = makeRepo('gh-f2-seed', 'https://github.com/team/app.git', 'github')
+    writeCreds()
+    const cacheDir = newCacheDir('f2-seed')
+    let t = 1_700_000_000_000
+    let w = null
+    try {
+      w = await startWorker({
+        cacheDir,
+        clock: () => t,
+        workspaces: [{ path: repo, name: 'app' }],
+        env: { GIT_CONTROL_GH_BIN: fakeGh }
+      })
+      const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0]?.state === 'running' && r1.cache?.stored === true, `expected cached running row, got ${JSON.stringify(r1)}`)
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-f2' })
+
+      dropIdentity = true
+      pipeStatus = 'completed'
+      pipeConclusion = 'success'
+      w.posts.length = 0
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-f2' })
+      await w.mod._test.tickWatch()
+
+      const posts = w.posts.filter((p) => p.name === 'pipelines.changed' && p.data?.repo === repo)
+      assert(posts.length === 1, `expected 1 pipelines.changed post on first uncached tick after cached watch seed, got ${JSON.stringify(w.posts)}`)
+
+      w.posts.length = 0
+      const r2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r2.items[0]?.state === 'passed' && r2.cache?.stored === false, `expected uncached passed row, got ${JSON.stringify(r2)}`)
+      assert(w.posts.filter((p) => p.name === 'pipelines.changed').length === 0, `panel reload after post must not post again: ${JSON.stringify(w.posts)}`)
+    } finally {
+      try {
+        if (w) await w.stop()
+      } finally {
+        ctrl.closeAllConnections?.()
+        await new Promise((r) => ctrl.close(r))
+      }
     }
   })
 

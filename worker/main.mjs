@@ -1521,7 +1521,10 @@ function isValidEtagBody(etagKey, json) {
 }
 
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey, validate, etagOut, startClearGen = cacheClearGen } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey, validate, etagOut, startClearGen } = {}) {
+  const hasClearGen = startClearGen !== undefined
+  const clearGen = hasClearGen ? startClearGen : cacheClearGen
+  if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
   const host = serviceHost(where.host)
   const scope = where.kind === 'github' && /^\/?search(?:\/|\?|$)/i.test(apiPath) ? 'search' : 'host'
   const held = budget.holdUntil(host, scope)
@@ -1530,8 +1533,9 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
     throw new HoldError(host, held, scope)
   }
   const cred = ctx?.cred || (await gitCredential(where, cwd))
+  if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
   if (!cred) throw new GitError(`There is no saved Git login for ${where.host}`)
-  if (ctx?.exec && ctx?.host && ctx?.who && cacheClearGen === startClearGen) recordLoginExec(ctx, startClearGen)
+  if (ctx?.exec && ctx?.host && ctx?.who && cacheClearGen === clearGen) recordLoginExec(ctx, clearGen)
   const blockWho = ctx?.who || (!cacheOff() && cred?.token ? fingerprint(cred.token, await getSalt()) : cacheSalt && cred?.token ? fingerprint(cred.token, cacheSalt) : null)
   const blockCtx = blockWho ? { exec: ctx?.exec || execKey(), host, who: blockWho } : null
   const reqEpoch = blockEpoch
@@ -1550,6 +1554,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
       .run(
         host,
         async () => {
+          if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
           if (where.kind === 'bitbucket') {
             const bk = `${execKey()}|${host}`
             bbReqCount.set(bk, (bbReqCount.get(bk) || 0) + 1)
@@ -1607,11 +1612,12 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   if (where.kind === 'bitbucket') res = await bitbucketSend(send, styleKey, cred, cwd)
   else res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` }, inmHeader)
   if (res.status === 401 && where.kind === 'gitlab') {
+    if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
     res = await send(pat ? { Authorization: `Bearer ${cred.token}` } : { 'PRIVATE-TOKEN': cred.token })
     if (res.status !== 401) authStyle.set(styleKey, pat ? 'bearer' : 'pat')
   }
   if (res.status === 304 && ek) {
-    if (cacheClearGen !== startClearGen) throw clearedError()
+    if (cacheClearGen !== clearGen) throw clearedError()
     if (blockCtx && loginBlockCounter(blockCtx) !== startBlockCount) {
       const blk = getBlockedInfo(blockCtx)
       throw Object.assign(new GitError(blk?.message || `Sign-in error for ${where.host} (HTTP 401)`), { status: 401 })
@@ -1659,7 +1665,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   }
   if (res.status >= 200 && res.status < 300) {
     const blockMoved = Boolean(blockCtx && loginBlockCounter(blockCtx) !== startBlockCount)
-    const clearMoved = cacheClearGen !== startClearGen
+    const clearMoved = cacheClearGen !== clearGen
     if (!blockMoved && !clearMoved) {
       const exec = ctx?.exec || execKey()
       if (isHostPossiblyBlocked(exec, host)) {
@@ -1669,9 +1675,9 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
       if (ek && res.status === 200) {
         const etag = res.headers.get('etag')
         const okBody = typeof validate === 'function' ? validate(json) : isValidEtagBody(etagKey, json)
-        if (etag && okBody && !stopped && !hostBlocked(ctx) && cacheClearGen === startClearGen) {
+        if (etag && okBody && !stopped && !hostBlocked(ctx) && cacheClearGen === clearGen) {
           if (etagOut && typeof etagOut === 'object') {
-            etagOut.pending = { ek, value: { etag, body: json }, gen: etagGen, startBlockCount, startClearGen, committed: false }
+            etagOut.pending = { ek, value: { etag, body: json }, gen: etagGen, startBlockCount, startClearGen: clearGen, committed: false }
           } else {
             cache.set(ek, { etag, body: json }, { at: now(), gen: etagGen })
           }
@@ -1935,6 +1941,7 @@ function forgeCli(host, name, args, opts = {}) {
     .run(
       h,
       async () => {
+        if (opts.startClearGen !== undefined && cacheClearGen !== opts.startClearGen) throw clearedError()
         const r = await runProc(name, args, opts)
         if (r.code === 0) {
           budget.noteOk(h, scope)
@@ -1969,12 +1976,13 @@ function forgeCli(host, name, args, opts = {}) {
 }
 
 /** One REST call through gh/glab (`via: 'cli'`) or the saved Git login. */
-async function forgeCall(w, via, method, apiPath, body, cwd, ctx, etagKey, etagOut, startClearGen = cacheClearGen) {
+async function forgeCall(w, via, method, apiPath, body, cwd, ctx, etagKey, etagOut, startClearGen) {
+  if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   if (via === 'cli') {
     const bin = w.kind === 'github' ? 'gh' : 'glab'
     const args = ['api', '--hostname', w.host, '-X', method, apiPath.replace(/^\//, '')]
     if (body) args.push('-H', 'Content-Type: application/json', '--input', '-')
-    const r = await forgeCli(w.host, bin, args, { cwd, input: body ? JSON.stringify(body) : undefined, timeout: 60_000, ctx })
+    const r = await forgeCli(w.host, bin, args, { cwd, input: body ? JSON.stringify(body) : undefined, timeout: 60_000, ctx, startClearGen })
     if (r.code !== 0) throw new GitError((r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || `${bin} api failed`)
     return jsonOf(r)
   }
@@ -2090,6 +2098,33 @@ const pipeWatchInterval = (kind) => Number(process.env.GITX_PIPE_WATCH) || (kind
 const pipeWatches = new Map() // exec|repo -> watch state
 const pipeRepoMeta = new Map() // exec|repo -> { exec, kind, host, projectPath, cacheKey, who, hasRunning, at, perCycle }
 let pipeWatchAttempts = 0
+
+function rowStageSig(r) {
+  if (Array.isArray(r?.stages)) {
+    return r.stages
+      .map((s) => `${s?.state ?? ''}:${Array.isArray(s?.jobs) ? s.jobs.map((j) => j?.state ?? '').join(',') : s?.jobs ?? ''}`)
+      .join(';')
+  }
+  if (Array.isArray(r?.jobs)) {
+    return r.jobs.map((j) => j?.state ?? '').join(',')
+  }
+  return null
+}
+
+function pipeWatchSig(rows, prevSig = null) {
+  const prevStages = prevSig?.stages || null
+  const stages = new Map()
+  const parts = []
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const id = String(r?.id ?? '')
+    const state = String(r?.state ?? '')
+    let st = rowStageSig(r)
+    if (st === null && prevStages && prevStages.has(id)) st = prevStages.get(id)
+    if (st !== null) stages.set(id, st)
+    parts.push(st !== null ? `${id}=${state}[${st}]` : `${id}=${state}`)
+  }
+  return { text: parts.join('|'), stages }
+}
 
 function pruneWatchSurfaces(watch) {
   const t = now()
@@ -2209,6 +2244,7 @@ function syncPipeWatchState(watchKey, meta) {
   if (merged.cacheKey) watch.cacheKey = merged.cacheKey
   if (merged.who) watch.who = merged.who
   watch.hasRunning = !!merged.hasRunning
+  if ('sig' in merged) watch.lastSig = merged.sig
   if (merged.perCycle > 0) watch.perCycle = merged.perCycle
   if (!watch.hasRunning) {
     stopWatchTimer(watch)
@@ -2348,6 +2384,7 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
         who: meta?.who || null,
         surfaces: new Map(),
         hasRunning: !!meta?.hasRunning,
+        lastSig: meta?.sig ?? null,
         perCycle: meta?.perCycle || 2,
         lastAttemptAt: 0,
         nextAt: 0,
@@ -2365,6 +2402,7 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
         watch.cacheKey = meta.cacheKey || watch.cacheKey
         watch.who = meta.who || watch.who
         watch.hasRunning = !!meta.hasRunning
+        if ('sig' in meta) watch.lastSig = meta.sig
         if (meta.perCycle > 0) watch.perCycle = meta.perCycle
       }
     }
@@ -2523,7 +2561,7 @@ function normalizePipeCliErr(via, err) {
 
 function isPipeAbortErr(err, via) {
   if (!err) return false
-  if (err.watchCancelled || err instanceof HoldError || err instanceof BudgetError || isLimitError(err) || err.status === 401) return true
+  if (err.cacheCleared || err.watchCancelled || err instanceof HoldError || err instanceof BudgetError || isLimitError(err) || err.status === 401) return true
   if (via === 'cli' && CLI_HTTP_401.test(String(err.message || ''))) return true
   return false
 }
@@ -2852,7 +2890,7 @@ async function fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx, stats
             }
           : null
         const title = titleRes?.title || ''
-        const e = { d: trimD, stages: stages.map((s) => ({ name: s.name, state: ['failed', 'running', 'pending', 'manual', 'canceled', 'skipped', 'passed'].find((k) => s.states.includes(k)) || 'passed', jobs: s.states.length })), title }
+        const e = { d: trimD, stages: validJobs ? stages.map((s) => ({ name: s.name, state: ['failed', 'running', 'pending', 'manual', 'canceled', 'skipped', 'passed'].find((k) => s.states.includes(k)) || 'passed', jobs: s.states.length })) : null, title }
         extra.set(x.id, e)
         if (pk && validDetail && validJobs && titleRes?.ok && PIPE_DONE.has(x.status) && !isPipeRunning(rowState)) {
           pendingWrites.push([pk, { state: rowState, marker, extra: e }])
@@ -2870,7 +2908,7 @@ async function fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx, stats
       ...(() => {
         const e = extra.get(x.id)
         if (!e) return {}
-        return { by: e.d?.user?.username || '', byName: e.d?.user?.name || '', commitTitle: e.title || e.d?.name || '', stages: e.stages, tag: !!e.d?.tag, duration: e.d?.duration ?? null, finished: e.d?.finished_at ? Date.parse(e.d.finished_at) / 1000 : null }
+        return { by: e.d?.user?.username || '', byName: e.d?.user?.name || '', commitTitle: e.title || e.d?.name || '', ...(e.stages ? { stages: e.stages } : {}), tag: !!e.d?.tag, duration: e.d?.duration ?? null, finished: e.d?.finished_at ? Date.parse(e.d.finished_at) / 1000 : null }
       })(),
       id: x.id,
       name: `#${x.id}`,
@@ -2905,19 +2943,46 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
   recordPipeRepo(w.host, repoLocator, ctx?.who || null)
   if (ctx?.exec && ctx?.host && ctx?.who && cacheClearGen === startClearGen) recordLoginExec(ctx, startClearGen)
   const base = pipeShell(w, null)
-  const wrapAnswer = (rows, { at, failed, fromCache }) => ({
+  const wrapAnswer = (rows, { at, failed, fromCache, stored }) => ({
     ...base,
     items: rows,
-    cache: { at, interval: pipeIntervalFor(w.kind, rows, watchKey), failed: Boolean(failed), fromCache: Boolean(fromCache) },
+    cache: { at, interval: pipeIntervalFor(w.kind, rows, watchKey), failed: Boolean(failed), fromCache: Boolean(fromCache), stored: Boolean(stored) },
     holds: pipeHoldsFor(w.host)
   })
   if (!ctx || cacheOff() || !cache) {
-    const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: !light, ctx, startClearGen })
+    const shouldStop =
+      _fromWatch && _watch
+        ? () => {
+            if (stopped) return true
+            if (!ownsWatch(_watch)) return true
+            pruneWatchSurfaces(_watch)
+            return _watch.surfaces.size === 0
+          }
+        : null
+    const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: !light, ctx, shouldStop, startClearGen })
     if (cacheClearGen !== startClearGen) throw clearedError()
+    if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
     const tNow = now()
     const runCnt = rows.filter((r) => isPipeRunning(r?.state)).length
-    syncPipeWatchState(watchKey, { exec: execKey(), kind: w.kind, host: serviceHost(w.host), projectPath: w.path, cacheKey: null, who: ctx?.who || null, hasRunning: runCnt > 0, at: null })
-    return wrapAnswer(rows, { at: tNow, failed: false, fromCache: false })
+    const activeWatch = _watch || pipeWatches.get(watchKey) || null
+    const prevSig = activeWatch?.lastSig ?? pipeRepoMeta.get(watchKey)?.sig ?? null
+    const hasWatchers = Boolean(activeWatch && ownsWatch(activeWatch) && (pruneWatchSurfaces(activeWatch), activeWatch.surfaces.size > 0))
+    const sig = !light ? pipeWatchSig(rows, prevSig) : null
+    syncPipeWatchState(watchKey, {
+      exec: execKey(),
+      kind: w.kind,
+      host: serviceHost(w.host),
+      projectPath: w.path,
+      cacheKey: null,
+      who: ctx?.who || null,
+      hasRunning: runCnt > 0,
+      at: null,
+      ...(sig !== null ? { sig } : {})
+    })
+    if (!light && !stopped && hasWatchers && (prevSig !== null ? sig.text !== prevSig.text : _fromWatch)) {
+      ORCA?.panels?.post?.('pipelines.changed', { repo: repoLocator })
+    }
+    return wrapAnswer(rows, { at: tNow, failed: false, fromCache: false, stored: false })
   }
   const key = cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path })
   const noteMeta = (rows, at, perCycle) => {
@@ -2948,7 +3013,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
     const valid = entry !== null && Array.isArray(entry.value?.rows) && (light || entry.value?.full === true)
     if (valid) {
       noteMeta(entry.value.rows, entry.at, 0)
-      return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true })
+      return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true, stored: true })
     }
     throw new HoldError(ctx.host, heldUntil, 'host')
   }
@@ -2957,7 +3022,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
       const entry = cache.get(key)
       if (entry !== null && Array.isArray(entry.value?.rows)) {
         noteMeta(entry.value.rows, entry.at, 0)
-        return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true })
+        return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true, stored: true })
       }
     }
     const startBlockCount = loginBlockCounter(ctx)
@@ -2971,7 +3036,8 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
       if (ctx.via === 'cli' && !(await cliIdentityStillMatches(ctx))) {
         throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
       }
-      return wrapAnswer(rows, { at: now(), failed: false, fromCache: false })
+      if (cacheClearGen !== startClearGen) throw clearedError()
+      return wrapAnswer(rows, { at: now(), failed: false, fromCache: false, stored: false })
     } catch (e) {
       normalizePipeCliErr(via, e)
       if (e?.status === 401 || (e?.status === 403 && !isLimitError(e))) {
@@ -3146,9 +3212,9 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
         syncAcceptedFromCache(0, 0)
         const cur = cache.get(key)
         if (cur && cur.value?.full === true && Array.isArray(cur.value.rows)) {
-          return wrapAnswer(cur.value.rows, { at: cur.at, failed: cur.failed, fromCache: false })
+          return wrapAnswer(cur.value.rows, { at: cur.at, failed: cur.failed, fromCache: false, stored: true })
         }
-        return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache })
+        return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache, stored: false })
       }
       if (res.refresh) {
         const refreshP = Promise.resolve(res.refresh).finally(() => {
@@ -3167,6 +3233,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
       if (ctx.via === 'cli' && useForce && !(await cliIdentityStillMatches(ctx))) {
         throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
       }
+      if (cacheClearGen !== startClearGen) throw clearedError()
       if (shouldRetryUserFromBg(sharedForced?.err)) {
         if (forcedPipesInFlight.get(key) === sharedForced) forcedPipesInFlight.delete(key)
         continue
@@ -3178,7 +3245,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
       } else {
         noteMeta(res.value.rows, res.at, 0)
       }
-      return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache })
+      return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache, stored: cache.get(key) !== null })
     } catch (e) {
       if (shouldRetryUserFromBg(e || sharedForced?.err)) {
         if (forcedPipesInFlight.get(key) === sharedForced) forcedPipesInFlight.delete(key)
@@ -3733,7 +3800,7 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
   const ghWho = ctx ? ctx.who : await whoFor(h, 'git')
   const ghKey = ghWho ? `${ctx?.exec || execKey()}|${serviceHost(h.host)}|${ghWho}` : null
   const fetchUser = async () => {
-    const r = await forgeApi(h, 'GET', '/user', { ctx })
+    const r = await forgeApi(h, 'GET', '/user', { ctx, startClearGen })
     if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.login !== 'string' || !r.login) {
       throw new GitError(`could not tell who is signed in to ${h.host}`)
     }
@@ -3752,7 +3819,7 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
   base.me = me.login
   const url = (s, st, n) => `/search/issues?per_page=${n}&sort=updated${st === 'merged' ? `&page=${page}` : ''}&q=${encodeURIComponent(`is:pr is:${st} ${s}`)}`
   const fetchSearch = async (s, st = 'open', n = 50) => {
-    const r = await ghSearch(h.host, () => forgeApi(h, 'GET', url(s, st, n), { ctx }))
+    const r = await ghSearch(h.host, () => forgeApi(h, 'GET', url(s, st, n), { ctx, startClearGen }))
     if (!r || typeof r !== 'object' || !Array.isArray(r.items)) throw new GitError(`${h.host} answered without a list`)
     if (r.incomplete_results === true) throw new GitError(`${h.host} search returned incomplete results`)
     for (const p of r.items) {
@@ -3870,8 +3937,9 @@ const withMore = (more, list) => Object.assign(list, { more })
 
 /** GET from the GitLab API through glab (cli) or the saved Git login (git). */
 function gitlabGet(h, via, apiPath, opts = {}) {
+  if (opts.startClearGen !== undefined && cacheClearGen !== opts.startClearGen) return Promise.reject(clearedError())
   if (via === 'cli') {
-    return forgeCli(h.host, 'glab', ['api', '--hostname', h.host, apiPath], { timeout: 30_000, ctx: opts.ctx }).then((r) => {
+    return forgeCli(h.host, 'glab', ['api', '--hostname', h.host, apiPath], { timeout: 30_000, ctx: opts.ctx, startClearGen: opts.startClearGen }).then((r) => {
       if (r.code !== 0) {
         const msg = (r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || 'glab api failed'
         const status = CLI_HTTP_401.test(msg) ? 401 : /\bHTTP\s+403\b|\b403\s+Forbidden\b/i.test(msg) ? 403 : undefined
@@ -3920,7 +3988,7 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
     return r
   }
   const meRes = await readList('user', async () => {
-    const r = await gitlabGet(h, via, 'user', { ctx })
+    const r = await gitlabGet(h, via, 'user', { ctx, startClearGen })
     if (!r || typeof r !== 'object' || Array.isArray(r) || typeof r.username !== 'string' || !r.username) {
       throw new GitError(`${via === 'cli' ? 'glab is' : 'the saved Git login is'} not signed in to ${h.host}`)
     }
@@ -3936,7 +4004,8 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
   // each list is tried twice for user requests (not in background refreshes, never on limits/auth errors)
   const mapGitlab = gitlabItem(h, via, me.username)
   const once = async (p) => {
-    const r = await gitlabGet(h, via, p, { ctx })
+    if (cacheClearGen !== startClearGen) throw clearedError()
+    const r = await gitlabGet(h, via, p, { ctx, startClearGen })
     if (!Array.isArray(r)) throw new GitError(`${h.host} answered without a list`)
     for (const m of r) {
       if (!m || typeof m !== 'object' || Array.isArray(m) || typeof m.iid !== 'number' || typeof m.web_url !== 'string' || !m.web_url || typeof m.title !== 'string') {
@@ -3953,8 +4022,10 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
     try {
       return await once(p)
     } catch (e) {
+      if (e?.cacheCleared || cacheClearGen !== startClearGen) throw e?.cacheCleared ? e : clearedError()
       if (budget.isBackground() || isNoRetry(e)) throw e
       await sleep(800)
+      if (cacheClearGen !== startClearGen) throw clearedError()
       return once(p)
     }
   }
@@ -4176,7 +4247,7 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
   } else {
     meRes = await readList('user', async () => {
       try {
-        const u = await forgeApi(h, 'GET', '/user', { ctx })
+        const u = await forgeApi(h, 'GET', '/user', { ctx, startClearGen })
         if (!u || typeof u !== 'object' || Array.isArray(u) || typeof u.uuid !== 'string' || !u.uuid) {
           throw new GitError(`could not tell who is signed in to ${h.host}`)
         }
@@ -4198,7 +4269,8 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
   const repos = [...new Set([here, ...others.filter((o) => o.kind === 'bitbucket' && o.host === h.host && BB_REPO.test(o.path)).map((o) => o.path)].filter(Boolean))].slice(0, 30)
   const mapBb = bitbucketItem(h, via, me)
   const list = async (url) => {
-    const rows = await bbValues(h, url, /[?&]state=OPEN/.test(url) ? 4 : 1, { ctx })
+    if (cacheClearGen !== startClearGen) throw clearedError()
+    const rows = await bbValues(h, url, /[?&]state=OPEN/.test(url) ? 4 : 1, { ctx, startClearGen })
     for (const p of rows) {
       if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.id !== 'number' || typeof p.links?.html?.href !== 'string' || !p.links.html.href) {
         throw new GitError(`${h.host} answered with a malformed pull request`)
@@ -4214,8 +4286,10 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
     try {
       return await list(url)
     } catch (e) {
+      if (e?.cacheCleared || cacheClearGen !== startClearGen) throw e?.cacheCleared ? e : clearedError()
       if (budget.isBackground() || isNoRetry(e) || (e.status && e.status < 500)) throw e
       await sleep(+process.env.GITX_BB_RETRY || 800)
+      if (cacheClearGen !== startClearGen) throw clearedError()
       return list(url)
     }
   }
@@ -4481,9 +4555,9 @@ function isValidBbSteps(steps) {
     )
   )
 }
-async function bbPipelineSteps(w, repo, uuid, ctx, stats) {
+async function bbPipelineSteps(w, repo, uuid, ctx, stats, startClearGen) {
   if (stats) stats.reqs++
-  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}/steps/?pagelen=100`, { cwd: repo, ctx })
+  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}/steps/?pagelen=100`, { cwd: repo, ctx, startClearGen })
   if (!r || typeof r !== 'object' || !isValidBbSteps(r.values)) {
     throw new GitError(`${w.host}: unexpected pipeline steps answer`)
   }
@@ -4555,7 +4629,7 @@ async function bitbucketPipelines(w, repo, { b, sha, n, details, ctx, stats, sho
       let steps, titleRes
       try {
         ;[steps, titleRes] = await Promise.all([
-          bbPipelineSteps(w, repo, x.uuid, ctx, stats).catch(swallow),
+          bbPipelineSteps(w, repo, x.uuid, ctx, stats, startClearGen).catch(swallow),
           bbCommitTitle(w, x.target?.commit?.hash, repo, ctx, pendingWrites, stats, localTitles, startClearGen)
         ])
       } catch (e) {
@@ -4614,16 +4688,18 @@ async function bitbucketPipelines(w, repo, { b, sha, n, details, ctx, stats, sho
 
 /** The steps of one pipeline (Bitbucket's jobs), in order. */
 async function bitbucketSteps(w, repo, id) {
+  const startClearGen = cacheClearGen
   const uuid = bbPipeId(id)
   const ctx = await ctxFor(w, null, 'git', repo)
-  const x = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}`, { cwd: repo, ctx })
+  const x = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}`, { cwd: repo, ctx, startClearGen })
+  if (cacheClearGen !== startClearGen) throw clearedError()
   const rowState = bbPipeState(x?.state)
   const marker = x?.completed_on ?? null
   const pk = ctx && cache && x?.state?.name === 'COMPLETED' && !isPipeRunning(rowState) ? pipeDetailKey(ctx, w.path, uuid) : null
   const cached = pk ? cache.get(pk)?.value : null
   const validCached = cached && cached.state === rowState && cached.marker === marker && isValidBbSteps(cached.extra?.steps)
   if (pk && cached && !validCached) cache.delete(pk)
-  const steps = validCached ? cached.extra.steps : await bbPipelineSteps(w, repo, uuid, ctx)
+  const steps = validCached ? cached.extra.steps : await bbPipelineSteps(w, repo, uuid, ctx, undefined, startClearGen)
   return steps.map((st) => ({
     id: `${uuid}~${st.uuid}`,
     name: st.name || 'Step',
@@ -5044,22 +5120,22 @@ function evalPerm(it, v) {
   const rule = (v.protected || []).find((b) => it.target && rx(b.name).test(it.target))
   return v.level >= (rule ? rule.merge : 30)
 }
-async function fetchPermValue(it, ctx) {
+async function fetchPermValue(it, ctx, startClearGen) {
   const { w, via } = await itemTarget(it)
   if (w.kind === 'bitbucket') {
-    const r = await forgeApi(w, 'GET', `/user/permissions/repositories?q=${encodeURIComponent(`repository.full_name="${w.path}"`)}`, { ctx }).catch(() => null)
+    const r = await forgeApi(w, 'GET', `/user/permissions/repositories?q=${encodeURIComponent(`repository.full_name="${w.path}"`)}`, { ctx, startClearGen }).catch(() => null)
     const perm = r?.values?.[0]?.permission
     return r ? { push: perm === 'write' || perm === 'admin' } : null
   }
   if (w.kind === 'github') {
-    const repo = await forgeCall(w, via, 'GET', `/repos/${w.path}`, undefined, undefined, ctx).catch(() => null)
+    const repo = await forgeCall(w, via, 'GET', `/repos/${w.path}`, undefined, undefined, ctx, undefined, undefined, startClearGen).catch(() => null)
     return repo?.permissions ? { push: !!(repo.permissions.push || repo.permissions.admin || repo.permissions.maintain) } : null
   }
   const project = String(it.projectId)
   let protFailed = false
   const [proj, prot] = await Promise.all([
-    gitlabGet(w, via, `projects/${project}`, { ctx }).catch(() => null),
-    gitlabGet(w, via, `projects/${project}/protected_branches?per_page=100`, { ctx }).catch((e) => {
+    gitlabGet(w, via, `projects/${project}`, { ctx, startClearGen }).catch(() => null),
+    gitlabGet(w, via, `projects/${project}/protected_branches?per_page=100`, { ctx, startClearGen }).catch((e) => {
       if (e?.status === 403 || e?.status === 404) return []
       protFailed = true
       return null
@@ -5081,7 +5157,7 @@ async function canMergeIn(it, ctx, batchPerms = null, startClearGen = cacheClear
     let p = permInFlight.get(pk)
     if (!p) {
       const startGen = cache.gen
-      p = fetchPermValue(it, ctx)
+      p = fetchPermValue(it, ctx, startClearGen)
         .then(async (value) => {
           if (value && !stopped && !cacheOff() && cache && cacheClearGen === startClearGen && !hostBlocked(ctx) && (await cliIdentityStillMatches(ctx)) && cacheClearGen === startClearGen) {
             cache.set(pk, value, { at: now(), gen: startGen })
@@ -5101,12 +5177,12 @@ async function canMergeIn(it, ctx, batchPerms = null, startClearGen = cacheClear
   if (batchPerms) {
     let p = batchPerms.get(localKey)
     if (!p) {
-      p = fetchPermValue(it, ctx)
+      p = fetchPermValue(it, ctx, startClearGen)
       batchPerms.set(localKey, p)
     }
     return evalPerm(it, await p)
   }
-  return evalPerm(it, await fetchPermValue(it, ctx))
+  return evalPerm(it, await fetchPermValue(it, ctx, startClearGen))
 }
 
 /** A status bar tooltip within Orca's 256 characters: whole lines while they fit, then "…and N more". */
@@ -5276,13 +5352,13 @@ async function fetchExtrasForItems(targetItems, ctxByHost, { notifyOnChange = fa
 
         const [ciRes, apRes] = await Promise.all([
           need.ci
-            ? reviewCi(it, ctx).then(
+            ? reviewCi(it, ctx, startClearGen).then(
                 (r) => ({ ok: true, ci: r?.ci ?? null, ciFinishedAt: r?.ciFinishedAt ?? null }),
                 () => ({ ok: false })
               )
             : Promise.resolve({ ok: false, skipped: true }),
           needApprovalsReq
-            ? reviewApprovals(it, ctx).then(
+            ? reviewApprovals(it, ctx, startClearGen).then(
                 (ap) => ({ ok: true, ap: ap || null }),
                 () => ({ ok: false })
               )
@@ -5531,7 +5607,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
     const watch = [...mergeJobs.values()].filter((j) => j.state === 'merged' && !seen.has(j.it.url) && now() - j.at < 2 * 3600_000).slice(0, 10)
     if (watch.length) {
       await pool(watch, 4, async (j) => {
-        const ciRes = await onHost(j.host, () => reviewCi(j.it)).catch(() => null) // where it was merged
+        const ciRes = await onHost(j.host, () => reviewCi(j.it, undefined, startClearGen)).catch(() => null) // where it was merged
         const ci = ciRes?.ci ?? null
         if (ci === 'running' || ci === 'pending') items.push({ ...j.it, roles: j.it.roles?.length ? j.it.roles : ['repo'], state: 'merged', recent: true, watched: true, mergedAt: j.at / 1000, ci })
       })
@@ -5600,17 +5676,17 @@ async function itemTarget(it) {
 const cliFail = (r, what) => new GitError((r.stderr || r.stdout).trim() || what)
 
 /** My approval and the approval count of one pull/merge request, for the list. */
-async function reviewApprovals(it, ctx) {
+async function reviewApprovals(it, ctx, startClearGen) {
   // Bitbucket: its list already said (from the participants)
   if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
   const { w, via } = await itemTarget(it)
   if (w.kind === 'github') {
-    const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`, undefined, undefined, ctx, ctx ? `github:reviews:${w.path}#${w.number}` : undefined)
+    const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`, undefined, undefined, ctx, ctx ? `github:reviews:${w.path}#${w.number}` : undefined, undefined, startClearGen)
     const latest = new Map()
     for (const r of Array.isArray(list) ? list : []) if (r.user?.login && r.state !== 'COMMENTED' && r.state !== 'PENDING') latest.set(r.user.login, r.state)
     return { myApproved: !!it.me && latest.get(it.me) === 'APPROVED', approvedCount: [...latest.values()].filter((s) => s === 'APPROVED').length, approvalsRequired: null }
   }
-  const a = await gitlabGet(w, via, `${w.mr}/approvals`, { ctx })
+  const a = await gitlabGet(w, via, `${w.mr}/approvals`, { ctx, startClearGen })
   if (!a || typeof a !== 'object' || Array.isArray(a)) throw new GitError(`${w.host} answered without approvals`)
   const by = (a.approved_by || []).map((x) => x.user?.username).filter(Boolean)
   return { myApproved: a.user_has_approved ?? (!!it.me && by.includes(it.me)), approvedCount: by.length, approvalsRequired: a.approvals_required ?? null }
@@ -6330,7 +6406,8 @@ const maxFinishMs = (vals) => {
 const isFinishedCi = (ci) => ci != null && ci !== 'running' && ci !== 'pending'
 
 /** GitHub check runs + commit statuses of one commit, returning { ci, ciFinishedAt } or undefined when neither answers. */
-async function githubCommitCiDetail(w, via, sha, cwd, ctx) {
+async function githubCommitCiDetail(w, via, sha, cwd, ctx, startClearGen) {
+  if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   const base = `repos/${w.path}/commits/${sha}`
   if (via === 'cli') {
     const [runs, st] = await Promise.all([
@@ -6342,8 +6419,8 @@ async function githubCommitCiDetail(w, via, sha, cwd, ctx) {
     return { ci, ciFinishedAt: null }
   }
   const [runs, st] = await Promise.all([
-    forgeApi(w, 'GET', `/${base}/check-runs`, { cwd, ctx, ...(ctx ? { etagKey: `github:check-runs:${w.path}@${sha}` } : {}) }).catch(() => null),
-    forgeApi(w, 'GET', `/${base}/status`, { cwd, ctx }).catch(() => null)
+    forgeApi(w, 'GET', `/${base}/check-runs`, { cwd, ctx, startClearGen, ...(ctx ? { etagKey: `github:check-runs:${w.path}@${sha}` } : {}) }).catch(() => null),
+    forgeApi(w, 'GET', `/${base}/status`, { cwd, ctx, startClearGen }).catch(() => null)
   ])
   if (!runs && !st) return undefined
   const checkRuns = runs?.check_runs || []
@@ -6381,10 +6458,12 @@ async function ciStatus(repo, { ref = 'HEAD' } = {}) {
   })
 }
 /** CI state and finish time of one review item (pull/merge request head). */
-async function reviewCi(it, ctx) {
+async function reviewCi(it, ctx, startClearGen) {
+  if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   const { w, via } = await itemTarget(it)
+  if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   if (w.kind === 'bitbucket') {
-    const r = await forgeApi(w, 'GET', `${bbPr(w.path, w.number)}/statuses?pagelen=100`, { ctx })
+    const r = await forgeApi(w, 'GET', `${bbPr(w.path, w.number)}/statuses?pagelen=100`, { ctx, startClearGen })
     if (!r || !Array.isArray(r.values)) throw new GitError(`${w.host} answered without statuses`)
     const vals = r.values
     const ci = rollup(vals.map((s) => s.state))
@@ -6401,13 +6480,13 @@ async function reviewCi(it, ctx) {
       const ciFinishedAt = isFinishedCi(ci) ? maxFinishMs(list.map((x) => (typeof x === 'object' ? x?.completedAt || x?.updatedAt : null))) : null
       return { ci, ciFinishedAt }
     }
-    const pr = await forgeApi(w, 'GET', `/repos/${w.path}/pulls/${w.number}`, { ctx, ...(ctx ? { etagKey: `github:pull:${w.path}#${w.number}` } : {}) })
+    const pr = await forgeApi(w, 'GET', `/repos/${w.path}/pulls/${w.number}`, { ctx, startClearGen, ...(ctx ? { etagKey: `github:pull:${w.path}#${w.number}` } : {}) })
     if (!pr?.head?.sha) throw new GitError(`${w.host} answered without pull request head`)
-    const res = await githubCommitCiDetail(w, via, pr.head.sha, undefined, ctx)
+    const res = await githubCommitCiDetail(w, via, pr.head.sha, undefined, ctx, startClearGen)
     if (!res) throw new GitError(`${w.host} answered without commit checks`)
     return res
   }
-  const mr = await gitlabGet(w, via, w.mr, { ctx })
+  const mr = await gitlabGet(w, via, w.mr, { ctx, startClearGen })
   if (!mr || typeof mr !== 'object' || Array.isArray(mr)) throw new GitError(`${w.host} answered without merge request`)
   const ci = CI_STATE(mr?.head_pipeline?.status)
   const ciFinishedAt = isFinishedCi(ci) ? parseFinishMs(mr?.head_pipeline?.finished_at) : null
