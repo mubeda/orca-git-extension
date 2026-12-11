@@ -6749,22 +6749,17 @@ function holdNotice(holds, now = Date.now()) {
   if (!active.length) return null
   const byHost = new Map()
   for (const x of active) {
-    const prev = byHost.get(x.host)
-    const hostScope = x.scope !== 'search'
-    if (!prev) byHost.set(x.host, { until: x.until, hostScope })
-    else {
-      if (x.until > prev.until) prev.until = x.until
-      if (hostScope) prev.hostScope = true
-    }
+    let info = byHost.get(x.host)
+    if (!info) byHost.set(x.host, (info = { hostUntil: 0, searchUntil: 0 }))
+    if (x.scope === 'search') info.searchUntil = Math.max(info.searchUntil, x.until)
+    else info.hostUntil = Math.max(info.hostUntil, x.until)
   }
-  return [...byHost.entries()]
-    .map(([host, info]) => {
-      const time = new Date(info.until).toLocaleTimeString(LANG)
-      return info.hostScope
-        ? t('{host} asked Git Control to wait. Requests resume at {time}.', { host, time })
-        : t('{host} asked Git Control to pause search requests. Search resumes at {time}.', { host, time })
-    })
-    .join(' ')
+  const parts = []
+  for (const [host, { hostUntil, searchUntil }] of byHost) {
+    if (hostUntil) parts.push(t('{host} asked Git Control to wait. Requests resume at {time}.', { host, time: new Date(hostUntil).toLocaleTimeString(LANG) }))
+    if (searchUntil > hostUntil) parts.push(t('{host} asked Git Control to pause search requests. Search resumes at {time}.', { host, time: new Date(searchUntil).toLocaleTimeString(LANG) }))
+  }
+  return parts.join(' ')
 }
 let holdExpireTimer = null
 let holdExpireAt = 0
@@ -7487,9 +7482,13 @@ let mergedLoading = null
 function loadMerged(page) {
   const repo = state.repo
   const seq = ++reviewsSeq
-  mergedLoading = request('reviews.moreMerged', { repo, page }, 60000)
+  let dropped = false
+  const p = request('reviews.moreMerged', { repo, page }, 60000)
     .then((r) => {
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) return
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+        dropped = true
+        return
+      }
       reviewsMoreSeq = seq
       const prev = page > 1 && state.rvMore?.repo === repo ? state.rvMore.items : []
       const got = r.items || []
@@ -7497,15 +7496,30 @@ function loadMerged(page) {
       if (page > 1 && !got.length) toast(t('No older merged merge requests'))
     })
     .catch((e) => {
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) return
+      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+        dropped = true
+        return
+      }
       if (page === 1) state.rvMore = { repo, page: 1, more: false, items: [], error: e.message }
       else toast(e.message, 'error')
     })
     .finally(() => {
-      mergedLoading = null
-      if (state.tab === 'reviews' && state.repo === repo && seq >= reviewsMoreFloor) renderView({ force: true })
+      if (mergedLoading === p) mergedLoading = null
+      if (state.tab !== 'reviews') return
+      if (!dropped && state.repo === repo && seq >= reviewsMoreFloor) {
+        renderView({ force: true })
+        return
+      }
+      if (dropped) {
+        if (page === 1 && state.reviewFilter === 'all' && state.repo && state.reviews?.repo === state.repo && !mergedLoading && state.rvMore?.repo !== state.repo) {
+          loadMerged(1)
+        } else {
+          renderView({ force: true })
+        }
+      }
     })
-  return mergedLoading
+  mergedLoading = p
+  return p
 }
 function moreMergedFooter(data, extra, filtering) {
   const foot = h('div', { class: 'rv-more' })

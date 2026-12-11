@@ -131,6 +131,8 @@ try {
     window.__allIntervals = []
     window.__watchHandled = 0
     window.__pipesHandled = 0
+    window.__reviewsHandled = 0
+    window.__moreMergedHandled = 0
     window.setInterval = (fn, ms, ...a) => {
       const id = nativeSI(fn, ms, ...a)
       if (typeof fn === 'function') window.__allIntervals.push({ id, fn: () => fn(...a), ms: Number(ms) || 0, cleared: false })
@@ -156,6 +158,8 @@ try {
           } finally {
             if (name === 'pipelines.watch' && input?.visible) nativeST(() => window.__watchHandled++, 0)
             if (name === 'git' && input?.op === 'pipelines') nativeST(() => window.__pipesHandled++, 0)
+            if (name === 'reviews.list') nativeST(() => window.__reviewsHandled++, 0)
+            if (name === 'reviews.moreMerged') nativeST(() => window.__moreMergedHandled++, 0)
           }
         },
         on: (name, fn) => {
@@ -2014,30 +2018,43 @@ try {
     if (await page.$('#main .skeleton-list')) throw new Error('skeleton remained after closing sheet')
   })
 
-  await step('A3 pipelines: overlapping renders do not stick on loading state', async () => {
+  await step('A3 pipelines: overlapping renders share one list request and do not stick on loading state', async () => {
     pipelinesOverride = () => pipeAnswer([pipeItem(806, { title: 'Dummy' })])
     await clickTab('Changes')
     await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
     await page.evaluate(() => window.__post('cache.cleared', {}))
     await twoFrames()
+    let asks = 0
     let onEntered
     const entered = new Promise((r) => (onEntered = r))
     let release
     const gate = new Promise((r) => (release = r))
-    pipelinesOverride = async () => {
-      onEntered()
-      await gate
-      return pipeAnswer([pipeItem(806, { title: 'Overlap row 806' })])
+    try {
+      pipelinesOverride = async () => {
+        asks++
+        onEntered()
+        await gate
+        return pipeAnswer([pipeItem(806, { title: 'Overlap row 806' })])
+      }
+      // Render #1 opens Pipelines and starts the 60ms race
+      await clickTab('Pipelines')
+      await Promise.race([entered, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: first pipelines request entered')), 5000))])
+      // Render #2 overlaps while the first answer is still held
+      await clickTab('Pipelines')
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)))
+      await Promise.race([
+        page.evaluate(() => window.__orcaRequest('__ping', null)),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: overlap bridge sync')), 5000))
+      ])
+      if (asks !== 1) throw new Error(`expected 1 shared list request across overlapping renders, got ${asks}`)
+      release()
+      release = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Overlap row 806')).catch(() => false), 'overlap row drawn', 2000)
+      if (await page.$('#main .skeleton-list')) throw new Error('skeleton stuck after overlapping renders')
+    } finally {
+      release?.()
+      pipelinesOverride = null
     }
-    // Render #1 opens Pipelines and starts the 60ms race
-    await clickTab('Pipelines')
-    await entered
-    // Render #2 overlaps inside the 60ms window
-    await clickTab('Pipelines')
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)))
-    release()
-    await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Overlap row 806')).catch(() => false), 'overlap row drawn', 2000)
-    if (await page.$('#main .skeleton-list')) throw new Error('skeleton stuck after overlapping renders')
   })
 
   await step('A4 cache.cleared: drops pending promises and reloads the badge', async () => {
@@ -2331,7 +2348,7 @@ try {
     if (!/search/i.test(searchTxt) || searchTxt.includes('Requests resume at')) {
       throw new Error('search-only hold used host-wide wording: ' + searchTxt)
     }
-    // (a2) Both scopes for one host -> one sentence with latest until
+    // (a2) Host-wide hold outlasting a search hold for one host -> one sentence with host-wide until
     const tEarly = Date.now() + 120_000
     const tLate = Date.now() + 300_000
     const lateFormatted = await page.evaluate((ms) => new Date(ms).toLocaleTimeString('en'), tLate)
@@ -2339,8 +2356,8 @@ try {
       rvAnswer([rvItem(861)], {
         cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
         holds: [
-          { host: 'github.test', until: tEarly, scope: 'host' },
-          { host: 'github.test', until: tLate, scope: 'search' }
+          { host: 'github.test', until: tLate, scope: 'host' },
+          { host: 'github.test', until: tEarly, scope: 'search' }
         ]
       })
     await page.evaluate(() => window.__post('reviews.changed', {}))
@@ -2584,6 +2601,8 @@ try {
 
   const watchHandled = () => page.evaluate(() => window.__watchHandled)
   const pipesHandled = () => page.evaluate(() => window.__pipesHandled)
+  const reviewsHandled = () => page.evaluate(() => window.__reviewsHandled)
+  const moreMergedHandled = () => page.evaluate(() => window.__moreMergedHandled)
   const syncBridge = (label = 'bridge sync', ms = 5000) =>
     Promise.race([
       page.evaluate(() => window.__orcaRequest('__ping', null)),
@@ -2595,6 +2614,14 @@ try {
   }
   const waitPipesHandled = async (n, label, ms = 5000) => {
     await until(() => pipesHandled().then((c) => c >= n), label, ms)
+    await syncBridge(label + ' bridge', ms)
+  }
+  const waitReviewsHandled = async (n, label, ms = 5000) => {
+    await until(() => reviewsHandled().then((c) => c >= n), label, ms)
+    await syncBridge(label + ' bridge', ms)
+  }
+  const waitMoreMergedHandled = async (n, label, ms = 5000) => {
+    await until(() => moreMergedHandled().then((c) => c >= n), label, ms)
     await syncBridge(label + ' bridge', ms)
   }
   const captureWatchIntervals = () =>
@@ -3108,6 +3135,292 @@ try {
       holdConfigList = null
       pipelinesOverride = null
       pipeWatchOverride = null
+    }
+  })
+
+  // ---------- Fix round 2c (D3, D4, W1, W4) ----------
+  await step('D3 reviews: changed inbox while merged page 1 is pending loads replacement', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let release1 = null
+    let releaseRepl = null
+    let releaseErr = null
+    try {
+      let base = rvAnswer([rvItem(970, { title: 'D3 base 1' })])
+      reviewsOverride = () => base
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D3 base 1')).catch(() => false), 'D3 base 1 drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'on Open tab', 2000)
+
+      let moreCalls = 0
+      let onPage1
+      const page1Entered = new Promise((r) => (onPage1 = r))
+      const page1Gate = new Promise((r) => (release1 = r))
+      let onRepl
+      const replEntered = new Promise((r) => (onRepl = r))
+      const replGate = new Promise((r) => (releaseRepl = r))
+      handlers['reviews.moreMerged'] = async ({ page: pg } = {}) => {
+        if (pg !== 1) return { items: [], moreMerged: false }
+        const n = ++moreCalls
+        if (n === 1) {
+          onPage1()
+          await page1Gate
+          return { items: [rvItem(971, { state: 'merged', title: 'D3 stale merged 1' })], moreMerged: true }
+        }
+        if (n === 2) {
+          onRepl()
+          await replGate
+          return { items: [rvItem(972, { state: 'merged', title: 'D3 fresh merged 1' })], moreMerged: true }
+        }
+        return { items: [], moreMerged: false }
+      }
+
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await withDeadline(page1Entered, 'D3 merged page 1 entered')
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged')).catch(() => false), 'D3 loading footer shown', 2000)
+
+      // A newer changed inbox arrives while page 1 is pending, bumping reviewsMoreFloor
+      base = rvAnswer([rvItem(973, { title: 'D3 base 2' })])
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D3 base 2')).catch(() => false), 'D3 base 2 drawn', 2000)
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged')).catch(() => false), 'D3 loading footer still shown after base redraw', 2000)
+
+      // Release stale page 1; replacement must start BEFORE any further post
+      release1()
+      release1 = null
+      await withDeadline(replEntered, 'D3 replacement merged page 1 entered before any further post', 2000)
+      // While the replacement is held, an identical inbox post must not start a third merged request
+      const rvBefore = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rvBefore + 1, 'D3 identical inbox handled while replacement held')
+      if (moreCalls !== 2) throw new Error(`expected 2 moreMerged calls while replacement held, got ${moreCalls}`)
+
+      // Release the replacement and verify rows and footer
+      const mmBefore = await moreMergedHandled()
+      releaseRepl()
+      releaseRepl = null
+      await waitMoreMergedHandled(mmBefore + 1, 'D3 replacement merged page 1 handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D3 fresh merged 1')).catch(() => false), 'D3 replacement merged page 1 drawn', 2000)
+      await until(() => page.$eval('.rv-more-btn', (b) => !b.disabled && b.textContent.includes('Show more merged')).catch(() => false), 'D3 Show more merged ready', 2000)
+      if (await page.$eval('.reviews', (e) => e.textContent.includes('D3 stale merged 1'))) {
+        throw new Error('D3 stale merged page 1 was drawn')
+      }
+      await syncBridge('D3 resolved replacement bridge')
+      if (moreCalls !== 2) throw new Error(`expected 2 moreMerged calls for resolved drop, got ${moreCalls}`)
+
+      // Also when the dropped page 1 rejects instead of resolving
+      let errCalls = 0
+      let onErr1
+      const err1Entered = new Promise((r) => (onErr1 = r))
+      const err1Gate = new Promise((r) => (releaseErr = r))
+      let onErrRepl
+      const errReplEntered = new Promise((r) => (onErrRepl = r))
+      handlers['reviews.moreMerged'] = async ({ page: pg } = {}) => {
+        if (pg !== 1) return { items: [], moreMerged: false }
+        const n = ++errCalls
+        if (n === 1) {
+          onErr1()
+          await err1Gate
+          throw new Error('D3 stale page 1 failure')
+        }
+        onErrRepl()
+        return { items: [rvItem(974, { state: 'merged', title: 'D3 recovered after reject' })], moreMerged: true }
+      }
+      base = rvAnswer([rvItem(975, { title: 'D3 base 3' })])
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await withDeadline(err1Entered, 'D3 rejecting page 1 entered')
+      base = rvAnswer([rvItem(976, { title: 'D3 base 4' })])
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D3 base 4')).catch(() => false), 'D3 base 4 drawn', 2000)
+      releaseErr()
+      releaseErr = null
+      await withDeadline(errReplEntered, 'D3 replacement after reject entered before any further post', 2000)
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D3 recovered after reject')).catch(() => false), 'D3 replacement drawn after dropped reject', 2000)
+      await syncBridge('D3 rejected replacement bridge')
+      if (errCalls !== 2) throw new Error(`expected 2 moreMerged calls for rejected drop, got ${errCalls}`)
+    } finally {
+      release1?.()
+      releaseRepl?.()
+      releaseErr?.()
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('W1 reviews: dropped merged page 1 from another repo redraws empty and error footers', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseB1 = null
+    let releaseB2 = null
+    try {
+      let aTitle = 'W1 repo A empty case'
+      reviewsOverride = (input) =>
+        rvAnswer([rvItem(input?.repo === repo2 ? 992 : 991, { title: input?.repo === repo2 ? 'W1 repo B item' : aTitle })])
+      const callsByRepo = new Map()
+      const bump = (r) => callsByRepo.set(r, (callsByRepo.get(r) || 0) + 1)
+
+      // Case 1: repo A has an empty merged page 1
+      let onB1
+      const b1Entered = new Promise((r) => (onB1 = r))
+      const b1Gate = new Promise((r) => (releaseB1 = r))
+      handlers['reviews.moreMerged'] = async ({ repo: r, page: pg } = {}) => {
+        if (pg !== 1) return { items: [], moreMerged: false }
+        bump(r)
+        if (r === repo) return { items: [], moreMerged: false }
+        onB1()
+        await b1Gate
+        return { items: [rvItem(993, { state: 'merged', title: 'W1 repo B merged 1' })], moreMerged: false }
+      }
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e, title) => e.textContent.includes(title), aTitle).catch(() => false), 'W1 repo A drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('No older merged merge requests')).catch(() => false), 'W1 repo A empty page 1 drawn', 2000)
+      const aCalls1 = callsByRepo.get(repo) || 0
+      if (aCalls1 !== 1) throw new Error(`expected 1 initial merged call for repo A, got ${aCalls1}`)
+
+      // Switch to repo B with All selected; hold B's page 1
+      focusedRepo = repo2
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'W1 switched to repo B', 3000)
+      if (!(await page.$eval('.tab.active', (t) => t.textContent.includes('MR / PR')).catch(() => false))) {
+        await clickTab('MR / PR')
+      }
+      await withDeadline(b1Entered, 'W1 repo B page 1 entered (empty case)')
+
+      // Switch back to repo A while B's page 1 is pending -> A's footer shows loading
+      focusedRepo = repo
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'W1 switched back to repo A', 3000)
+      await until(() => page.$eval('.reviews', (e, title) => e.textContent.includes(title), aTitle).catch(() => false), 'W1 repo A redrawn', 3000)
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged')).catch(() => false), 'W1 repo A footer shows loading while B pending', 2000)
+
+      // Release B's held page 1 -> dropped, clears mergedLoading, redraws A's empty footer with no extra request for A
+      const mmBefore1 = await moreMergedHandled()
+      releaseB1()
+      releaseB1 = null
+      await waitMoreMergedHandled(mmBefore1 + 1, 'W1 repo B page 1 handled (empty case)')
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('No older merged merge requests')).catch(() => false), 'W1 repo A empty footer restored after B settled', 2000)
+      if (await page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged'))) {
+        throw new Error('W1 repo A empty footer still showed loading')
+      }
+      await syncBridge('W1 empty case no extra request bridge')
+      if ((callsByRepo.get(repo) || 0) !== aCalls1) {
+        throw new Error(`expected no further merged request for repo A (empty case), got ${callsByRepo.get(repo)}`)
+      }
+
+      // Case 2: repo A has a failed merged page 1 showing error + Try again
+      let onB2
+      const b2Entered = new Promise((r) => (onB2 = r))
+      const b2Gate = new Promise((r) => (releaseB2 = r))
+      handlers['reviews.moreMerged'] = async ({ repo: r, page: pg } = {}) => {
+        if (pg !== 1) return { items: [], moreMerged: false }
+        bump(r)
+        if (r === repo) throw new Error('W1 merged page 1 failed')
+        onB2()
+        await b2Gate
+        return { items: [rvItem(994, { state: 'merged', title: 'W1 repo B merged 2' })], moreMerged: false }
+      }
+      aTitle = 'W1 repo A error case'
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e, title) => e.textContent.includes(title), aTitle).catch(() => false), 'W1 repo A error case drawn', 3000)
+      await until(
+        () => page.$eval('.rv-more', (e) => e.textContent.includes('W1 merged page 1 failed') && e.textContent.includes('Try again')).catch(() => false),
+        'W1 repo A error + Try again drawn',
+        2000
+      )
+      const aCalls2 = callsByRepo.get(repo) || 0
+
+      // Switch to repo B with All selected; hold B's page 1
+      focusedRepo = repo2
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'W1 switched to repo B (error case)', 3000)
+      await withDeadline(b2Entered, 'W1 repo B page 1 entered (error case)')
+
+      // Switch back to repo A while B's page 1 is pending -> A's footer shows loading and hides Try again
+      focusedRepo = repo
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'W1 switched back to repo A (error case)', 3000)
+      await until(() => page.$eval('.reviews', (e, title) => e.textContent.includes(title), aTitle).catch(() => false), 'W1 repo A error case redrawn', 3000)
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged') && !e.textContent.includes('Try again')).catch(() => false), 'W1 repo A shows loading while B pending (error case)', 2000)
+
+      // Release B's held page 1 -> dropped, redraws A's error + Try again with no extra request for A
+      const mmBefore2 = await moreMergedHandled()
+      releaseB2()
+      releaseB2 = null
+      await waitMoreMergedHandled(mmBefore2 + 1, 'W1 repo B page 1 handled (error case)')
+      await until(
+        () => page.$eval('.rv-more', (e) => e.textContent.includes('W1 merged page 1 failed') && e.textContent.includes('Try again')).catch(() => false),
+        'W1 repo A error + Try again restored after B settled',
+        2000
+      )
+      if (await page.$eval('.rv-more', (e) => e.textContent.includes('Loading merged'))) {
+        throw new Error('W1 repo A error footer still showed loading')
+      }
+      await syncBridge('W1 error case no extra request bridge')
+      if ((callsByRepo.get(repo) || 0) !== aCalls2) {
+        throw new Error(`expected no further merged request for repo A (error case), got ${callsByRepo.get(repo)}`)
+      }
+    } finally {
+      releaseB1?.()
+      releaseB2?.()
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      if (focusedRepo !== repo) {
+        focusedRepo = repo
+        await refresh()
+        await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'W1 restored repo A', 3000).catch(() => {})
+      }
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('D4 holds: overlapping host-wide and later search hold use each hold\'s own time', async () => {
+    try {
+      await clickTab('MR / PR')
+      const tHost = Date.now() + 2 * 60_000
+      const tSearch = Date.now() + 5 * 60_000
+      const [hostFmt, searchFmt] = await page.evaluate(
+        (a, b) => [new Date(a).toLocaleTimeString('en'), new Date(b).toLocaleTimeString('en')],
+        tHost,
+        tSearch
+      )
+      const wantBoth = `github.test asked Git Control to wait. Requests resume at ${hostFmt}. github.test asked Git Control to pause search requests. Search resumes at ${searchFmt}.`
+      reviewsOverride = () =>
+        rvAnswer([rvItem(980, { title: 'D4 overlap item' })], {
+          cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+          holds: [
+            { host: 'github.test', until: tHost, scope: 'host' },
+            { host: 'github.test', until: tSearch, scope: 'search' }
+          ]
+        })
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('[data-rv-status] [role="status"]', (e) => e.textContent.includes('github.test')).catch(() => false), 'D4 hold notice shown', 2000)
+      const txt = await page.$eval('[data-rv-status] [role="status"]', (e) => e.textContent.trim())
+      if (txt !== wantBoth) throw new Error(`expected "${wantBoth}", got "${txt}"`)
+      // Input order with search hold first keeps host-wide sentence first, then search sentence
+      reviewsOverride = () =>
+        rvAnswer([rvItem(981, { title: 'D4 reverse order item' })], {
+          cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true },
+          holds: [
+            { host: 'github.test', until: tSearch, scope: 'search' },
+            { host: 'github.test', until: tHost, scope: 'host' }
+          ]
+        })
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('D4 reverse order item')).catch(() => false), 'D4 reverse order drawn', 2000)
+      const revTxt = await page.$eval('[data-rv-status] [role="status"]', (e) => e.textContent.trim())
+      if (revTxt !== wantBoth) throw new Error(`reverse order: expected "${wantBoth}", got "${revTxt}"`)
+      // Overlapping hold banner wraps without horizontal overflow at sidebar width
+      const overflow = await page.$eval('[data-rv-status] .banner', (b) => b.scrollWidth > b.clientWidth + 1)
+      if (overflow) throw new Error('D4 hold banner overflowed horizontally at sidebar width')
+    } finally {
+      reviewsOverride = null
     }
   })
 
