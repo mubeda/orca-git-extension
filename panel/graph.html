@@ -2937,7 +2937,7 @@ function setRepo(p) {
   // switching projects: the whole page shows a loading skeleton until the new repository answers
   // (its remembered tab, scroll and open commit still come back once it does)
   const switching = !!state.repo && !!p && p !== state.repo
-  if (p !== state.repo) (rowCache?.clear(), (pipesShownRepo = null), pipesCache.clear())
+  if (p !== state.repo) (rowCache?.clear(), clearPipesState())
   state.repo = p
   state.loadingRepo = switching
   state.status = null
@@ -4283,7 +4283,7 @@ function renderTabs() {
 }
 function setTab(id) {
   state.tab = id
-  if (id !== 'pipelines') pipesShownRepo = null
+  if (id !== 'pipelines') clearPipesState()
   document.querySelector('.rov-nav-btn')?.classList.toggle('on', id === 'repos')
   clearSheets()
   if (id !== 'history') state.history.open = null
@@ -10231,7 +10231,30 @@ const pipeSurfaceId =
     : `p-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
 let pipeWatchRepo = null
 let pipeWatchTimer = null
-let pipeWatchAt = { repo: null, at: null }
+let pipeWatchAt = { repo: null, at: null, nullReloaded: false }
+let pipeWatchGen = 0
+let pipesVisible = isShown()
+
+function clearPipesState() {
+  pipesDrawnSeq = ++pipesSeq
+  pipeWatchGen++
+  pipesLoading = null
+  pipesCache.clear()
+  pipesDrawnSig = null
+  pipesDrawnRepo = null
+  pipesShownRepo = null
+  pipeWatchAt = { repo: null, at: null, nullReloaded: false }
+  scheduleHoldExpire()
+}
+
+function notePipeWatchAt(repo, cache) {
+  if (cache?.stored === true && typeof cache.at === 'number') {
+    if (pipeWatchAt.repo === repo && pipeWatchAt.nullReloaded) return
+    pipeWatchAt = { repo, at: cache.at, nullReloaded: false }
+  } else if (cache?.stored === false && pipeWatchAt.repo === repo) {
+    pipeWatchAt = { repo, at: null, nullReloaded: pipeWatchAt.nullReloaded }
+  }
+}
 
 const pipesSig = (d) => (d ? JSON.stringify({ kind: d.kind, host: d.host, web: d.web, items: d.items || [] }) : null)
 const shouldWatchPipes = () => Boolean(state.repo && state.tab === 'pipelines' && isShown())
@@ -10271,25 +10294,51 @@ function syncPipesView(repo) {
 
 function sendPipeWatch(repo, visible) {
   if (!repo) return
+  const gen = pipeWatchGen
   request('pipelines.watch', { repo, visible, id: pipeSurfaceId }, 15000)
     .then((r) => {
-      if (!visible || !r || !('at' in r)) return
+      if (gen !== pipeWatchGen || !visible || !r || !('at' in r)) return
       if (repo !== state.repo || state.tab !== 'pipelines') return
-      const prevAt = pipeWatchAt.repo === repo ? pipeWatchAt.at : null
+      const sameRepo = pipeWatchAt.repo === repo
+      const prevAt = sameRepo ? pipeWatchAt.at : null
+      const prevNullReloaded = sameRepo ? pipeWatchAt.nullReloaded : false
       const nextAt = r.at ?? null
-      pipeWatchAt = { repo, at: nextAt }
       const shownAt = pipesCache.get(repo)?.data?.cache?.at ?? null
       if (nextAt == null) {
-        if (prevAt != null && shownAt != null) {
+        if (prevAt != null && shownAt != null && !prevNullReloaded) {
+          pipeWatchAt = { repo, at: null, nullReloaded: true }
+          pipesDrawnSeq = ++pipesSeq
           refreshPipes(repo, { force: true }).catch(() => {})
+        } else {
+          pipeWatchAt = { repo, at: null, nullReloaded: prevNullReloaded }
         }
         return
       }
+      pipeWatchAt = { repo, at: nextAt, nullReloaded: false }
       if (shownAt != null && nextAt > shownAt && pipesLoading?.repo !== repo) {
         refreshPipes(repo, { force: true }).catch(() => {})
       }
     })
     .catch(() => {})
+}
+
+function syncPipesVisibility() {
+  const now = isShown()
+  if (now === pipesVisible) return
+  const wasHidden = !pipesVisible
+  pipesVisible = now
+  if (!now) {
+    if (state.tab === 'pipelines') {
+      clearPipesState()
+      document.querySelector('#main .view.pipes-tab')?.remove()
+    }
+    syncPipeWatch()
+    return
+  }
+  syncPipeWatch()
+  if (wasHidden && state.tab === 'pipelines' && state.repo && state.status) {
+    renderView({ force: true })
+  }
 }
 
 function syncPipeWatch() {
@@ -10326,19 +10375,23 @@ function refreshPipes(repo, { force = false, fresh = false, sync = true } = {}) 
   const p = request('git', { op: 'pipelines', repo, args }, 120000)
     .then((data) => {
       if (pipesLoading?.seq === seq) pipesLoading = null
-      if (seq < pipesDrawnSeq || repo !== state.repo) return
+      if (seq < pipesDrawnSeq || repo !== state.repo || state.tab !== 'pipelines') return
       pipesDrawnSeq = seq
+      pipeWatchGen++
       const sig = pipesSig(data)
       pipesCache.clear()
       pipesCache.set(repo, { at: data.cache?.at ?? Date.now(), data, sig })
+      notePipeWatchAt(repo, data.cache)
       if (sync) syncPipesView(repo)
     })
     .catch((e) => {
       if (pipesLoading?.seq === seq) pipesLoading = null
-      if (seq < pipesDrawnSeq || repo !== state.repo) return
+      if (seq < pipesDrawnSeq || repo !== state.repo || state.tab !== 'pipelines') return
       pipesDrawnSeq = seq
+      pipeWatchGen++
       pipesCache.clear()
       pipesCache.set(repo, { at: Date.now(), error: e.message })
+      if (pipeWatchAt.repo === repo) pipeWatchAt = { repo, at: null, nullReloaded: false }
       if (pipesDrawnRepo === repo) pipesDrawnSig = null
       if (sync) syncPipesView(repo)
     })
@@ -10355,9 +10408,13 @@ async function viewPipelinesTab() {
   const repo = state.repo
   let pending = null
   if (pipesShownRepo !== repo) {
+    document.querySelector('#main .view.pipes-tab')?.remove()
+    pipesDrawnSeq = ++pipesSeq
+    pipesCache.clear()
+    pipesDrawnSig = null
+    pipesDrawnRepo = null
     pipesShownRepo = repo
-    const had = pipesCache.get(repo)
-    pending = refreshPipes(repo, { sync: !!(had?.data || had?.error) })
+    pending = refreshPipes(repo, { force: true, sync: false })
   } else if (!pipesCache.get(repo)?.data && !pipesCache.get(repo)?.error) {
     pending = pipesLoading?.repo === repo ? pipesLoading.p : refreshPipes(repo, { sync: false })
   }
@@ -11528,13 +11585,7 @@ if (hasOrca) {
       const repo = msg && typeof msg === 'object' ? msg.repo : null
       if (!repo || !state.repo || !sameRepoPath(repo, state.repo)) return
       if (state.tab !== 'pipelines') {
-        pipesDrawnSeq = ++pipesSeq
-        pipesLoading = null
-        pipesCache.clear()
-        pipesDrawnSig = null
-        pipesDrawnRepo = null
-        pipesShownRepo = null
-        pipeWatchAt = { repo: null, at: null }
+        clearPipesState()
         return
       }
       refreshPipes(state.repo, { force: true }).catch(() => {})
@@ -11543,19 +11594,12 @@ if (hasOrca) {
       reviewsDrawnSeq = ++reviewsSeq
       reviewsMoreSeq = reviewsDrawnSeq
       reviewsMoreFloor = reviewsDrawnSeq
-      pipesDrawnSeq = ++pipesSeq
       reviewsPending = null
-      pipesLoading = null
-      pipeWatchAt = { repo: null, at: null }
       state.reviews = null
       state.rvMore = null
       reviewsDrawnSig = null
       reviewsPrefetchedRepo = null
-      pipesCache.clear()
-      pipesDrawnSig = null
-      pipesDrawnRepo = null
-      pipesShownRepo = null
-      scheduleHoldExpire()
+      clearPipesState()
       renderTabs()
       if (!state.repo) return
       if (state.tab === 'reviews') {
@@ -11692,17 +11736,22 @@ if (IN_TAB) {
     const wasHidden = shown === false
     shown = now
     request('graph.visible', { visible: now }).catch(() => {})
-    syncPipeWatch()
     // back on screen after another project: one quiet check instead of polling while hidden
     if (now && wasHidden) pollStatus(true)
     if (now && queuedUi) (applyUi(queuedUi), (queuedUi = null)) // asked for while it was hidden
+    syncPipesVisibility()
   }
   document.addEventListener('visibilitychange', report)
   new ResizeObserver(report).observe(document.documentElement)
   window.addEventListener('pagehide', () => request('graph.visible', { visible: false }).catch(() => {}))
   report()
+} else if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(syncPipesVisibility).observe(document.documentElement)
 }
-window.addEventListener('focus', () => (state.pinned ? pollStatus() : followFocus().then(pollStatus)))
+window.addEventListener('focus', () => {
+  syncPipesVisibility()
+  state.pinned ? pollStatus() : followFocus().then(pollStatus)
+})
 // workspace.changed may not fire for every switch, so also re-check the focused worktree now and then.
 setInterval(() => followFocus(), 5000)
 setInterval(pollStatus, 4000)
@@ -11710,7 +11759,7 @@ window.addEventListener('pagehide', stopPipeWatch)
 // back from another panel (e.g. a push in Orca's own Git view): look for changes at once
 window.addEventListener('focus', () => pollStatus())
 document.addEventListener('visibilitychange', () => {
-  syncPipeWatch()
+  syncPipesVisibility()
   if (document.visibilityState === 'visible') (pollStatus(), updateReviewsStatus(), updatePipelinesStatus(), pollReviewsIfDue())
 })
 /**

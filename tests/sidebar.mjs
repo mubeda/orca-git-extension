@@ -56,6 +56,7 @@ try {
   let reviewsOverride = null
   let pipelinesOverride = null
   let pipeWatchOverride = null
+  let holdConfigList = null
   let rewrite = null // { from, to }: requests naming the locator `from` run on the local repository `to`, except the ones recorded as sent
   const RAW = new Set(['reviews.detail', 'reviews.act', 'reviews.queue'])
 
@@ -96,6 +97,7 @@ try {
   }
   await page.exposeFunction('__orcaRequest', async (name, input) => {
     try {
+      if (name === '__ping') return { out: true }
       if (name === 'reviews.list') {
         if (reviewsOverride) {
           const out = typeof reviewsOverride === 'function' ? await reviewsOverride(input) : reviewsOverride
@@ -106,6 +108,9 @@ try {
       if (name === 'git' && input?.op === 'pipelines' && pipelinesOverride) {
         const out = typeof pipelinesOverride === 'function' ? await pipelinesOverride(input) : pipelinesOverride
         return { out }
+      }
+      if (name === 'git' && input?.op === 'configList' && holdConfigList) {
+        await holdConfigList()
       }
       if (name === 'pipelines.watch' && pipeWatchOverride) {
         const out = typeof pipeWatchOverride === 'function' ? await pipeWatchOverride(input) : pipeWatchOverride
@@ -122,7 +127,10 @@ try {
     document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
     const nativeSI = window.setInterval.bind(window)
     const nativeCI = window.clearInterval.bind(window)
+    const nativeST = window.setTimeout.bind(window)
     window.__allIntervals = []
+    window.__watchHandled = 0
+    window.__pipesHandled = 0
     window.setInterval = (fn, ms, ...a) => {
       const id = nativeSI(fn, ms, ...a)
       if (typeof fn === 'function') window.__allIntervals.push({ id, fn: () => fn(...a), ms: Number(ms) || 0, cleared: false })
@@ -141,9 +149,14 @@ try {
       locale: 'en',
       plugin: {
         request: async (name, input) => {
-          const r = await window.__orcaRequest(name, input ?? null)
-          if (r.error) throw new Error(r.error)
-          return r.out
+          try {
+            const r = await window.__orcaRequest(name, input ?? null)
+            if (r.error) throw new Error(r.error)
+            return r.out
+          } finally {
+            if (name === 'pipelines.watch' && input?.visible) nativeST(() => window.__watchHandled++, 0)
+            if (name === 'git' && input?.op === 'pipelines') nativeST(() => window.__pipesHandled++, 0)
+          }
         },
         on: (name, fn) => {
           if (!listeners.has(name)) listeners.set(name, new Set())
@@ -2464,6 +2477,639 @@ try {
   reviewsOverride = null
   pipelinesOverride = null
   pipeWatchOverride = null
+
+  // ---------- Fix round 2 (D1, D2) ----------
+  await step('D1 pipelines: reopen after account switch never shows previous account rows', async () => {
+    let releaseB = null
+    try {
+      pipelinesOverride = () =>
+        pipeAnswer([pipeItem(930, { title: 'Account A secret pipe' })], {
+          cache: { at: Date.now() - 10_000, interval: null, failed: false, fromCache: true, stored: true }
+        })
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Account A secret pipe')).catch(() => false), 'account A row drawn')
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'back on Changes')
+      let enteredB = false
+      const gateB = new Promise((r) => (releaseB = r))
+      pipelinesOverride = async () => {
+        enteredB = true
+        await gateB
+        return pipeAnswer([pipeItem(931, { title: 'Account B pipe 931' })], {
+          cache: { at: Date.now(), interval: null, failed: false, fromCache: false, stored: true }
+        })
+      }
+      await page.evaluate(() => {
+        window.__d1SawA = false
+        window.__d1SawRows = false
+        const main = document.querySelector('#main')
+        const inspect = () => {
+          if (main.textContent.includes('Account A secret pipe')) window.__d1SawA = true
+          if (main.querySelector('.pipe-row')) window.__d1SawRows = true
+        }
+        window.__d1Obs = new MutationObserver(inspect)
+        window.__d1Obs.observe(main, { childList: true, subtree: true, characterData: true })
+      })
+      await clickTab('Pipelines')
+      await until(() => enteredB, 'account B request entered', 5000)
+      await twoFrames()
+      const immediate = await page.evaluate(() => ({
+        sawA: window.__d1SawA || document.querySelector('#main').textContent.includes('Account A secret pipe'),
+        sawRows: window.__d1SawRows || document.querySelectorAll('#main .pipe-row').length > 0
+      }))
+      if (immediate.sawA || immediate.sawRows) {
+        await page.evaluate(() => window.__d1Obs?.disconnect())
+        throw new Error('previous account row was visible while account B answer was held: ' + JSON.stringify(immediate))
+      }
+      await until(() => page.$('#main .skeleton-list').then(Boolean), 'loading skeleton shown while account B is held', 2000)
+      const whileHeld = await page.evaluate(() => {
+        window.__d1Obs?.disconnect()
+        return {
+          sawA: window.__d1SawA || document.querySelector('#main').textContent.includes('Account A secret pipe'),
+          sawRows: window.__d1SawRows || document.querySelectorAll('#main .pipe-row').length > 0
+        }
+      })
+      if (whileHeld.sawA || whileHeld.sawRows) {
+        throw new Error('previous account row appeared while account B answer was held: ' + JSON.stringify(whileHeld))
+      }
+      releaseB()
+      releaseB = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Account B pipe 931')).catch(() => false), 'account B row drawn', 2000)
+      if (await page.$eval('#main', (e) => e.textContent.includes('Account A secret pipe'))) {
+        throw new Error('account A row still visible after account B arrived')
+      }
+      // Fast cached reopen: draws worker's cached answer with no loading state flash
+      pipelinesOverride = () =>
+        pipeAnswer([pipeItem(931, { title: 'Account B pipe 931' })], {
+          cache: { at: Date.now(), interval: null, failed: false, fromCache: true, stored: true }
+        })
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes before cached reopen')
+      const fast = await page.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            let sawSkeleton = false
+            const main = document.querySelector('#main')
+            const check = () => {
+              if (main.querySelector('.skeleton-list')) sawSkeleton = true
+              if (main.querySelector('.pipes-tab') && main.textContent.includes('Account B pipe 931')) {
+                obs.disconnect()
+                clearTimeout(timer)
+                resolve({ elapsed: performance.now() - t0, sawSkeleton })
+              }
+            }
+            const obs = new MutationObserver(check)
+            obs.observe(main, { childList: true, subtree: true })
+            const timer = setTimeout(() => {
+              obs.disconnect()
+              reject(new Error('timed out waiting for fast cached reopen'))
+            }, 3000)
+            const t0 = performance.now()
+            ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Pipelines')).click()
+            check()
+          })
+      )
+      if (fast.sawSkeleton) throw new Error('loading state was shown on fast cached reopen')
+      if (fast.elapsed > 300) throw new Error(`fast cached reopen took ${Math.round(fast.elapsed)}ms (> 300ms)`)
+    } finally {
+      releaseB?.()
+      await page.evaluate(() => window.__d1Obs?.disconnect()).catch(() => {})
+      pipelinesOverride = null
+      pipeWatchOverride = null
+    }
+  })
+
+  const watchHandled = () => page.evaluate(() => window.__watchHandled)
+  const pipesHandled = () => page.evaluate(() => window.__pipesHandled)
+  const syncBridge = (label = 'bridge sync', ms = 5000) =>
+    Promise.race([
+      page.evaluate(() => window.__orcaRequest('__ping', null)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))
+    ])
+  const waitWatchHandled = async (n, label, ms = 5000) => {
+    await until(() => watchHandled().then((c) => c >= n), label, ms)
+    await syncBridge(label + ' bridge', ms)
+  }
+  const waitPipesHandled = async (n, label, ms = 5000) => {
+    await until(() => pipesHandled().then((c) => c >= n), label, ms)
+    await syncBridge(label + ' bridge', ms)
+  }
+  const captureWatchIntervals = () =>
+    page.evaluate(() => {
+      window.__origSetInterval = window.setInterval
+      window.__origClearInterval = window.clearInterval
+      window.__watchIntervals = []
+      window.setInterval = (fn, ms, ...a) => {
+        const id = window.__origSetInterval(fn, ms, ...a)
+        if (typeof fn === 'function' && ms === 10000) window.__watchIntervals.push({ id, fn: () => fn(...a), cleared: false })
+        return id
+      }
+      window.clearInterval = (id) => {
+        for (const it of window.__watchIntervals) if (it.id === id) it.cleared = true
+        return window.__origClearInterval(id)
+      }
+    })
+  const restoreWatchIntervals = () =>
+    page.evaluate(() => {
+      if (window.__origSetInterval) window.setInterval = window.__origSetInterval
+      if (window.__origClearInterval) window.clearInterval = window.__origClearInterval
+    })
+  const fireWatchHeartbeat = () =>
+    page.evaluate(() => {
+      const active = window.__watchIntervals.filter((x) => !x.cleared)
+      for (const x of active) x.fn()
+      return active.length
+    })
+
+  await step('D2 pipelines: cold load with stored cache detects revoked access on next null watch', async () => {
+    const t1 = 1_700_000_070_000
+    let releaseCold = null
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      let coldEntered = false
+      const coldGate = new Promise((r) => (releaseCold = r))
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      pipelinesOverride = async () => {
+        coldEntered = true
+        await coldGate
+        return pipeAnswer([pipeItem(940, { title: 'Cold stored pipe 940' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: true }
+        })
+      }
+      await clickTab('Pipelines')
+      await until(() => coldEntered, 'cold list request entered', 5000)
+      await waitWatchHandled(w0 + 1, 'first watch answered null and handled')
+      releaseCold()
+      releaseCold = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Cold stored pipe 940')).catch(() => false), 'cold stored row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'cold stored list handled')
+      let asks = 0
+      pipelinesOverride = () => {
+        asks++
+        throw new Error('Sign-in error after cold revoke (HTTP 401)')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'post-revoke null ping handled')
+      await until(
+        () => asks >= 1 && page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('Sign-in error after cold revoke (HTTP 401)')).catch(() => false),
+        'revoked access detected on null watch after cold stored load',
+        2000
+      )
+      await waitPipesHandled(p0 + 2, 'revocation error handled')
+      if ((await page.$$('.pipe-row')).length !== 0) throw new Error('stale rows remained after cold revoke')
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'second post-revoke null ping handled')
+      if (asks !== 1) throw new Error(`expected 1 read on invalidation, got ${asks}`)
+    } finally {
+      releaseCold?.()
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('D2 pipelines: unstored answer with null watch does not reload on later pings', async () => {
+    const t1 = 1_700_000_080_000
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      let asks = 0
+      pipelinesOverride = () => (
+        asks++,
+        pipeAnswer([pipeItem(941, { title: 'Unstored cache-off pipe 941' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Unstored cache-off pipe 941')).catch(() => false), 'unstored row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'initial unstored list handled')
+      await waitWatchHandled(w0 + 1, 'initial watch answered null and handled')
+      if (asks !== 1) throw new Error(`expected 1 initial read with stored: false, got ${asks}`)
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'second null ping handled')
+      if (asks !== 1) throw new Error(`unstored answer triggered reload on second null ping: asks=${asks}`)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'third null ping handled')
+      if (asks !== 1) throw new Error(`unstored answer triggered reload on third null ping: asks=${asks}`)
+    } finally {
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  // ---------- Fix round 2b (V4, V3, V5, V1, V2) ----------
+  await step('V4 pipelines: stored answer with repeated null watches reads at most once more', async () => {
+    const t1 = 1_700_000_090_000
+    let releaseCold = null
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      let asks = 0
+      let coldEntered = false
+      const coldGate = new Promise((r) => (releaseCold = r))
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      pipelinesOverride = async () => {
+        asks++
+        if (asks === 1) {
+          coldEntered = true
+          await coldGate
+        }
+        return pipeAnswer([pipeItem(945, { title: 'V4 stored row' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: true, stored: true }
+        })
+      }
+      await clickTab('Pipelines')
+      await until(() => coldEntered, 'V4 initial list entered', 5000)
+      await waitWatchHandled(w0 + 1, 'V4 ping 1 null handled')
+      releaseCold()
+      releaseCold = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V4 stored row')).catch(() => false), 'V4 row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'V4 initial list handled')
+      if (asks !== 1) throw new Error(`expected 1 initial list read, got ${asks}`)
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'V4 ping 2 null handled')
+      await waitPipesHandled(p0 + 2, 'V4 invalidation list handled')
+      if (asks !== 2) throw new Error(`expected 2 list requests after first invalidation ping, got ${asks}`)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'V4 ping 3 null handled')
+      if (asks !== 2) throw new Error(`expected 2 list requests over three null pings, got ${asks}`)
+      // A watch answer with a time arms the next invalidation again
+      pipeWatchOverride = () => ({ ok: true, at: t1 })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 4, 'V4 confirming watch handled')
+      if (asks !== 2) throw new Error(`confirming watch at same time triggered reload: asks=${asks}`)
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 5, 'V4 post-confirm null ping handled')
+      await waitPipesHandled(p0 + 3, 'V4 re-armed invalidation list handled')
+      if (asks !== 3) throw new Error(`expected 3 list requests after confirmed time then null, got ${asks}`)
+    } finally {
+      releaseCold?.()
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('V3 pipelines: null watch invalidation rejects earlier in-flight list answer', async () => {
+    const t1 = 1_700_000_100_000
+    const t2 = t1 + 10_000
+    const t3 = t1 + 1_000
+    const tMid = t1 + 5_000
+    let release2 = null
+    let release3 = null
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      let reqCount = 0
+      let req2Entered = false
+      let req3Entered = false
+      const gate2 = new Promise((r) => (release2 = r))
+      const gate3 = new Promise((r) => (release3 = r))
+      pipeWatchOverride = () => ({ ok: true, at: t1 })
+      pipelinesOverride = async () => {
+        const n = ++reqCount
+        if (n === 1) {
+          return pipeAnswer([pipeItem(946, { title: 'V3 stored row 1' })], {
+            cache: { at: t1, interval: 15000, failed: false, fromCache: true, stored: true }
+          })
+        }
+        if (n === 2) {
+          req2Entered = true
+          await gate2
+          return pipeAnswer([pipeItem(947, { title: 'V3 stale in-flight row 2' })], {
+            cache: { at: t2, interval: 15000, failed: false, fromCache: false, stored: true }
+          })
+        }
+        if (n === 3) {
+          req3Entered = true
+          await gate3
+          return pipeAnswer([pipeItem(948, { title: 'V3 replacement row 3' })], {
+            cache: { at: t3, interval: 15000, failed: false, fromCache: false, stored: true }
+          })
+        }
+        return pipeAnswer([pipeItem(949, { title: 'V3 newer row 4' })], {
+          cache: { at: tMid, interval: 15000, failed: false, fromCache: true, stored: true }
+        })
+      }
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V3 stored row 1')).catch(() => false), 'V3 row 1 drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'V3 list 1 handled')
+      await waitWatchHandled(w0 + 1, 'V3 initial watch handled')
+      // Start list #2 in flight and hold it
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await until(() => req2Entered, 'V3 in-flight list 2 entered', 5000)
+      // Deliver null watch -> starts held replacement read #3 while keeping row 1 on screen
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'V3 null watch handled')
+      await until(() => req3Entered, 'V3 replacement read 3 entered', 5000)
+      if (!(await page.$eval('#main', (e) => e.textContent.includes('V3 stored row 1')))) {
+        throw new Error('rows were blanked while replacement read was held')
+      }
+      // Release earlier list #2 -> must not be painted and must not record t2
+      release2()
+      release2 = null
+      await waitPipesHandled(p0 + 2, 'V3 earlier list 2 handled')
+      const afterStale = await page.evaluate(() => ({
+        hasRow1: document.querySelector('#main').textContent.includes('V3 stored row 1'),
+        hasStale2: document.querySelector('#main').textContent.includes('V3 stale in-flight row 2')
+      }))
+      if (afterStale.hasStale2 || !afterStale.hasRow1) {
+        throw new Error('earlier in-flight list answer was painted after null invalidation: ' + JSON.stringify(afterStale))
+      }
+      // Extra null ping while #3 is held must not trigger a 4th request (stale #2 did not re-arm watch time)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'V3 extra null watch handled')
+      if (reqCount !== 3) throw new Error(`stale in-flight answer re-armed invalidation: reqCount=${reqCount}`)
+      // Release replacement #3 (t3 < tMid < t2): row 3 lands, and watch at tMid triggers #4 (proving t2 was not recorded)
+      release3()
+      release3 = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V3 replacement row 3')).catch(() => false), 'V3 row 3 drawn', 3000)
+      await waitPipesHandled(p0 + 3, 'V3 replacement list 3 handled')
+      pipeWatchOverride = () => ({ ok: true, at: tMid })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 4, 'V3 tMid watch handled')
+      await until(() => reqCount >= 4 && page.$eval('.pipes-tab', (e) => e.textContent.includes('V3 newer row 4')).catch(() => false), 'V3 row 4 drawn from tMid > t3', 2000)
+    } finally {
+      release2?.()
+      release3?.()
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('V5 pipelines: held null watch sent before stored list is ignored after list arrives', async () => {
+    const t1 = 1_700_000_110_000
+    let releaseWatch1 = null
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      let watch1Entered = false
+      let watchCount = 0
+      const watch1Gate = new Promise((r) => (releaseWatch1 = r))
+      pipeWatchOverride = async () => {
+        watchCount++
+        if (watchCount === 1) {
+          watch1Entered = true
+          await watch1Gate
+        }
+        return { ok: true, at: null }
+      }
+      let asks = 0
+      pipelinesOverride = () => (
+        asks++,
+        pipeAnswer([pipeItem(950, { title: 'V5 stored row' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: true }
+        })
+      )
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V5 stored row')).catch(() => false), 'V5 stored row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'V5 stored list handled')
+      await until(() => watch1Entered, 'V5 initial watch entered', 5000)
+      if (asks !== 1) throw new Error(`expected 1 list request before watch resolved, got ${asks}`)
+      // Release the watch sent before the list was accepted -> must be ignored (no second list request)
+      releaseWatch1()
+      releaseWatch1 = null
+      await waitWatchHandled(w0 + 1, 'V5 held initial null watch handled')
+      if (asks !== 1) throw new Error(`stale null watch sent before list triggered reload: asks=${asks}`)
+      // Next watch sent after the list WAS accepted still detects revoked access
+      pipelinesOverride = () => {
+        asks++
+        throw new Error('V5 revoked access (HTTP 401)')
+      }
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'V5 post-list revoke null ping handled')
+      await until(
+        () => asks >= 2 && page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('V5 revoked access (HTTP 401)')).catch(() => false),
+        'V5 revoked access detected on watch sent after list',
+        2000
+      )
+      await waitPipesHandled(p0 + 2, 'V5 revocation error handled')
+      if ((await page.$$('.pipe-row')).length !== 0) throw new Error('V5 stale rows remained after revoke')
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'V5 extra null ping after revoke handled')
+      if (asks !== 2) throw new Error(`expected 2 list requests total after revoke, got ${asks}`)
+    } finally {
+      releaseWatch1?.()
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('V1 pipelines: hide and show reloads once without showing earlier rows', async () => {
+    const t1 = 1_700_000_120_000
+    const t2 = t1 + 10_000
+    let releaseB = null
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      pipelinesOverride = () =>
+        pipeAnswer([pipeItem(955, { title: 'V1 account A row' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: true, stored: true }
+        })
+      pipeWatchOverride = () => ({ ok: true, at: t1 })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V1 account A row')).catch(() => false), 'V1 account A row drawn', 3000)
+      // Hide panel
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('V1 hide bridge sync')
+      let asks = 0
+      let enteredB = false
+      const gateB = new Promise((r) => (releaseB = r))
+      pipelinesOverride = async () => {
+        asks++
+        enteredB = true
+        await gateB
+        return pipeAnswer([pipeItem(956, { title: 'V1 account B row' })], {
+          cache: { at: t2, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      }
+      pipeWatchOverride = () => ({ ok: true, at: t1 })
+      await page.evaluate(() => {
+        window.__v1SawA = false
+        window.__v1SawRows = false
+        const main = document.querySelector('#main')
+        const check = () => {
+          if (main.textContent.includes('V1 account A row')) window.__v1SawA = true
+          if (main.querySelector('.pipe-row')) window.__v1SawRows = true
+        }
+        check()
+        window.__v1Obs = new MutationObserver(check)
+        window.__v1Obs.observe(main, { childList: true, subtree: true, characterData: true })
+      })
+      // Show panel and fire visibilitychange + ResizeObserver (viewport change) + focus
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(new Event('focus'))
+      })
+      await page.setViewport({ width: 342, height: 820 })
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await until(() => enteredB, 'V1 show triggered pipelines request', 2000)
+      await syncBridge('V1 show bridge sync')
+      if (asks !== 1) throw new Error(`expected exactly 1 list request on hide and show, got ${asks}`)
+      const whileHeld = await page.evaluate(() => ({
+        sawA: window.__v1SawA || document.querySelector('#main').textContent.includes('V1 account A row'),
+        sawRows: window.__v1SawRows || document.querySelectorAll('#main .pipe-row').length > 0
+      }))
+      if (whileHeld.sawA || whileHeld.sawRows) {
+        throw new Error('earlier rows were visible after hide and show while new answer was held: ' + JSON.stringify(whileHeld))
+      }
+      await until(() => page.$('#main .skeleton-list').then(Boolean), 'V1 loading skeleton shown while held', 2000)
+      await page.evaluate(() => window.__v1Obs?.disconnect())
+      releaseB()
+      releaseB = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V1 account B row')).catch(() => false), 'V1 account B row drawn', 3000)
+      await syncBridge('V1 post-draw bridge sync')
+      if (asks !== 1) throw new Error(`expected 1 list request total after show settled, got ${asks}`)
+      // Cached hide and show draws without loading state and sends 1 request
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('V1 second hide bridge sync')
+      let cachedAsks = 0
+      pipelinesOverride = () => (
+        cachedAsks++,
+        pipeAnswer([pipeItem(957, { title: 'V1 cached B row' })], {
+          cache: { at: t2 + 1000, interval: 15000, failed: false, fromCache: true, stored: true }
+        })
+      )
+      const fast = await page.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            let sawSkeleton = false
+            const main = document.querySelector('#main')
+            const check = () => {
+              if (main.querySelector('.skeleton-list')) sawSkeleton = true
+              if (main.querySelector('.pipes-tab') && main.textContent.includes('V1 cached B row')) {
+                obs.disconnect()
+                clearTimeout(timer)
+                resolve({ elapsed: performance.now() - t0, sawSkeleton })
+              }
+            }
+            const obs = new MutationObserver(check)
+            obs.observe(main, { childList: true, subtree: true })
+            const timer = setTimeout(() => {
+              obs.disconnect()
+              reject(new Error('timed out waiting for V1 cached show'))
+            }, 3000)
+            const t0 = performance.now()
+            Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+            document.dispatchEvent(new Event('visibilitychange'))
+            window.dispatchEvent(new Event('focus'))
+            check()
+          })
+      )
+      await syncBridge('V1 cached show bridge sync')
+      if (fast.sawSkeleton) throw new Error('loading state was shown on cached hide and show')
+      if (fast.elapsed > 300) throw new Error(`cached hide and show took ${Math.round(fast.elapsed)}ms (> 300ms)`)
+      if (cachedAsks !== 1) throw new Error(`expected 1 list request on cached hide and show, got ${cachedAsks}`)
+    } finally {
+      releaseB?.()
+      await page.evaluate(() => {
+        window.__v1Obs?.disconnect()
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }).catch(() => {})
+      await page.setViewport({ width: 340, height: 820 }).catch(() => {})
+      pipelinesOverride = null
+      pipeWatchOverride = null
+    }
+  })
+
+  await step('V2 pipelines: reopen while destination tab is pending removes old rows at once', async () => {
+    let releaseSettings = null
+    let releaseReopen = null
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      pipelinesOverride = () =>
+        pipeAnswer([pipeItem(960, { title: 'V2 old pipe 960' })], {
+          cache: { at: Date.now() - 5000, interval: null, failed: false, fromCache: true, stored: true }
+        })
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V2 old pipe 960')).catch(() => false), 'V2 old row drawn', 3000)
+      let settingsEntered = false
+      const settingsGate = new Promise((r) => (releaseSettings = r))
+      holdConfigList = async () => {
+        settingsEntered = true
+        await settingsGate
+      }
+      await page.evaluate(() => document.querySelector('#toolbar button[title*="Git settings"]')?.click())
+      await until(() => settingsEntered, 'V2 settings view pending', 3000)
+      // Verify #main was not blanked when leaving Pipelines for a pending destination view
+      if (!(await page.$eval('#main', (e) => e.textContent.includes('V2 old pipe 960')))) {
+        throw new Error('#main was blanked on tab change before destination resolved')
+      }
+      let reopenEntered = false
+      const reopenGate = new Promise((r) => (releaseReopen = r))
+      pipelinesOverride = async () => {
+        reopenEntered = true
+        await reopenGate
+        return pipeAnswer([pipeItem(961, { title: 'V2 new pipe 961' })], {
+          cache: { at: Date.now(), interval: null, failed: false, fromCache: false, stored: true }
+        })
+      }
+      // Click Pipelines while Settings is still pending and check #main immediately during the short wait
+      const atClick = await page.evaluate(() => {
+        ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Pipelines')).click()
+        const main = document.querySelector('#main')
+        return {
+          hasOld: main.textContent.includes('V2 old pipe 960'),
+          rows: main.querySelectorAll('.pipe-row').length
+        }
+      })
+      if (atClick.hasOld || atClick.rows > 0) {
+        throw new Error('old rows stayed in #main on reopen while destination view was pending: ' + JSON.stringify(atClick))
+      }
+      await until(() => reopenEntered, 'V2 reopen request entered', 3000)
+      await until(() => page.$('#main .skeleton-list').then(Boolean), 'V2 loading skeleton shown while held', 2000)
+      if (await page.$eval('#main', (e) => e.textContent.includes('V2 old pipe 960'))) {
+        throw new Error('V2 old row still present while held')
+      }
+      releaseReopen()
+      releaseReopen = null
+      releaseSettings()
+      releaseSettings = null
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('V2 new pipe 961')).catch(() => false), 'V2 new row drawn', 3000)
+    } finally {
+      releaseReopen?.()
+      releaseSettings?.()
+      holdConfigList = null
+      pipelinesOverride = null
+      pipeWatchOverride = null
+    }
+  })
 
   if (errors.length) results.push([false, 'page errors: ' + errors.join(' | ')]), console.log('FAIL  page errors', errors)
 } catch (e) {
