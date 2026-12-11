@@ -353,8 +353,8 @@ function createFakeServer(kind) {
         const x = pipes50.find((i) => i.uuid === uuid) || pipes50[0]
         return send(200, {
           values: [
-            { name: 'Build', state: { name: 'COMPLETED', result: { name: 'SUCCESSFUL' } } },
-            { name: 'Test', state: x.running ? { name: 'IN_PROGRESS' } : { name: 'COMPLETED', result: { name: x.failed ? 'FAILED' : 'SUCCESSFUL' } } }
+            { uuid: `{step-${x.id}-1}`, name: 'Build', state: { name: 'COMPLETED', result: { name: 'SUCCESSFUL' } } },
+            { uuid: `{step-${x.id}-2}`, name: 'Test', state: x.running ? { name: 'IN_PROGRESS' } : { name: 'COMPLETED', result: { name: x.failed ? 'FAILED' : 'SUCCESSFUL' } } }
           ]
         })
       }

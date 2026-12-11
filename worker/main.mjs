@@ -1503,8 +1503,25 @@ function redactCredential(text, cred, authValues = []) {
   return out
 }
 
+function isValidEtagBody(etagKey, json) {
+  if (json == null || typeof json !== 'object') return false
+  if (etagKey.startsWith('pipes:') || etagKey.startsWith('github:runs:')) {
+    return !Array.isArray(json) && Array.isArray(json.workflow_runs) && json.workflow_runs.every((x) => x && typeof x === 'object' && !Array.isArray(x) && x.id != null)
+  }
+  if (etagKey.startsWith('github:reviews:')) {
+    return Array.isArray(json) && json.every((x) => x && typeof x === 'object' && !Array.isArray(x))
+  }
+  if (etagKey.startsWith('github:check-runs:')) {
+    return !Array.isArray(json) && Array.isArray(json.check_runs) && json.check_runs.every((x) => x && typeof x === 'object' && !Array.isArray(x))
+  }
+  if (etagKey.startsWith('github:pull:')) {
+    return !Array.isArray(json) && typeof json.head?.sha === 'string' && json.head.sha.length > 0
+  }
+  return true
+}
+
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey, validate, etagOut } = {}) {
   const host = serviceHost(where.host)
   const scope = where.kind === 'github' && /^\/?search(?:\/|\?|$)/i.test(apiPath) ? 'search' : 'host'
   const held = budget.holdUntil(host, scope)
@@ -1514,12 +1531,18 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   }
   const cred = ctx?.cred || (await gitCredential(where, cwd))
   if (!cred) throw new GitError(`There is no saved Git login for ${where.host}`)
+  if (ctx?.exec && ctx?.host && ctx?.who) recordLoginExec(ctx)
+  const blockWho = ctx?.who || (!cacheOff() && cred?.token ? fingerprint(cred.token, await getSalt()) : cacheSalt && cred?.token ? fingerprint(cred.token, cacheSalt) : null)
+  const blockCtx = blockWho ? { exec: ctx?.exec || execKey(), host, who: blockWho } : null
   const reqEpoch = blockEpoch
+  const startBlockCount = blockCtx ? loginBlockCounter(blockCtx) : 0
   const sentAuthValues = []
   const useEtag = !!(etagKey && where.kind === 'github' && method === 'GET' && !raw && !cacheOff() && cache && ctx?.who)
   const ek = useEtag ? cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'etag', id: etagKey }) : null
   const etagGen = useEtag ? cache.gen : 0
   const storedEtag = ek ? cache.get(ek)?.value || null : null
+  const sentEtag = storedEtag?.etag || null
+  const sentBody = storedEtag && 'body' in storedEtag ? storedEtag.body : undefined
   const runOpts = where.kind === 'bitbucket' ? { scope, who: `${currentHost() || 'local'}|${host}`, hourly: BITBUCKET_HOURLY } : { scope }
   const send = (auth, extraHeaders = {}) => {
     for (const v of Object.values(auth || {})) if (typeof v === 'string' && v) sentAuthValues.push(v)
@@ -1579,7 +1602,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   }
   const styleKey = `${where.protocol}://${where.host}`
   const pat = where.kind === 'gitlab' && authStyle.get(styleKey) === 'pat'
-  const inmHeader = storedEtag?.etag ? { 'If-None-Match': storedEtag.etag } : {}
+  const inmHeader = sentEtag ? { 'If-None-Match': sentEtag } : {}
   let res
   if (where.kind === 'bitbucket') res = await bitbucketSend(send, styleKey, cred, cwd)
   else res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` }, inmHeader)
@@ -1588,13 +1611,21 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
     if (res.status !== 401) authStyle.set(styleKey, pat ? 'bearer' : 'pat')
   }
   if (res.status === 304 && ek) {
+    if (blockCtx && loginBlockCounter(blockCtx) !== startBlockCount) {
+      const blk = getBlockedInfo(blockCtx)
+      throw Object.assign(new GitError(blk?.message || `Sign-in error for ${where.host} (HTTP 401)`), { status: 401 })
+    }
     const current = cache.get(ek)?.value || null
-    if (current && 'body' in current && current.body !== undefined) {
+    const okSent =
+      current !== null &&
+      sentBody !== undefined &&
+      (typeof validate === 'function' ? validate(sentBody) : isValidEtagBody(etagKey, sentBody))
+    if (okSent) {
       const exec = ctx?.exec || execKey()
       if (isHostPossiblyBlocked(exec, host)) clearBlock(ctx, reqEpoch)
-      return current.body
+      return sentBody
     }
-    cache.delete(ek)
+    if (current && current.etag === sentEtag) cache.delete(ek)
     res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` })
   }
   const text = res.text
@@ -1626,15 +1657,23 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
     throw Object.assign(new GitError(`${where.host}: ${detail || `HTTP ${res.status}`}`), { status: res.status })
   }
   if (res.status >= 200 && res.status < 300) {
-    const exec = ctx?.exec || execKey()
-    if (isHostPossiblyBlocked(exec, host)) {
-      const effCtx = ctx?.who ? ctx : cred?.token ? { exec, host, who: fingerprint(cred.token, await getSalt()) } : null
-      if (effCtx) clearBlock(effCtx, reqEpoch)
-    }
-    if (ek && res.status === 200) {
-      const etag = res.headers.get('etag')
-      if (etag && !stopped && !hostBlocked(ctx)) {
-        cache.set(ek, { etag, body: json }, { at: now(), gen: etagGen })
+    const blockMoved = Boolean(blockCtx && loginBlockCounter(blockCtx) !== startBlockCount)
+    if (!blockMoved) {
+      const exec = ctx?.exec || execKey()
+      if (isHostPossiblyBlocked(exec, host)) {
+        const effCtx = ctx?.who ? ctx : cred?.token ? { exec, host, who: fingerprint(cred.token, await getSalt()) } : null
+        if (effCtx) clearBlock(effCtx, reqEpoch)
+      }
+      if (ek && res.status === 200) {
+        const etag = res.headers.get('etag')
+        const okBody = typeof validate === 'function' ? validate(json) : isValidEtagBody(etagKey, json)
+        if (etag && okBody && !stopped && !hostBlocked(ctx)) {
+          if (etagOut && typeof etagOut === 'object') {
+            etagOut.pending = { ek, value: { etag, body: json }, gen: etagGen, startBlockCount, committed: false }
+          } else {
+            cache.set(ek, { etag, body: json }, { at: now(), gen: etagGen })
+          }
+        }
       }
     }
   }
@@ -1888,6 +1927,7 @@ function forgeCli(host, name, args, opts = {}) {
   const isSearch = name === 'gh' && args[0] === 'search'
   const scope = isSearch ? 'search' : 'host'
   const reqEpoch = blockEpoch
+  const startBlockCount = opts.ctx?.who ? loginBlockCounter(opts.ctx) : 0
   const isDataCall = args[0] !== 'auth' && args[0] !== 'config' && args[0] !== '--version'
   return budget
     .run(
@@ -1896,7 +1936,7 @@ function forgeCli(host, name, args, opts = {}) {
         const r = await runProc(name, args, opts)
         if (r.code === 0) {
           budget.noteOk(h, scope)
-          if (isDataCall) {
+          if (isDataCall && !(opts.ctx?.who && loginBlockCounter(opts.ctx) !== startBlockCount)) {
             const exec = opts.ctx?.exec || execKey()
             if (isHostPossiblyBlocked(exec, h)) {
               const effCtx = opts.ctx?.who ? opts.ctx : await whoFor({ kind, host }, 'cli').then((who) => (who ? { exec, host: h, who } : null))
@@ -1927,7 +1967,7 @@ function forgeCli(host, name, args, opts = {}) {
 }
 
 /** One REST call through gh/glab (`via: 'cli'`) or the saved Git login. */
-async function forgeCall(w, via, method, apiPath, body, cwd, ctx, etagKey) {
+async function forgeCall(w, via, method, apiPath, body, cwd, ctx, etagKey, etagOut) {
   if (via === 'cli') {
     const bin = w.kind === 'github' ? 'gh' : 'glab'
     const args = ['api', '--hostname', w.host, '-X', method, apiPath.replace(/^\//, '')]
@@ -1936,7 +1976,7 @@ async function forgeCall(w, via, method, apiPath, body, cwd, ctx, etagKey) {
     if (r.code !== 0) throw new GitError((r.stderr || r.stdout).trim().split('\n').slice(-3).join('\n') || `${bin} api failed`)
     return jsonOf(r)
   }
-  return forgeApi(w, method, apiPath.startsWith('/') ? apiPath : '/' + apiPath, { body, cwd, ctx, ...(etagKey ? { etagKey } : {}) })
+  return forgeApi(w, method, apiPath.startsWith('/') ? apiPath : '/' + apiPath, { body, cwd, ctx, ...(etagKey ? { etagKey } : {}), ...(etagOut ? { etagOut } : {}) })
 }
 
 const PERSON = /^[\w.-]{1,100}$/
@@ -2039,91 +2079,771 @@ const pipeId = (v) => {
 /** Pipelines for a branch (default: the checked-out one), newest first. */
 // Finished pipelines' details and commit titles, kept for the session (they never change).
 const PIPE_DONE = new Set(['success', 'failed', 'canceled', 'skipped'])
-const pipeExtraCache = new Map()
-const commitTitleCache = new Map()
-function commitTitle(w, via, p, sha, repo) {
-  const key = `${w.host}|${p}|${sha}`
-  if (commitTitleCache.has(key)) return commitTitleCache.get(key)
-  const pr = forgeCall(w, via, 'GET', `/projects/${p}/repository/commits/${sha}`, null, repo).then(
-    (c) => c?.title || '',
-    () => (commitTitleCache.delete(key), '') // a failure is not remembered
-  )
-  remember(commitTitleCache, key, pr, 3000)
+const PIPE_MAX_AGE = 4000
+const PIPE_RECENT_TTL = 10 * 60_000
+const PIPE_WATCH_TTL = 25_000
+const CLI_HTTP_403 = /\bHTTP\s+403\b|\b403\s+Forbidden\b/i
+const isPipeRunning = (state) => state === 'running' || state === 'pending'
+const pipeWatchInterval = (kind) => Number(process.env.GITX_PIPE_WATCH) || (kind === 'bitbucket' ? 60_000 : 15_000)
+const pipeWatches = new Map() // exec|repo -> watch state
+const pipeRepoMeta = new Map() // exec|repo -> { exec, kind, host, projectPath, cacheKey, who, hasRunning, at, perCycle }
+let pipeWatchAttempts = 0
+
+function pruneWatchSurfaces(watch) {
+  const t = now()
+  for (const [sid, seenAt] of watch.surfaces) {
+    if (t - seenAt >= PIPE_WATCH_TTL) watch.surfaces.delete(sid)
+  }
+}
+
+const ownsWatch = (watch) => Boolean(watch && pipeWatches.get(watch.key) === watch)
+
+function earliestWatchExpiry(watch) {
+  let minExp = Infinity
+  for (const seenAt of watch.surfaces.values()) {
+    const exp = seenAt + PIPE_WATCH_TTL
+    if (exp < minExp) minExp = exp
+  }
+  return minExp
+}
+
+function computeWatchWakeAt(watch) {
+  const held = watch.host ? budget.holdUntil(watch.host, 'host') : 0
+  return Math.min(Math.max(watch.nextAt, held), earliestWatchExpiry(watch))
+}
+
+function dropWatch(watch) {
+  stopWatchTimer(watch)
+  if (ownsWatch(watch)) pipeWatches.delete(watch.key)
+}
+
+function clearPipeRunningForCacheKey(cacheKeyToMatch) {
+  if (!cacheKeyToMatch) return
+  for (const pm of pipeRepoMeta.values()) {
+    if (pm.cacheKey === cacheKeyToMatch) pm.hasRunning = false
+  }
+  for (const w of pipeWatches.values()) {
+    if (w.cacheKey === cacheKeyToMatch) {
+      w.hasRunning = false
+      stopWatchTimer(w)
+    }
+  }
+}
+
+function bbWatchDemands(bk, extraWatch = null) {
+  const out = []
+  const seen = new Set()
+  const add = (w) => {
+    if (!w || seen.has(w.key) || w.kind !== 'bitbucket' || `${w.exec}|${w.host}` !== bk || !w.hasRunning) return
+    pruneWatchSurfaces(w)
+    if (w.surfaces.size === 0 && w !== extraWatch) return
+    seen.add(w.key)
+    out.push({ id: `watch:${w.key}`, base: Number(process.env.GITX_PIPE_WATCH) || 60_000, perCycle: w.perCycle || 2, keep: true })
+  }
+  for (const w of pipeWatches.values()) add(w)
+  if (extraWatch) add(extraWatch)
+  return out
+}
+
+function pipeWatchIntervalFor(watch) {
+  if (!watch || watch.kind !== 'bitbucket') return pipeWatchInterval(watch?.kind || 'gitlab')
+  const base = Number(process.env.GITX_PIPE_WATCH) || 60_000
+  if (process.env.GITX_PIPE_WATCH) return base
+  const bk = `${watch.exec}|${watch.host}`
+  const inboxPerCycle = bbLastPerCycle.get(bk) || 0
+  const demands = [
+    ...(inboxPerCycle > 0 ? [{ id: 'inbox', base: baseInboxInterval(), perCycle: inboxPerCycle }] : []),
+    ...bbWatchDemands(bk, watch)
+  ]
+  if (!demands.length) return base
+  const planned = budget.plan({ who: bk, hourly: BITBUCKET_HOURLY, demands })
+  return planned[`watch:${watch.key}`] || base
+}
+
+const pipeIntervalFor = (kind, rows, watchKey) => {
+  if (!Array.isArray(rows) || !rows.some((r) => isPipeRunning(r?.state))) return null
+  const watch = watchKey ? pipeWatches.get(watchKey) : null
+  if (watch && kind === 'bitbucket') return pipeWatchIntervalFor(watch)
+  return pipeWatchInterval(kind)
+}
+
+function stopWatchTimer(watch) {
+  if (watch?.timer) {
+    untrackTimer(watch.timer)
+    watch.timer = null
+  }
+}
+
+function armWatchTimer(watch) {
+  stopWatchTimer(watch)
+  if (stopped || !ownsWatch(watch) || !watch.hasRunning || watch.inFlight) return
+  pruneWatchSurfaces(watch)
+  if (watch.surfaces.size === 0) {
+    dropWatch(watch)
+    return
+  }
+  const t = now()
+  const held = watch.host ? budget.holdUntil(watch.host, 'host') : 0
+  if (held > watch.nextAt) watch.nextAt = held
+  const wakeAt = Math.min(watch.nextAt, earliestWatchExpiry(watch))
+  watch.wakeAt = wakeAt
+  const delay = Math.max(1, Math.min(wakeAt - t, 2_147_483_647))
+  watch.timer = trackTimeout(() => {
+    watch.timer = null
+    if (!ownsWatch(watch)) return
+    trackPipeRefresh(runWatchTick(watch))
+  }, delay)
+}
+
+function syncPipeWatchState(watchKey, meta) {
+  const prev = pipeRepoMeta.get(watchKey) || {}
+  const merged = { ...prev, ...meta, exec: meta.exec || prev.exec || execKey(), perCycle: meta.perCycle > 0 ? meta.perCycle : prev.perCycle || 2 }
+  pipeRepoMeta.set(watchKey, merged)
+  const watch = pipeWatches.get(watchKey)
+  if (!watch) return
+  if (merged.kind) watch.kind = merged.kind
+  if (merged.host) watch.host = merged.host
+  if (merged.projectPath) watch.projectPath = merged.projectPath
+  if (merged.cacheKey) watch.cacheKey = merged.cacheKey
+  if (merged.who) watch.who = merged.who
+  watch.hasRunning = !!merged.hasRunning
+  if (merged.perCycle > 0) watch.perCycle = merged.perCycle
+  if (!watch.hasRunning) {
+    stopWatchTimer(watch)
+  } else if (!watch.inFlight) {
+    pruneWatchSurfaces(watch)
+    if (watch.surfaces.size > 0) {
+      if (watch.lastAttemptAt === 0) {
+        watch.lastAttemptAt = now()
+        watch.nextAt = watch.lastAttemptAt + pipeWatchIntervalFor(watch)
+      }
+      const nextWake = computeWatchWakeAt(watch)
+      if (!watch.timer || watch.wakeAt !== nextWake) armWatchTimer(watch)
+    } else {
+      dropWatch(watch)
+    }
+  }
+}
+
+async function runWatchTick(watch) {
+  if (stopped || !ownsWatch(watch) || watch.inFlight) return
+  pruneWatchSurfaces(watch)
+  if (watch.surfaces.size === 0) {
+    dropWatch(watch)
+    return
+  }
+  if (!watch.hasRunning) {
+    stopWatchTimer(watch)
+    return
+  }
+  const t = now()
+  if (t < watch.nextAt) {
+    armWatchTimer(watch)
+    return
+  }
+  const held = watch.host ? budget.holdUntil(watch.host, 'host') : 0
+  if (held > t) {
+    watch.nextAt = Math.max(watch.nextAt, held)
+    armWatchTimer(watch)
+    return
+  }
+  watch.inFlight = true
+  stopWatchTimer(watch)
+  const attemptStart = now()
+  watch.lastAttemptAt = attemptStart
+  pipeWatchAttempts++
+  try {
+    await onHost(watch.execHost, () =>
+      budget.background(() => pipelines(watch.repo, { all: true, fresh: true, _fromWatch: true, _watch: watch }))
+    )
+    if (!stopped && ownsWatch(watch) && watch.hasRunning) {
+      watch.nextAt = attemptStart + pipeWatchIntervalFor(watch)
+    }
+  } catch (e) {
+    if (e?.watchCancelled) {
+      // Panel hid or expired while tick was in flight; stop quietly without mutating nextAt
+    } else if (e instanceof BudgetError) {
+      if (ownsWatch(watch)) watch.nextAt = Math.max(attemptStart + pipeWatchIntervalFor(watch), e.retryAt)
+    } else if (e instanceof HoldError) {
+      if (ownsWatch(watch)) watch.nextAt = Math.max(attemptStart + pipeWatchIntervalFor(watch), e.until)
+    } else if (e?.status === 401 || (e?.status === 403 && !isLimitError(e))) {
+      if (ownsWatch(watch) && (!e?.pipeCacheKey || !watch.cacheKey || watch.cacheKey === e.pipeCacheKey)) {
+        watch.hasRunning = false
+        stopWatchTimer(watch)
+        if (watch.cacheKey) clearPipeRunningForCacheKey(watch.cacheKey)
+      }
+    } else {
+      if (ownsWatch(watch)) watch.nextAt = attemptStart + pipeWatchIntervalFor(watch)
+    }
+  } finally {
+    watch.inFlight = false
+    if (!stopped && ownsWatch(watch)) armWatchTimer(watch)
+  }
+}
+
+async function tickPipeWatches() {
+  if (stopped) return
+  const list = [...pipeWatches.values()]
+  const jobs = []
+  for (const watch of list) {
+    if (!ownsWatch(watch)) continue
+    pruneWatchSurfaces(watch)
+    if (watch.surfaces.size === 0) {
+      dropWatch(watch)
+      continue
+    }
+    if (!watch.hasRunning || watch.inFlight) continue
+    if (now() >= watch.nextAt) {
+      jobs.push(trackPipeRefresh(runWatchTick(watch)))
+    }
+  }
+  if (jobs.length) await Promise.allSettled(jobs)
+}
+
+async function pipelinesWatch(repo, { visible, id } = {}) {
+  repo = req(repo, 'repo')
+  const surfaceId = String(id || 'default')
+  const exec = execKey()
+  const execHost = currentHost()
+  const watchKey = `${exec}|${repo}`
+  const locator = toLocator(repo)
+  let meta = pipeRepoMeta.get(watchKey) || null
+  if (!meta && visible && !cacheOff() && cache) {
+    try {
+      const { w, ctx } = await pipeTargetAndCtx(repo, true, false)
+      const ck = ctx ? cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path }) : null
+      const blocked = Boolean(ctx && hostBlocked(ctx))
+      const entry = !blocked && ck ? cache.get(ck) : null
+      const rows = Array.isArray(entry?.value?.rows) ? entry.value.rows : null
+      const runCnt = rows ? rows.filter((r) => isPipeRunning(r?.state)).length : 0
+      meta = {
+        exec,
+        kind: w.kind,
+        host: serviceHost(w.host),
+        projectPath: w.path,
+        cacheKey: ck,
+        who: ctx?.who || null,
+        hasRunning: !blocked && runCnt > 0,
+        at: entry?.at ?? null,
+        perCycle: Math.max(1, 1 + runCnt)
+      }
+      pipeRepoMeta.set(watchKey, meta)
+    } catch {}
+  }
+  let watch = pipeWatches.get(watchKey)
+  if (visible) {
+    if (!watch) {
+      watch = {
+        key: watchKey,
+        exec,
+        execHost,
+        repo,
+        locator,
+        kind: meta?.kind || null,
+        host: meta?.host || null,
+        projectPath: meta?.projectPath || null,
+        cacheKey: meta?.cacheKey || null,
+        who: meta?.who || null,
+        surfaces: new Map(),
+        hasRunning: !!meta?.hasRunning,
+        perCycle: meta?.perCycle || 2,
+        lastAttemptAt: 0,
+        nextAt: 0,
+        wakeAt: 0,
+        timer: null,
+        inFlight: false
+      }
+      pipeWatches.set(watchKey, watch)
+    } else {
+      watch.locator = locator
+      if (meta) {
+        watch.kind = meta.kind || watch.kind
+        watch.host = meta.host || watch.host
+        watch.projectPath = meta.projectPath || watch.projectPath
+        watch.cacheKey = meta.cacheKey || watch.cacheKey
+        watch.who = meta.who || watch.who
+        watch.hasRunning = !!meta.hasRunning
+        if (meta.perCycle > 0) watch.perCycle = meta.perCycle
+      }
+    }
+    pruneWatchSurfaces(watch)
+    watch.surfaces.set(surfaceId, now())
+    if (watch.host) recordPipeRepo(watch.host, locator, watch.who)
+    if (watch.hasRunning) {
+      if (watch.lastAttemptAt === 0) {
+        watch.lastAttemptAt = now()
+        watch.nextAt = watch.lastAttemptAt + pipeWatchIntervalFor(watch)
+      }
+      if (!watch.inFlight) {
+        const nextWake = computeWatchWakeAt(watch)
+        if (!watch.timer || watch.wakeAt !== nextWake) armWatchTimer(watch)
+      }
+    } else {
+      stopWatchTimer(watch)
+    }
+  } else if (watch) {
+    watch.surfaces.delete(surfaceId)
+    pruneWatchSurfaces(watch)
+    if (watch.surfaces.size === 0) {
+      dropWatch(watch)
+    } else if (watch.hasRunning && !watch.inFlight) {
+      const nextWake = computeWatchWakeAt(watch)
+      if (!watch.timer || watch.wakeAt !== nextWake) armWatchTimer(watch)
+    }
+  }
+  const ck = watch?.cacheKey || meta?.cacheKey || null
+  const at = ck && cache ? (cache.get(ck)?.at ?? null) : (meta?.at ?? null)
+  return { ok: true, at }
+}
+const pipeHoldsFor = (host) => {
+  const sh = serviceHost(host)
+  return budget.holds().filter((x) => x.host === sh && x.scope === 'host')
+}
+const pipeRecentRepos = new Map() // exec|serviceHost|locator -> { exec, host, repo, who, at }
+const pipeHeldHosts = new Set() // serviceHost with known active host hold
+const notifiedBlockedPipes = new Map() // exec|host|who|locator -> notifGen
+const forcedPipesInFlight = new Map() // cacheKey -> { seq, promise, err, fromBackground, hasUserCaller }
+const activePipeJob = new Map() // cacheKey -> { seq, err, perCycle }
+const latestPipeFetchSeq = new Map() // cacheKey -> seq of latest runFetch started
+let pipeFetchSeq = 0
+const pipeRefreshes = new Set()
+const pipeChangeCallbacks = new Map() // key|locator -> fn
+const pipeErrorCallbacks = new Map() // key|locator -> fn
+const pipeActionSeqByProj = new Map() // exec|host|projPath -> seq
+const pipePendingDeletes = new Map() // exec|host|projPath -> Set<id> | 'ALL'
+let pipeActionSeq = 0
+
+function trackPipeRefresh(p) {
+  const safe = Promise.resolve(p).catch(() => {})
+  pipeRefreshes.add(safe)
+  safe.finally(() => pipeRefreshes.delete(safe))
+  return trackPoll(safe)
+}
+
+function recordPipeRepo(host, repoLocator, who = null) {
+  const sh = serviceHost(host)
+  const t = now()
+  const cutoff = t - PIPE_RECENT_TTL
+  for (const [k, rec] of pipeRecentRepos) {
+    if (rec.at < cutoff) pipeRecentRepos.delete(k)
+  }
+  const rk = `${execKey()}|${sh}|${repoLocator}`
+  const prev = pipeRecentRepos.get(rk)
+  pipeRecentRepos.set(rk, { exec: execKey(), host: sh, repo: repoLocator, who: who ?? prev?.who ?? null, at: t })
+  if (budget.holdUntil(sh, 'host') > t) pipeHeldHosts.add(sh)
+}
+
+function pipesBlockedChanged(ctx, notifGen) {
+  if (stopped || !ctx?.host || !ctx?.who) return
+  const sh = serviceHost(ctx.host)
+  const t = now()
+  const cutoff = t - PIPE_RECENT_TTL
+  const posted = new Set()
+  const maybePost = (exec, repo) => {
+    const nk = `${exec}|${sh}|${ctx.who}|${repo}`
+    if (posted.has(repo) || notifiedBlockedPipes.get(nk) === notifGen) return
+    posted.add(repo)
+    notifiedBlockedPipes.set(nk, notifGen)
+    ORCA?.panels?.post?.('pipelines.changed', { repo })
+  }
+  for (const [k, rec] of pipeRecentRepos) {
+    if (rec.at < cutoff) {
+      pipeRecentRepos.delete(k)
+      continue
+    }
+    if (rec.host === sh && (rec.who === ctx.who || (rec.who == null && rec.exec === ctx.exec))) {
+      maybePost(rec.exec, rec.repo)
+    }
+  }
+  for (const pm of pipeRepoMeta.values()) {
+    if (pm.host === sh && (pm.who === ctx.who || (pm.who == null && pm.exec === ctx.exec))) {
+      pm.hasRunning = false
+    }
+  }
+  for (const watch of [...pipeWatches.values()]) {
+    pruneWatchSurfaces(watch)
+    if (watch.surfaces.size === 0) {
+      dropWatch(watch)
+      continue
+    }
+    if (watch.host === sh && (watch.who === ctx.who || (watch.who == null && watch.exec === ctx.exec))) {
+      watch.hasRunning = false
+      stopWatchTimer(watch)
+      maybePost(watch.exec, watch.locator)
+    }
+  }
+}
+
+function pipesHoldChanged(host) {
+  if (stopped || !host) return
+  const sh = serviceHost(host)
+  const t = now()
+  const active = budget.holdUntil(sh, 'host') > t
+  const wasActive = pipeHeldHosts.has(sh)
+  if (active) pipeHeldHosts.add(sh)
+  else pipeHeldHosts.delete(sh)
+  if (active === wasActive) return
+  const cutoff = t - PIPE_RECENT_TTL
+  const posted = new Set()
+  for (const [k, rec] of pipeRecentRepos) {
+    if (rec.at < cutoff) {
+      pipeRecentRepos.delete(k)
+      continue
+    }
+    if (rec.host === sh && !posted.has(rec.repo)) {
+      posted.add(rec.repo)
+      ORCA?.panels?.post?.('pipelines.changed', { repo: rec.repo })
+    }
+  }
+  for (const watch of [...pipeWatches.values()]) {
+    pruneWatchSurfaces(watch)
+    if (watch.surfaces.size === 0) {
+      dropWatch(watch)
+      continue
+    }
+    if (watch.host === sh) {
+      if (!posted.has(watch.locator)) {
+        posted.add(watch.locator)
+        ORCA?.panels?.post?.('pipelines.changed', { repo: watch.locator })
+      }
+      if (watch.hasRunning && !watch.inFlight) armWatchTimer(watch)
+    }
+  }
+}
+
+function normalizePipeCliErr(via, err) {
+  if (via !== 'cli' || !err || err.status) return err
+  const msg = String(err.message || '')
+  if (CLI_HTTP_401.test(msg)) err.status = 401
+  else if (CLI_HTTP_403.test(msg) && !isLimitError(err)) err.status = 403
+  return err
+}
+
+function isPipeAbortErr(err, via) {
+  if (!err) return false
+  if (err.watchCancelled || err instanceof HoldError || err instanceof BudgetError || isLimitError(err) || err.status === 401) return true
+  if (via === 'cli' && CLI_HTTP_401.test(String(err.message || ''))) return true
+  return false
+}
+
+async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false) {
+  const remote = await defaultRemote(repo)
+  if (!remote) throw new GitError('This repository has no remote')
+  const w = await remoteWhere(repo, remote)
+  if (!w) throw new GitError('Could not tell where the remote is hosted')
+  let via = null
+  if (useHints && !cacheOff()) {
+    const exec = execKey()
+    const sh = serviceHost(w.host)
+    const hint = viaHints.get(`${exec}|${sh}`) || null
+    const cli = cliFor(w.kind)
+    if (hint === 'cli' && cli) {
+      via = 'cli'
+      refreshViaHint(w, repo, 'cli')
+    } else if (hint === 'git' && (await hasGitLogin(w, repo))) {
+      via = 'git'
+      if (cli) refreshViaHint(w, repo, 'git')
+    }
+  }
+  if (!via) {
+    let cliHold = false
+    try {
+      via = await viaFor(w, repo)
+    } catch (e) {
+      if (e instanceof HoldError) {
+        if (cacheOff()) throw e
+        cliHold = true
+        via = (await hasGitLogin(w, repo)) ? 'git' : 'cli'
+      } else {
+        throw e
+      }
+    }
+    if (!cliHold && via && !cacheOff()) saveViaHint(execKey(), serviceHost(w.host), via)
+  }
+  if (!via && w.kind === 'bitbucket') throw new GitError(`Save a Bitbucket API token in Git first (MR / PR tab: Connect ${w.host})`)
+  if (!via) throw new GitError(`Sign in to ${w.host} first: ${cliFor(w.kind)}, or a saved Git login with API access`)
+  const needCtx = !cacheOff() || (needDetailCtx && (w.kind === 'gitlab' || w.kind === 'bitbucket'))
+  const ctx = needCtx ? await ctxFor(w, null, via, repo) : null
+  return { w, via, ctx }
+}
+
+function pipeShell(w, b) {
+  if (w.kind === 'bitbucket') return { kind: 'bitbucket', host: w.host, branch: b, web: `${w.web}/pipelines`, caps: { retryJob: false, retryFailed: false } }
+  if (w.kind === 'github') return { kind: 'github', host: w.host, branch: b, web: `${w.web}/actions` }
+  return { kind: 'gitlab', host: w.host, branch: b, web: `${w.web}/-/pipelines` }
+}
+
+function pipeOnChange(key, repoLocator, host, onAccepted = null) {
+  const ck = `${key}|${repoLocator}`
+  let fn = pipeChangeCallbacks.get(ck)
+  if (!fn) {
+    const sh = serviceHost(host)
+    fn = (k, val, info) => {
+      if (stopped) return
+      if (!info?.meta && val?.full === true && Array.isArray(val.rows)) {
+        try {
+          fn.onAccepted?.(val.rows)
+        } catch {}
+      }
+      if (info?.meta && budget.holdUntil(sh, 'host') > now()) return
+      ORCA?.panels?.post?.('pipelines.changed', { repo: repoLocator })
+    }
+    pipeChangeCallbacks.set(ck, fn)
+  }
+  if (onAccepted) fn.onAccepted = onAccepted
+  return fn
+}
+
+function notifyPipeBlocked(ctx, repoLocator) {
+  if (stopped || !ctx?.who) return
+  const prefix = loginPrefix(ctx)
+  const blk = blockedLogins.get(prefix)
+  const gen = blk?.notifGen || blockNotifGen
+  const nk = `${ctx.exec}|${serviceHost(ctx.host)}|${ctx.who}|${repoLocator}`
+  if (notifiedBlockedPipes.get(nk) === gen) return
+  notifiedBlockedPipes.set(nk, gen)
+  ORCA?.panels?.post?.('pipelines.changed', { repo: repoLocator })
+}
+
+function pipeOnError(key, repoLocator, ctx) {
+  const ck = `${key}|${repoLocator}`
+  let fn = pipeErrorCallbacks.get(ck)
+  if (!fn) {
+    fn = (k, err) => {
+      if (stopped) return
+      if (err?.status === 401) {
+        if (!hostBlocked(ctx)) blockHost(ctx, err.message)
+        notifyPipeBlocked(ctx, repoLocator)
+      } else if (err?.status === 403 && !isLimitError(err)) {
+        const existed = cache?.get(k) !== null
+        cache?.delete(k)
+        clearPipeRunningForCacheKey(k)
+        if (existed) ORCA?.panels?.post?.('pipelines.changed', { repo: repoLocator })
+      }
+    }
+    pipeErrorCallbacks.set(ck, fn)
+  }
+  return fn
+}
+
+const pipeDetailKey = (ctx, projPath, id) => cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipe', id: `${projPath}#${id}` })
+const pipeProjectPrefix = (ctx, projPath) => JSON.stringify([ctx.exec, ctx.host, ctx.who, 'pipe', `${projPath}#`]).slice(0, -2)
+const pipeProjKey = (w) => `${execKey()}|${serviceHost(w.host)}|${w.path}`
+const commitTitleKey = (ctx, projPath, sha) => cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'commit', id: `${projPath}#${sha}` })
+const commitTitleInFlight = new Map() // key -> Promise<{ ok: boolean, title: string }> (in-flight dedupe only; never persists)
+
+function markPipeAction(w, pipeIdToClear) {
+  if (!w) return
+  const pk = pipeProjKey(w)
+  pipeActionSeqByProj.set(pk, ++pipeActionSeq)
+  if (pipeIdToClear == null) {
+    pipePendingDeletes.set(pk, 'ALL')
+  } else {
+    const prev = pipePendingDeletes.get(pk)
+    if (prev !== 'ALL') {
+      const set = prev || new Set()
+      set.add(String(pipeIdToClear))
+      pipePendingDeletes.set(pk, set)
+    }
+  }
+}
+
+function drainPendingPipeDeletes(ctx, w) {
+  if (!ctx || !cache) return
+  const pk = pipeProjKey(w)
+  const pend = pipePendingDeletes.get(pk)
+  if (!pend) return
+  pipePendingDeletes.delete(pk)
+  if (pend === 'ALL') {
+    cache.deletePrefix(pipeProjectPrefix(ctx, w.path))
+  } else {
+    for (const id of pend) cache.delete(pipeDetailKey(ctx, w.path, id))
+  }
+}
+
+async function flushPipeWrites(ctx, writes, startGen, projKey, fetchStartActSeq, startBlockCount) {
+  if (!writes.length || !ctx || !cache || stopped || hostBlocked(ctx)) return
+  if (startBlockCount !== undefined && loginBlockCounter(ctx) !== startBlockCount) return
+  if (projKey && (pipeActionSeqByProj.get(projKey) || 0) !== fetchStartActSeq) return
+  if (ctx.via === 'cli' && !(await cliIdentityStillMatches(ctx))) return
+  if (hostBlocked(ctx) || (startBlockCount !== undefined && loginBlockCounter(ctx) !== startBlockCount)) return
+  if (projKey && (pipeActionSeqByProj.get(projKey) || 0) !== fetchStartActSeq) return
+  const t = now()
+  for (const [k, v] of writes) {
+    cache.set(k, v, { at: t, gen: startGen })
+  }
+}
+
+function schedulePipesRefresh(repo, w, via, pipeIdToClear) {
+  markPipeAction(w, pipeIdToClear)
+  if (cacheOff() || !ORCA || !w || stopped) return
+  const afterActionSeq = ++forceFetchSeq
+  const execHost = currentHost()
+  const p = onHost(execHost, async () => {
+    if (cache) {
+      const actCtx = await ctxFor(w, null, via, repo).catch(() => null)
+      if (actCtx) drainPendingPipeDeletes(actCtx, w)
+    }
+    await pipelines(repo, { all: true, fresh: true, _afterActionSeq: afterActionSeq })
+  }).catch(() => {})
+  trackPipeRefresh(p)
+}
+
+function commitTitle(w, via, p, sha, repo, ctx, pendingWrites, localTitles = null) {
+  if (!sha) return Promise.resolve({ ok: true, title: '' })
+  const ck = ctx?.who && cache ? commitTitleKey(ctx, w.path, sha) : null
+  if (ck) {
+    const hit = cache.get(ck)
+    if (hit !== null && typeof hit.value === 'string') return Promise.resolve({ ok: true, title: hit.value })
+  }
+  const sharedMap = ctx?.who ? commitTitleInFlight : localTitles
+  const dedupeKey = ctx?.who ? ck || `${ctx.exec}|${ctx.host}|${ctx.who}|${w.path}|${sha}` : sha
+  if (sharedMap?.has(dedupeKey)) return sharedMap.get(dedupeKey)
+  const pr = forgeCall(w, via, 'GET', `/projects/${p}/repository/commits/${sha}`, null, repo, ctx)
+    .then(
+      (c) => {
+        if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.title !== 'string') {
+          return { ok: false, title: '' }
+        }
+        if (ck && pendingWrites) pendingWrites.push([ck, c.title])
+        return { ok: true, title: c.title }
+      },
+      (e) => {
+        if (isPipeAbortErr(e, via)) throw e
+        return { ok: false, title: '' } // a failure is not remembered
+      }
+    )
+    .finally(() => {
+      if (sharedMap === commitTitleInFlight && commitTitleInFlight.get(dedupeKey) === pr) commitTitleInFlight.delete(dedupeKey)
+    })
+  if (sharedMap) sharedMap.set(dedupeKey, pr)
   return pr
 }
 
-async function pipelines(repo, { branch, sha, all, light } = {}) {
-  const { w, via } = await pipeTarget(repo)
-  // all: every branch's recent runs (the Pipelines tab); otherwise one branch (the current one by default)
-  const b = all ? null : branch ? req(branch, 'branch') : (await headInfo(repo)).branch
-  const n = all ? 50 : 20
-  if (w.kind === 'bitbucket') return bitbucketPipelines(w, repo, { b, sha, n, details: all && !light })
-  if (w.kind === 'github') {
-    const q = sha ? `head_sha=${encodeURIComponent(sha)}` : b ? `branch=${encodeURIComponent(b)}` : ''
-    const r = await forgeCall(w, via, 'GET', `/repos/${w.path}/actions/runs?per_page=${n}${q ? '&' + q : ''}`, null, repo)
-    return {
-      kind: 'github',
-      host: w.host,
-      branch: b,
-      web: `${w.web}/actions`,
-      items: (r?.workflow_runs || []).map((x) => ({
-        id: x.id,
-        name: x.name || x.display_title || 'workflow',
-        title: x.display_title || x.head_commit?.message?.split('\n')[0] || '',
-        state: PIPE_STATE(x.status, x.status === 'completed' ? x.conclusion : x.status),
-        branch: x.head_branch,
-        sha: x.head_sha,
-        event: x.event,
-        by: x.actor?.login || '',
-        at: Date.parse(x.run_started_at || x.created_at) / 1000,
-        duration: x.status === 'completed' ? secs(x.run_started_at || x.created_at, x.updated_at) : null,
-        url: x.html_url
-      }))
-    }
+async function fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx, stats, shouldStop, etagOut, startBlockCount } = {}) {
+  const checkStop = () => {
+    if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
   }
+  if (w.kind === 'bitbucket') {
+    const res = await bitbucketPipelines(w, repo, { b, sha, n, details, ctx, stats, shouldStop, startBlockCount })
+    return res.items
+  }
+  if (w.kind === 'github') {
+    checkStop()
+    const q = sha ? `head_sha=${encodeURIComponent(sha)}` : b ? `branch=${encodeURIComponent(b)}` : ''
+    const etagKey = details && !b && !sha && ctx?.via === 'git' ? `pipes:${w.path}` : null
+    const r = await forgeCall(w, via, 'GET', `/repos/${w.path}/actions/runs?per_page=${n}${q ? '&' + q : ''}`, null, repo, ctx, etagKey, etagOut)
+    if (!r || typeof r !== 'object' || !Array.isArray(r.workflow_runs) || r.workflow_runs.some((x) => !x || typeof x !== 'object' || x.id == null)) {
+      throw new GitError(`${w.host}: unexpected pipelines answer`)
+    }
+    return r.workflow_runs.map((x) => ({
+      id: x.id,
+      name: x.name || x.display_title || 'workflow',
+      title: x.display_title || x.head_commit?.message?.split('\n')[0] || '',
+      state: PIPE_STATE(x.status, x.status === 'completed' ? x.conclusion : x.status),
+      branch: x.head_branch,
+      sha: x.head_sha,
+      event: x.event,
+      by: x.actor?.login || '',
+      at: Date.parse(x.run_started_at || x.created_at) / 1000,
+      duration: x.status === 'completed' ? secs(x.run_started_at || x.created_at, x.updated_at) : null,
+      url: x.html_url
+    }))
+  }
+  checkStop()
   const p = projectPath(w.path)
   const q = sha ? `sha=${encodeURIComponent(sha)}` : b ? `ref=${encodeURIComponent(b)}` : ''
-  const list = await forgeCall(w, via, 'GET', `/projects/${p}/pipelines?per_page=${n}${q ? '&' + q : ''}`, null, repo)
+  const list = await forgeCall(w, via, 'GET', `/projects/${p}/pipelines?per_page=${n}${q ? '&' + q : ''}`, null, repo, ctx)
+  if (!Array.isArray(list) || list.some((x) => !x || typeof x !== 'object' || x.id == null)) {
+    throw new GitError(`${w.host}: unexpected pipelines answer`)
+  }
   // The list lacks who started it, the commit's message and the stages: for the Pipelines tab, fetch
   // them for the newest runs, 8 at a time. A finished run never changes and a commit's title never
   // does, so both are kept: a refresh asks only about runs still going. light: the list alone.
   const extra = new Map()
-  if (all && !light && Array.isArray(list)) {
+  if (details) {
+    checkStop()
+    const projKey = pipeProjKey(w)
+    const fetchStartActSeq = pipeActionSeqByProj.get(projKey) || 0
+    drainPendingPipeDeletes(ctx, w)
+    const startGen = cache?.gen ?? 0
+    const pendingWrites = []
+    const localTitles = new Map()
     const top = list.slice(0, 25)
-    const base = `${w.host}|${p}|`
     let i = 0
+    let abortErr = null
     const worker = async () => {
-      while (i < top.length) {
-        const x = top[i++]
-        const cached = pipeExtraCache.get(base + x.id)
-        if (cached && cached.status === x.status) {
-          extra.set(x.id, cached.e)
-          continue
+      while (i < top.length && !abortErr) {
+        if (shouldStop?.()) {
+          abortErr ||= Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+          return
         }
-        const [d, jobs, title] = await Promise.all([
-          forgeCall(w, via, 'GET', `/projects/${p}/pipelines/${x.id}`, null, repo).catch(() => null),
-          forgeCall(w, via, 'GET', `/projects/${p}/pipelines/${x.id}/jobs?per_page=100`, null, repo).catch(() => null),
-          commitTitle(w, via, p, x.sha, repo)
-        ])
+        const x = top[i++]
+        const rowState = PIPE_STATE(x.status)
+        const marker = x.updated_at ?? null
+        const pk = ctx && cache ? pipeDetailKey(ctx, w.path, x.id) : null
+        if (pk) {
+          if (isPipeRunning(rowState)) {
+            cache.delete(pk)
+          } else {
+            const cached = cache.get(pk)?.value
+            if (cached && cached.state === rowState && cached.marker === marker && cached.extra) {
+              extra.set(x.id, cached.extra)
+              continue
+            }
+            if (cached) cache.delete(pk)
+          }
+        }
+        if (shouldStop?.()) {
+          abortErr ||= Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+          return
+        }
+        const swallow = (e) => {
+          if (isPipeAbortErr(e, via)) throw e
+          return null
+        }
+        let d, jobs, titleRes
+        try {
+          ;[d, jobs, titleRes] = await Promise.all([
+            forgeCall(w, via, 'GET', `/projects/${p}/pipelines/${x.id}`, null, repo, ctx).catch(swallow),
+            forgeCall(w, via, 'GET', `/projects/${p}/pipelines/${x.id}/jobs?per_page=100`, null, repo, ctx).catch(swallow),
+            commitTitle(w, via, p, x.sha, repo, ctx, pendingWrites, localTitles)
+          ])
+        } catch (e) {
+          if (!abortErr) abortErr = e
+          return
+        }
+        const validDetail = Boolean(d && typeof d === 'object' && !Array.isArray(d) && d.id != null && typeof d.status === 'string')
+        const validJobs = Array.isArray(jobs) && jobs.every((j) => j && typeof j === 'object' && !Array.isArray(j) && typeof j.stage === 'string' && typeof j.status === 'string')
         const stages = []
-        for (const j of Array.isArray(jobs) ? jobs.slice().reverse() : []) {
+        for (const j of validJobs ? jobs.slice().reverse() : []) {
           let s = stages.find((z) => z.name === j.stage)
           if (!s) stages.push((s = { name: j.stage, states: [] }))
           s.states.push(PIPE_STATE(j.status))
         }
-        const e = { d, stages: stages.map((s) => ({ name: s.name, state: ['failed', 'running', 'pending', 'manual', 'canceled', 'skipped', 'passed'].find((k) => s.states.includes(k)) || 'passed', jobs: s.states.length })), title }
+        const trimD = validDetail
+          ? {
+              user: d.user ? { username: d.user.username, name: d.user.name } : null,
+              name: d.name ?? null,
+              tag: !!d.tag,
+              duration: d.duration ?? null,
+              finished_at: d.finished_at ?? null
+            }
+          : null
+        const title = titleRes?.title || ''
+        const e = { d: trimD, stages: stages.map((s) => ({ name: s.name, state: ['failed', 'running', 'pending', 'manual', 'canceled', 'skipped', 'passed'].find((k) => s.states.includes(k)) || 'passed', jobs: s.states.length })), title }
         extra.set(x.id, e)
-        if (d && Array.isArray(jobs) && PIPE_DONE.has(x.status)) remember(pipeExtraCache, base + x.id, { status: x.status, e }, 2000)
+        if (pk && validDetail && validJobs && titleRes?.ok && PIPE_DONE.has(x.status) && !isPipeRunning(rowState)) {
+          pendingWrites.push([pk, { state: rowState, marker, extra: e }])
+        }
       }
     }
     await Promise.all(Array.from({ length: 8 }, worker))
+    if (abortErr) throw abortErr
+    await flushPipeWrites(ctx, pendingWrites, startGen, projKey, fetchStartActSeq, startBlockCount)
   }
-  return {
-    kind: 'gitlab',
-    host: w.host,
-    branch: b,
-    web: `${w.web}/-/pipelines`,
-    items: (Array.isArray(list) ? list : []).map((x) => ({
+  return list
+    .map((x) => ({
       ...(() => {
         const e = extra.get(x.id)
         if (!e) return {}
@@ -2139,7 +2859,298 @@ async function pipelines(repo, { branch, sha, all, light } = {}) {
       at: Date.parse(x.created_at) / 1000,
       url: x.web_url,
       ...(extra.has(x.id) ? {} : { by: x.user?.username || '', duration: ['success', 'failed', 'canceled'].includes(x.status) ? secs(x.created_at, x.updated_at) : null })
-    })).map((it) => ({ ...it, by: it.by || '', duration: it.duration ?? null }))
+    }))
+    .map((it) => ({ ...it, by: it.by || '', duration: it.duration ?? null }))
+}
+
+async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq = 0, _fromWatch = false, _watch = null } = {}) {
+  if (!all || sha) {
+    const { w, via } = await pipeTarget(repo)
+    const b = all ? null : branch ? req(branch, 'branch') : (await headInfo(repo)).branch
+    const n = all ? 50 : 20
+    const details = Boolean(all && !light)
+    const ctx = details && (w.kind === 'gitlab' || w.kind === 'bitbucket') ? await ctxFor(w, null, via, repo) : null
+    const items = await fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx })
+    return { ...pipeShell(w, b), items }
+  }
+  const { w, via, ctx } = await pipeTargetAndCtx(repo, true, !light)
+  const repoLocator = toLocator(repo)
+  const watchKey = `${execKey()}|${repo}`
+  recordPipeRepo(w.host, repoLocator, ctx?.who || null)
+  if (ctx?.exec && ctx?.host && ctx?.who) recordLoginExec(ctx)
+  const base = pipeShell(w, null)
+  const wrapAnswer = (rows, { at, failed, fromCache }) => ({
+    ...base,
+    items: rows,
+    cache: { at, interval: pipeIntervalFor(w.kind, rows, watchKey), failed: Boolean(failed), fromCache: Boolean(fromCache) },
+    holds: pipeHoldsFor(w.host)
+  })
+  if (!ctx || cacheOff() || !cache) {
+    const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: !light, ctx })
+    const tNow = now()
+    const runCnt = rows.filter((r) => isPipeRunning(r?.state)).length
+    syncPipeWatchState(watchKey, { exec: execKey(), kind: w.kind, host: serviceHost(w.host), projectPath: w.path, cacheKey: null, who: ctx?.who || null, hasRunning: runCnt > 0, at: tNow })
+    return wrapAnswer(rows, { at: tNow, failed: false, fromCache: false })
+  }
+  const key = cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path })
+  const noteMeta = (rows, at, perCycle) => {
+    const runCnt = Array.isArray(rows) ? rows.filter((r) => isPipeRunning(r?.state)).length : 0
+    syncPipeWatchState(watchKey, { exec: ctx.exec, kind: w.kind, host: serviceHost(w.host), projectPath: w.path, cacheKey: key, who: ctx.who, hasRunning: runCnt > 0, at, perCycle })
+  }
+  const syncAcceptedFromCache = (perCycleSeq, perCycleVal) => {
+    if (stopped || !cache) return
+    const cur = cache.get(key)
+    if (cur && cur.value?.full === true && Array.isArray(cur.value.rows)) {
+      const pc = perCycleSeq && perCycleSeq === latestPipeFetchSeq.get(key) ? perCycleVal : 0
+      noteMeta(cur.value.rows, cur.at, pc)
+    }
+  }
+  const prefix = loginPrefix(ctx)
+  if (hostBlocked(ctx)) {
+    cache.delete(key)
+    clearPipeRunningForCacheKey(key)
+    if (!fresh || _fromWatch) {
+      const blk = getBlockedInfo(ctx)
+      throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+    }
+  }
+  const heldUntil = budget.holdUntil(ctx.host, 'host')
+  if (heldUntil > now()) {
+    if (_fromWatch) throw new HoldError(ctx.host, heldUntil, 'host')
+    const entry = cache.get(key)
+    const valid = entry !== null && Array.isArray(entry.value?.rows) && (light || entry.value?.full === true)
+    if (valid) {
+      noteMeta(entry.value.rows, entry.at, 0)
+      return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true })
+    }
+    throw new HoldError(ctx.host, heldUntil, 'host')
+  }
+  if (light) {
+    if (!fresh) {
+      const entry = cache.get(key)
+      if (entry !== null && Array.isArray(entry.value?.rows)) {
+        noteMeta(entry.value.rows, entry.at, 0)
+        return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true })
+      }
+    }
+    const startBlockCount = loginBlockCounter(ctx)
+    try {
+      const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: false, ctx, startBlockCount })
+      if (hostBlocked(ctx) || loginBlockCounter(ctx) !== startBlockCount) {
+        const blk = getBlockedInfo(ctx)
+        throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+      }
+      if (ctx.via === 'cli' && !(await cliIdentityStillMatches(ctx))) {
+        throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
+      }
+      return wrapAnswer(rows, { at: now(), failed: false, fromCache: false })
+    } catch (e) {
+      normalizePipeCliErr(via, e)
+      if (e?.status === 401 || (e?.status === 403 && !isLimitError(e))) {
+        e.pipeCacheKey = key
+        pipeOnError(key, repoLocator, ctx)(key, e)
+      }
+      throw e
+    }
+  }
+  const existing = cache.get(key)
+  if (existing && existing.value?.full !== true) cache.delete(key)
+  if (fresh && _afterActionSeq > 0) {
+    let cur
+    while ((cur = forcedPipesInFlight.get(key)) && cur.seq < _afterActionSeq) {
+      await cur.promise.catch(() => {})
+    }
+  }
+  const isUserCall = !_fromWatch && !budget.isBackground()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const hadCached = cache.get(key) !== null
+    const watchJoinsInFlight = Boolean(_fromWatch && cache.inFlight(key))
+    const useForce = Boolean(fresh && !watchJoinsInFlight)
+    const joinedActive = watchJoinsInFlight ? activePipeJob.get(key) || forcedPipesInFlight.get(key) || null : null
+    const startBlockCount = loginBlockCounter(ctx)
+    let fetchErr = null
+    let myFetchSeq = 0
+    let myJob = null
+    let myEtagOut = null
+    let myRowsJson = null
+    let forcedEntry = null
+    let sharedForced = null
+    if (useForce) {
+      sharedForced = forcedPipesInFlight.get(key) || null
+      if (!sharedForced) {
+        forcedEntry = { seq: ++forceFetchSeq, promise: null, err: null, fromBackground: !isUserCall, hasUserCaller: isUserCall }
+        forcedPipesInFlight.set(key, forcedEntry)
+        sharedForced = forcedEntry
+      } else if (isUserCall) {
+        sharedForced.hasUserCaller = true
+      }
+    }
+    const shouldStop =
+      _fromWatch && _watch
+        ? () => {
+            if (stopped) return true
+            if (sharedForced?.hasUserCaller) return false
+            if (!ownsWatch(_watch)) return true
+            pruneWatchSurfaces(_watch)
+            return _watch.surfaces.size === 0
+          }
+        : null
+    const commitPendingEtag = () => {
+      const pend = myEtagOut?.pending
+      if (!pend || pend.committed || stopped || !cache) return
+      if (!myFetchSeq || myFetchSeq !== latestPipeFetchSeq.get(key)) return
+      if (myJob?.err) return
+      if (hostBlocked(ctx) || loginBlockCounter(ctx) !== pend.startBlockCount) return
+      if (cache.gen !== pend.gen) return
+      const cur = cache.get(key)
+      if (!cur || cur.failed || cur.value?.full !== true) return
+      if (myRowsJson !== null && JSON.stringify(cur.value.rows) !== myRowsJson) return
+      pend.committed = true
+      cache.set(pend.ek, pend.value, { at: now(), gen: pend.gen })
+    }
+    const shouldRetryUserFromBg = (err) =>
+      attempt === 0 &&
+      fresh &&
+      isUserCall &&
+      sharedForced &&
+      sharedForced !== forcedEntry &&
+      sharedForced.fromBackground &&
+      (err instanceof BudgetError ||
+        err?.watchCancelled ||
+        (err instanceof HoldError && budget.holdUntil(ctx.host, 'host') <= now()))
+    const runFetch = async () => {
+      const stats = { reqs: 0 }
+      const fetchStartBlockCount = loginBlockCounter(ctx)
+      myFetchSeq = ++pipeFetchSeq
+      latestPipeFetchSeq.set(key, myFetchSeq)
+      myJob = { seq: myFetchSeq, err: null, perCycle: 0 }
+      myEtagOut = { pending: null }
+      myRowsJson = null
+      activePipeJob.set(key, myJob)
+      try {
+        const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: true, ctx, stats, shouldStop, etagOut: myEtagOut, startBlockCount: fetchStartBlockCount })
+        if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+        if (hostBlocked(ctx) || loginBlockCounter(ctx) !== fetchStartBlockCount) {
+          const blk = getBlockedInfo(ctx)
+          throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+        }
+        if (ctx.via === 'cli' && !(await cliIdentityStillMatches(ctx))) {
+          throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
+        }
+        if (hostBlocked(ctx) || loginBlockCounter(ctx) !== fetchStartBlockCount) {
+          const blk = getBlockedInfo(ctx)
+          throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+        }
+        const runCnt = rows.filter((r) => isPipeRunning(r?.state)).length
+        myJob.perCycle = w.kind === 'bitbucket' ? (hadCached && stats.reqs > 0 ? stats.reqs : Math.max(1, 1 + runCnt)) : 0
+        myRowsJson = JSON.stringify(rows)
+        return { rows, full: true }
+      } catch (e) {
+        normalizePipeCliErr(via, e)
+        fetchErr = e
+        myJob.err = e
+        if (sharedForced) sharedForced.err = e
+        if (e?.watchCancelled) {
+          if (myFetchSeq === latestPipeFetchSeq.get(key)) {
+            const prev = cache.get(key)
+            if (prev && !prev.failed) cache.set(key, prev.value, { at: prev.at, failed: false })
+          }
+          throw e
+        }
+        if (e?.status === 401) {
+          e.pipeCacheKey = key
+          if (!hostBlocked(ctx)) blockHost(ctx, e.message)
+          clearPipeRunningForCacheKey(key)
+          notifyPipeBlocked(ctx, repoLocator)
+        } else if (e?.status === 403 && !isLimitError(e)) {
+          e.pipeCacheKey = key
+        }
+        if (isLimitError(e) && e?.status === 403) {
+          throw Object.assign(new GitError(e.message), { resetAt: e.resetAt, isLimit: true, httpStatus: 403 })
+        }
+        throw e
+      } finally {
+        if (activePipeJob.get(key) === myJob) activePipeJob.delete(key)
+      }
+    }
+    const wrappedFetch = hadCached && !useForce ? () => budget.background(runFetch) : runFetch
+    const onAccepted = (rows) => {
+      commitPendingEtag()
+      const cur = cache?.get(key)
+      noteMeta(rows, cur?.at ?? now(), myFetchSeq && myFetchSeq === latestPipeFetchSeq.get(key) ? myJob?.perCycle || 0 : 0)
+    }
+    const readP = cache.read(key, wrappedFetch, {
+      maxAge: PIPE_MAX_AGE,
+      force: useForce,
+      onChange: hadCached ? pipeOnChange(key, repoLocator, w.host, onAccepted) : undefined,
+      onError: pipeOnError(key, repoLocator, ctx)
+    })
+    if (forcedEntry) forcedEntry.promise = readP.catch(() => {})
+    try {
+      const res = await readP
+      if (watchJoinsInFlight) {
+        if (res.refresh) await trackPipeRefresh(res.refresh)
+        const joinedErr = joinedActive?.err || null
+        if (
+          joinedErr &&
+          (joinedErr instanceof BudgetError ||
+            joinedErr instanceof HoldError ||
+            joinedErr?.status === 401 ||
+            (joinedErr?.status === 403 && !isLimitError(joinedErr)) ||
+            joinedErr?.cliAccountSwitched ||
+            joinedErr?.watchCancelled)
+        ) {
+          throw joinedErr
+        }
+        if (hostBlocked(ctx) || loginBlockCounter(ctx) !== startBlockCount) {
+          const blk = getBlockedInfo(ctx)
+          throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+        }
+        syncAcceptedFromCache(0, 0)
+        const cur = cache.get(key)
+        if (cur && cur.value?.full === true && Array.isArray(cur.value.rows)) {
+          return wrapAnswer(cur.value.rows, { at: cur.at, failed: cur.failed, fromCache: false })
+        }
+        return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache })
+      }
+      if (res.refresh) {
+        const refreshP = Promise.resolve(res.refresh).finally(() => {
+          commitPendingEtag()
+          syncAcceptedFromCache(myFetchSeq, myJob?.perCycle || 0)
+        })
+        trackPipeRefresh(refreshP)
+      }
+      const effErr = fetchErr || sharedForced?.err || null
+      if (effErr?.cliAccountSwitched) throw effErr
+      if (hostBlocked(ctx) || loginBlockCounter(ctx) !== startBlockCount) {
+        const blk = getBlockedInfo(ctx)
+        throw Object.assign(new GitError(blk?.message || `Sign-in error for ${w.host} (HTTP 401)`), { status: 401, pipeCacheKey: key })
+      }
+      if (ctx.via === 'cli' && useForce && !(await cliIdentityStillMatches(ctx))) {
+        throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
+      }
+      if (shouldRetryUserFromBg(sharedForced?.err)) {
+        if (forcedPipesInFlight.get(key) === sharedForced) forcedPipesInFlight.delete(key)
+        continue
+      }
+      if (_fromWatch && (effErr instanceof BudgetError || effErr instanceof HoldError || effErr?.watchCancelled)) throw effErr
+      if (!res.refresh) {
+        commitPendingEtag()
+        syncAcceptedFromCache(myFetchSeq, myJob?.perCycle || 0)
+      } else {
+        noteMeta(res.value.rows, res.at, 0)
+      }
+      return wrapAnswer(res.value.rows, { at: res.at, failed: res.failed, fromCache: res.fromCache })
+    } catch (e) {
+      if (shouldRetryUserFromBg(e || sharedForced?.err)) {
+        if (forcedPipesInFlight.get(key) === sharedForced) forcedPipesInFlight.delete(key)
+        continue
+      }
+      if (fetchErr && isLimitError(fetchErr) && e?.httpStatus === 403) throw fetchErr
+      throw e
+    } finally {
+      if (forcedEntry && forcedPipesInFlight.get(key) === forcedEntry) forcedPipesInFlight.delete(key)
+    }
   }
 }
 
@@ -2207,6 +3218,7 @@ async function pipelineAct(repo, { id, action, job }) {
   if (!route || (action === 'retryJob' ? !jid : !pid)) throw new GitError('unknown pipeline action')
   await forgeCall(w, via, 'POST', route, gh ? {} : null, repo)
   shortMemo.clear()
+  schedulePipesRefresh(repo, w, via, pid)
   return { ok: true }
 }
 
@@ -3348,39 +4360,135 @@ function bbPipeState(x) {
 }
 const BB_TRIGGER = { PUSH: 'push', MANUAL: 'web', SCHEDULE: 'schedule' }
 const bbPipeUrl = (w, n) => `${w.web}/pipelines/results/${n}`
-const bbCommitTitles = new Map()
-function bbCommitTitle(w, sha, repo) {
-  if (!sha) return Promise.resolve('')
-  const key = `${w.host}|${w.path}|${sha}`
-  if (bbCommitTitles.has(key)) return bbCommitTitles.get(key)
-  const pr = forgeApi(w, 'GET', `/repositories/${w.path}/commit/${sha}`, { cwd: repo }).then(
-    (c) => String(c?.message || c?.summary?.raw || '').split('\n')[0],
-    () => (bbCommitTitles.delete(key), '') // a failure is not remembered
-  )
-  remember(bbCommitTitles, key, pr, 3000)
+function bbCommitTitle(w, sha, repo, ctx, pendingWrites, stats, localTitles = null) {
+  if (!sha) return Promise.resolve({ ok: true, title: '' })
+  const ck = ctx?.who && cache ? commitTitleKey(ctx, w.path, sha) : null
+  if (ck) {
+    const hit = cache.get(ck)
+    if (hit !== null && typeof hit.value === 'string') return Promise.resolve({ ok: true, title: hit.value })
+  }
+  const sharedMap = ctx?.who ? commitTitleInFlight : localTitles
+  const dedupeKey = ctx?.who ? ck || `${ctx.exec}|${ctx.host}|${ctx.who}|${w.path}|${sha}` : sha
+  if (sharedMap?.has(dedupeKey)) return sharedMap.get(dedupeKey)
+  if (stats) stats.reqs++
+  const pr = forgeApi(w, 'GET', `/repositories/${w.path}/commit/${sha}`, { cwd: repo, ctx })
+    .then(
+      (c) => {
+        if (!c || typeof c !== 'object' || Array.isArray(c) || (typeof c.message !== 'string' && typeof c.summary?.raw !== 'string')) {
+          return { ok: false, title: '' }
+        }
+        const title = String(c.message ?? c.summary?.raw ?? '').split('\n')[0]
+        if (ck && pendingWrites) pendingWrites.push([ck, title])
+        return { ok: true, title }
+      },
+      (e) => {
+        if (isPipeAbortErr(e, 'git')) throw e
+        return { ok: false, title: '' } // a failure is not remembered
+      }
+    )
+    .finally(() => {
+      if (sharedMap === commitTitleInFlight && commitTitleInFlight.get(dedupeKey) === pr) commitTitleInFlight.delete(dedupeKey)
+    })
+  if (sharedMap) sharedMap.set(dedupeKey, pr)
   return pr
 }
-const bbStepsCache = new Map() // finished pipelines' steps (they never change)
-async function bbPipelineSteps(w, repo, uuid) {
-  const key = `${w.host}|${w.path}|${uuid}`
-  if (bbStepsCache.has(key)) return bbStepsCache.get(key)
-  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}/steps/?pagelen=100`, { cwd: repo })
-  return Array.isArray(r?.values) ? r.values : []
+function isValidBbSteps(steps) {
+  return (
+    Array.isArray(steps) &&
+    steps.every(
+      (s) =>
+        s &&
+        typeof s === 'object' &&
+        !Array.isArray(s) &&
+        typeof s.uuid === 'string' &&
+        s.uuid.length > 0 &&
+        s.state &&
+        typeof s.state === 'object' &&
+        !Array.isArray(s.state) &&
+        typeof s.state.name === 'string' &&
+        s.state.name.length > 0
+    )
+  )
+}
+async function bbPipelineSteps(w, repo, uuid, ctx, stats) {
+  if (stats) stats.reqs++
+  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}/steps/?pagelen=100`, { cwd: repo, ctx })
+  if (!r || typeof r !== 'object' || !isValidBbSteps(r.values)) {
+    throw new GitError(`${w.host}: unexpected pipeline steps answer`)
+  }
+  return r.values
 }
 
 /** The Pipelines tab on Bitbucket: recent pipelines (all branches, one branch, or one commit). */
-async function bitbucketPipelines(w, repo, { b, sha, n, details }) {
+async function bitbucketPipelines(w, repo, { b, sha, n, details, ctx, stats, shouldStop, startBlockCount }) {
+  if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
   const q = ['sort=-created_on', `pagelen=${Math.min(100, n)}`, sha ? `target.commit.hash=${encodeURIComponent(sha)}` : b ? `target.branch=${encodeURIComponent(b)}` : ''].filter(Boolean).join('&')
-  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/?${q}`, { cwd: repo })
-  const list = Array.isArray(r?.values) ? r.values : []
+  if (stats) stats.reqs++
+  const r = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/?${q}`, { cwd: repo, ctx })
+  if (!r || typeof r !== 'object' || !Array.isArray(r.values) || r.values.some((x) => !x || typeof x !== 'object' || !x.uuid)) {
+    throw new GitError(`${w.host}: unexpected pipelines answer`)
+  }
+  const list = r.values
   // the steps (the dots) and the commit's message, for the newest runs: a finished run never changes
   const extra = new Map()
-  if (details)
+  if (details) {
+    if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+    const projKey = pipeProjKey(w)
+    const fetchStartActSeq = pipeActionSeqByProj.get(projKey) || 0
+    drainPendingPipeDeletes(ctx, w)
+    const startGen = cache?.gen ?? 0
+    const pendingWrites = []
+    const localTitles = new Map()
+    let abortErr = null
     await pool(list.slice(0, 25), 6, async (x) => {
-      const [steps, title] = await Promise.all([bbPipelineSteps(w, repo, x.uuid).catch(() => null), bbCommitTitle(w, x.target?.commit?.hash, repo)])
-      if (steps && x.state?.name === 'COMPLETED') remember(bbStepsCache, `${w.host}|${w.path}|${x.uuid}`, steps, 2000)
-      extra.set(x.uuid, { steps, title })
+      if (abortErr) return
+      if (shouldStop?.()) {
+        abortErr ||= Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+        return
+      }
+      const rowState = bbPipeState(x.state)
+      const isCompleted = x.state?.name === 'COMPLETED'
+      const marker = x.completed_on ?? null
+      const pk = ctx && cache ? pipeDetailKey(ctx, w.path, x.uuid) : null
+      if (pk) {
+        if (!isCompleted || isPipeRunning(rowState)) {
+          cache.delete(pk)
+        } else {
+          const cached = cache.get(pk)?.value
+          if (cached && cached.state === rowState && cached.marker === marker && cached.extra && isValidBbSteps(cached.extra.steps)) {
+            extra.set(x.uuid, cached.extra)
+            return
+          }
+          if (cached) cache.delete(pk)
+        }
+      }
+      if (shouldStop?.()) {
+        abortErr ||= Object.assign(new Error('watch cancelled'), { watchCancelled: true })
+        return
+      }
+      const swallow = (e) => {
+        if (isPipeAbortErr(e, 'git')) throw e
+        return null
+      }
+      let steps, titleRes
+      try {
+        ;[steps, titleRes] = await Promise.all([
+          bbPipelineSteps(w, repo, x.uuid, ctx, stats).catch(swallow),
+          bbCommitTitle(w, x.target?.commit?.hash, repo, ctx, pendingWrites, stats, localTitles)
+        ])
+      } catch (e) {
+        if (!abortErr) abortErr = e
+        return
+      }
+      const e = { steps, title: titleRes?.title || '' }
+      extra.set(x.uuid, e)
+      if (pk && isValidBbSteps(steps) && titleRes?.ok && isCompleted && !isPipeRunning(rowState)) {
+        pendingWrites.push([pk, { state: rowState, marker, extra: e }])
+      }
     })
+    if (abortErr) throw abortErr
+    await flushPipeWrites(ctx, pendingWrites, startGen, projKey, fetchStartActSeq, startBlockCount)
+  }
   return {
     kind: 'bitbucket',
     host: w.host,
@@ -3419,7 +4527,15 @@ async function bitbucketPipelines(w, repo, { b, sha, n, details }) {
 /** The steps of one pipeline (Bitbucket's jobs), in order. */
 async function bitbucketSteps(w, repo, id) {
   const uuid = bbPipeId(id)
-  const [x, steps] = await Promise.all([forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}`, { cwd: repo }), bbPipelineSteps(w, repo, uuid)])
+  const ctx = await ctxFor(w, null, 'git', repo)
+  const x = await forgeApi(w, 'GET', `/repositories/${w.path}/pipelines/${encodeURIComponent(uuid)}`, { cwd: repo, ctx })
+  const rowState = bbPipeState(x?.state)
+  const marker = x?.completed_on ?? null
+  const pk = ctx && cache && x?.state?.name === 'COMPLETED' && !isPipeRunning(rowState) ? pipeDetailKey(ctx, w.path, uuid) : null
+  const cached = pk ? cache.get(pk)?.value : null
+  const validCached = cached && cached.state === rowState && cached.marker === marker && isValidBbSteps(cached.extra?.steps)
+  if (pk && cached && !validCached) cache.delete(pk)
+  const steps = validCached ? cached.extra.steps : await bbPipelineSteps(w, repo, uuid, ctx)
   return steps.map((st) => ({
     id: `${uuid}~${st.uuid}`,
     name: st.name || 'Step',
@@ -3456,6 +4572,7 @@ async function bitbucketPipelineAct(w, repo, id, action) {
   if (action === 'cancel') {
     await forgeApi(w, 'POST', `${P}${encodeURIComponent(uuid)}/stopPipeline`, { cwd: repo })
     shortMemo.clear()
+    schedulePipesRefresh(repo, w, 'git', uuid)
     return { ok: true }
   }
   if (action === 'retryJob' || action === 'retryFailed') throw new GitError('Bitbucket runs a pipeline again as a whole: use Retry all')
@@ -3475,6 +4592,7 @@ async function bitbucketPipelineAct(w, repo, id, action) {
   if (target.type === 'pipeline_ref_target' && !target.ref_name) throw new GitError('Bitbucket did not say which branch this pipeline ran on')
   const r = await forgeApi(w, 'POST', P, { cwd: repo, body: { target } })
   shortMemo.clear()
+  schedulePipesRefresh(repo, w, 'git', uuid)
   return { ok: true, id: r?.uuid || null }
 }
 
@@ -6065,27 +7183,130 @@ async function cliIdentityStillMatches(ctx) {
   return currentWho === ctx.who
 }
 
+const knownLoginExecs = new Map() // host|who -> Set<exec>
+const blockedHostLogins = new Map() // host|who -> { epoch, blockCount, notifGen, at, message }
+const loginBlockCount = new Map() // host|who -> monotonic count incremented on every blockHost
+let blockNotifGen = 0
+
+function hostLoginKey(ctx) {
+  if (!ctx?.host || !ctx?.who) return null
+  return `${serviceHost(ctx.host)}|${ctx.who}`
+}
+
+function loginBlockCounter(ctx) {
+  const lk = hostLoginKey(ctx)
+  return lk ? loginBlockCount.get(lk) || 0 : 0
+}
+
+function getBlockedInfo(ctx) {
+  const lk = hostLoginKey(ctx)
+  if (!lk) return null
+  return blockedHostLogins.get(lk) || (ctx?.exec ? blockedLogins.get(loginPrefix(ctx)) : null) || null
+}
+
+function loginExecsKey(host, who) {
+  return cacheKey({ exec: '_meta', host, who, kind: 'execs', id: '' })
+}
+
+function recordLoginExec(ctx) {
+  if (!ctx?.exec || !ctx?.host || !ctx?.who) return
+  const lk = `${serviceHost(ctx.host)}|${ctx.who}`
+  let set = knownLoginExecs.get(lk)
+  if (!set) {
+    set = new Set()
+    knownLoginExecs.set(lk, set)
+  }
+  if (set.has(ctx.exec)) return
+  set.add(ctx.exec)
+  if (!cacheOff() && cache && !stopped && !hostBlocked(ctx)) {
+    const mk = loginExecsKey(serviceHost(ctx.host), ctx.who)
+    const prev = cache.get(mk)?.value
+    const list = Array.isArray(prev) ? new Set(prev) : new Set()
+    if (!list.has(ctx.exec)) {
+      list.add(ctx.exec)
+      cache.set(mk, [...list], { at: now() })
+    }
+  }
+}
+
 function blockHost(ctx, reason) {
   if (!ctx?.exec || !ctx?.host || !ctx?.who) return
-  const prefix = loginPrefix(ctx)
-  blockedLogins.set(prefix, { epoch: ++blockEpoch, at: now(), message: reason || `Sign-in error for ${ctx.host} (HTTP 401)` })
-  cache?.deletePrefix(prefix)
-  for (const k of listDeniedErrors.keys()) if (k.startsWith(prefix)) listDeniedErrors.delete(k)
-  for (const k of listColdErrors.keys()) if (k.startsWith(prefix)) listColdErrors.delete(k)
-  for (const k of listAttemptStartedAt.keys()) if (k.startsWith(prefix)) listAttemptStartedAt.delete(k)
+  const sh = serviceHost(ctx.host)
+  const lk = `${sh}|${ctx.who}`
+  const prevBlk = blockedHostLogins.get(lk) || blockedLogins.get(loginPrefix(ctx))
+  const notifGen = prevBlk ? prevBlk.notifGen : ++blockNotifGen
+  const msg = reason || `Sign-in error for ${ctx.host} (HTTP 401)`
+  const nextCount = (loginBlockCount.get(lk) || 0) + 1
+  loginBlockCount.set(lk, nextCount)
+  const blk = { epoch: ++blockEpoch, blockCount: nextCount, notifGen, at: now(), message: msg }
+  blockedHostLogins.set(lk, blk)
+
+  const seenExecs = new Set([ctx.exec])
+  const execs = new Set([ctx.exec, 'local'])
+  const memExecs = knownLoginExecs.get(lk)
+  if (memExecs)
+    for (const ex of memExecs) {
+      seenExecs.add(ex)
+      execs.add(ex)
+    }
+  knownLoginExecs.delete(lk)
+  if (cache) {
+    const mk = loginExecsKey(sh, ctx.who)
+    const stored = cache.get(mk)?.value
+    if (Array.isArray(stored))
+      for (const ex of stored)
+        if (typeof ex === 'string' && ex) {
+          seenExecs.add(ex)
+          execs.add(ex)
+        }
+    cache.delete(mk)
+  }
+  const suffix = `|${sh}`
+  for (const k of viaHints.keys()) if (k.endsWith(suffix)) execs.add(k.slice(0, -suffix.length))
+  for (const k of lastRepoByHost.keys()) if (k.endsWith(suffix)) execs.add(k.slice(0, -suffix.length))
+  for (const rec of pipeRecentRepos.values()) if (rec.host === sh) execs.add(rec.exec)
+  for (const watch of pipeWatches.values()) if (watch.host === sh) execs.add(watch.exec)
+
+  for (const ex of execs) {
+    const p = loginPrefix({ exec: ex, host: sh, who: ctx.who })
+    blockedLogins.set(p, blk)
+    cache?.deletePrefix(p)
+    for (const k of listDeniedErrors.keys()) if (k.startsWith(p)) listDeniedErrors.delete(k)
+    for (const k of listColdErrors.keys()) if (k.startsWith(p)) listColdErrors.delete(k)
+    for (const k of listAttemptStartedAt.keys()) if (k.startsWith(p)) listAttemptStartedAt.delete(k)
+    if (ex !== ctx.exec && seenExecs.has(ex)) {
+      inboxChanged({ exec: ex, host: sh, who: ctx.who }, { forcePaint: true })
+    }
+  }
   inboxChanged(ctx, { forcePaint: true })
+  pipesBlockedChanged(ctx, notifGen)
 }
 
 function hostBlocked(ctx) {
   if (!ctx?.exec || !ctx?.host || !ctx?.who) return false
+  const lk = hostLoginKey(ctx)
+  const blk = lk ? blockedHostLogins.get(lk) : null
+  if (blk) {
+    const p = loginPrefix(ctx)
+    if (!blockedLogins.has(p)) blockedLogins.set(p, blk)
+    return true
+  }
   return blockedLogins.has(loginPrefix(ctx))
 }
 
 function clearBlock(ctx, reqEpoch) {
   if (!ctx?.exec || !ctx?.host || !ctx?.who) return
-  const prefix = loginPrefix(ctx)
-  const blk = blockedLogins.get(prefix)
-  if (blk !== undefined && reqEpoch >= blk.epoch) blockedLogins.delete(prefix)
+  const sh = serviceHost(ctx.host)
+  const lk = `${sh}|${ctx.who}`
+  const blk = blockedHostLogins.get(lk) || blockedLogins.get(loginPrefix(ctx))
+  if (blk !== undefined && reqEpoch >= blk.epoch) {
+    blockedHostLogins.delete(lk)
+    const tail = ',' + JSON.stringify([sh, ctx.who]).slice(1, -1) + ','
+    for (const k of [...blockedLogins.keys()]) {
+      if (k.endsWith(tail)) blockedLogins.delete(k)
+    }
+    blockedLogins.delete(loginPrefix(ctx))
+  }
 }
 
 const listDeniedErrors = new Map() // cacheKey -> { at, message, status }
@@ -6114,7 +7335,7 @@ function inboxInterval(ctx) {
       const planned = budget.plan({
         who: bk,
         hourly: BITBUCKET_HOURLY,
-        demands: [{ id: 'inbox', base, perCycle }]
+        demands: [{ id: 'inbox', base, perCycle }, ...bbWatchDemands(bk)]
       })
       if (planned.inbox) return planned.inbox
     }
@@ -6214,14 +7435,24 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
     listDeniedErrors.delete(key)
   }
   const hadCached = cache.get(key) !== null
+  const readStartBlockCount = loginBlockCounter(ctx)
   let fetchErr = null
   const runFetch = async () => {
     const attemptStart = now()
+    const fetchStartBlockCount = loginBlockCounter(ctx)
     listAttemptStartedAt.set(key, attemptStart)
     try {
       const val = await fetch()
+      if (hostBlocked(ctx) || loginBlockCounter(ctx) !== fetchStartBlockCount) {
+        const blk = getBlockedInfo(ctx)
+        throw Object.assign(new GitError(blk?.message || `Sign-in error for ${ctx.host} (HTTP 401)`), { status: 401, blockMoved: true })
+      }
       if (ctx.via === 'cli' && !(await cliIdentityStillMatches(ctx))) {
         throw Object.assign(new GitError(`command-line account changed for ${ctx.host}`), { cliAccountSwitched: true })
+      }
+      if (hostBlocked(ctx) || loginBlockCounter(ctx) !== fetchStartBlockCount) {
+        const blk = getBlockedInfo(ctx)
+        throw Object.assign(new GitError(blk?.message || `Sign-in error for ${ctx.host} (HTTP 401)`), { status: 401, blockMoved: true })
       }
       listDeniedErrors.delete(key)
       listColdErrors.delete(key)
@@ -6250,7 +7481,7 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
   }
   const onError = (k, err) => {
     if (err?.status === 401) {
-      blockHost(ctx, err.message)
+      if (!err?.blockMoved) blockHost(ctx, err.message)
     } else if (err?.status === 403 && !isLimitError(err)) {
       cache?.delete(k)
       listColdErrors.delete(k)
@@ -6292,6 +7523,10 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
   try {
     const res = await readP
     if (fetchErr?.cliAccountSwitched) throw fetchErr
+    if (hostBlocked(ctx) || loginBlockCounter(ctx) !== readStartBlockCount) {
+      const blk = getBlockedInfo(ctx)
+      throw Object.assign(new GitError(blk?.message || `Sign-in error for ${ctx.host} (HTTP 401)`), { status: 401, blockMoved: true })
+    }
     if (fetchErr && res.fromCache) return { ...res, key, error: fetchErr }
     return { ...res, key }
   } catch (e) {
@@ -6306,8 +7541,13 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
 }
 
 function isHostPossiblyBlocked(exec, host) {
+  const sh = serviceHost(host)
+  if (blockedHostLogins.size) {
+    const pfx = `${sh}|`
+    for (const k of blockedHostLogins.keys()) if (k.startsWith(pfx)) return true
+  }
   if (!blockedLogins.size) return false
-  const head = JSON.stringify([exec, host]).slice(0, -1) + ','
+  const head = JSON.stringify([exec, sh]).slice(0, -1) + ','
   for (const k of blockedLogins.keys()) if (k.startsWith(head)) return true
   return false
 }
@@ -6393,7 +7633,30 @@ export const _test = Object.freeze({
   forgeApi,
   forgeCli,
   reviewsListSettled,
-  tick: () => tickReviews()
+  pipesSettled: () => Promise.allSettled([...pipeRefreshes]),
+  get activeTimerCount() {
+    return activeTimers.size
+  },
+  get pipeWatchAttempts() {
+    return pipeWatchAttempts
+  },
+  pipeWatchState(repo) {
+    for (const w of pipeWatches.values()) {
+      if (w.repo === repo || w.locator === repo) {
+        return {
+          hasRunning: w.hasRunning,
+          nextAt: w.nextAt,
+          wakeAt: w.wakeAt ?? w.nextAt,
+          surfaces: w.surfaces.size,
+          timerArmed: Boolean(w.timer),
+          inFlight: w.inFlight
+        }
+      }
+    }
+    return null
+  },
+  tick: () => tickReviews(),
+  tickWatch: () => tickPipeWatches()
 })
 
 export default function activate(orca) {
@@ -6474,7 +7737,11 @@ export default function activate(orca) {
   viaHints.clear()
   viaRefreshInFlight.clear()
   blockedLogins.clear()
+  blockedHostLogins.clear()
+  loginBlockCount.clear()
   blockEpoch = 0
+  blockNotifGen = 0
+  knownLoginExecs.clear()
   listDeniedErrors.clear()
   listColdErrors.clear()
   coldRefreshInFlight.clear()
@@ -6488,11 +7755,30 @@ export default function activate(orca) {
   bbLastPerCycle.clear()
   ghLogin.clear()
   bbMe.clear()
-  const onHoldChange = () => {
+  pipeRecentRepos.clear()
+  pipeHeldHosts.clear()
+  notifiedBlockedPipes.clear()
+  forcedPipesInFlight.clear()
+  activePipeJob.clear()
+  latestPipeFetchSeq.clear()
+  pipeFetchSeq = 0
+  pipeRefreshes.clear()
+  pipeChangeCallbacks.clear()
+  pipeErrorCallbacks.clear()
+  pipeActionSeqByProj.clear()
+  pipePendingDeletes.clear()
+  pipeActionSeq = 0
+  commitTitleInFlight.clear()
+  for (const w of pipeWatches.values()) stopWatchTimer(w)
+  pipeWatches.clear()
+  pipeRepoMeta.clear()
+  pipeWatchAttempts = 0
+  const onHoldChange = (host) => {
     if (stopped) return
     const cur = execKey()
     if (cur !== 'local') inboxChanged({ exec: cur })
     inboxChanged({ exec: 'local' })
+    pipesHoldChanged(host)
   }
   budget = createBudget({ now, storageGet, storageSet, log: (m) => orca.log(m), onHoldChange })
   const openCacheP = openCache({ dir: cacheDir(), log: (m) => orca.log(m), now }).then((c) => {
@@ -7185,6 +8471,7 @@ Click to open Git Control`
   })
   orca.panels.handle('shell.open', async ({ url } = {}) => ({ opened: await openInBrowser(String(url || '')) }))
   orca.panels.handle('tab.open', async ({ repo } = {}) => openGraphTab(req(repo, 'repo')))
+  orca.panels.handle('pipelines.watch', (a = {}) => pipelinesWatch(a.repo, a))
 
   // Repos overview: every local repository at once (Orca's workspaces, plus the sub-folders of the
   // folders in the "Scan folders" setting), each with its branch, ahead/behind and changes.
