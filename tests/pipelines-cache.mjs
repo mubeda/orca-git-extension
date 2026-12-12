@@ -4669,6 +4669,130 @@ await check('X3 watch reports known false after restart with cache off or no ide
   }
 })
 
+// T2: cacheOnly pipelines read and cold pipelines.watch pings never start auth status processes
+await check('T2 cacheOnly and cold watch resolve locally only and start no auth status', async () => {
+  let t = T0
+  const srv = createPipesServer('github', { count: 2, runningCount: 0 })
+  await srv.listen()
+  const { apiBase } = providerEnv('github', srv)
+  // Enterprise hostname with no github/gitlab/bitbucket substring and NO gitcontrol.provider
+  const entRepo = makeRepo('t2-ent', 'https://code.corp.example/o/r.git')
+  // Recognised gitlab hostname with NO stored via hint and NO git login
+  const glRepo = makeRepo('t2-gl', 'https://gitlab.corp.example/o/r.git')
+  writeCreds()
+  const cliLog = path.join(W, 't2-cli.log')
+  fs.writeFileSync(cliLog, '')
+  const cliEvents = () =>
+    fs
+      .readFileSync(cliLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e && e.event === 'start' && Array.isArray(e.args))
+  const authStatusStarts = () => cliEvents().filter((e) => e.args[0] === 'auth' && e.args[1] === 'status').length
+
+  const cacheDir = newCacheDir('t2')
+  const storage = new Map()
+  const env = {
+    GIT_CONTROL_GH_BIN: FAKE_CLI,
+    GIT_CONTROL_GLAB_BIN: FAKE_CLI,
+    FAKE_FORGE_KIND: 'github',
+    FAKE_FORGE_URL: apiBase,
+    FAKE_FORGE_CLI_USER: 'ana',
+    FAKE_FORGE_CLI_LOG: cliLog
+  }
+
+  // Part 1: warm enterprise repo once, then expire memo (same worker AND restarted worker with same storage)
+  const w1 = await startWorker({ storage, cacheDir, clock: () => t, pipeWatch: null, env })
+  let warmAt = 0
+  try {
+    const warm = await w1.handlers.git({ op: 'pipelines', repo: entRepo, args: { all: true } })
+    assert(warm.items.length === 2 && warm.cache?.stored === true, 'enterprise repo warmed into cache')
+    warmAt = warm.cache.at
+    // Within memo (< 60s): cacheOnly read hits cache without starting auth status
+    fs.writeFileSync(cliLog, '')
+    t += 10_000
+    const hit = await w1.handlers.git({ op: 'pipelines', repo: entRepo, args: { all: true, cacheOnly: true } })
+    assert(hit.items.length === 2 && hit.cache?.fromCache === true, `expected cacheOnly hit within memo, got ${JSON.stringify(hit.cache)}`)
+    assert(authStatusStarts() === 0, `expected 0 auth status runs within memo, got ${authStatusStarts()}`)
+
+    // After the 60s memo runs out: cacheOnly read still answers cached rows using stored kind + via hint, with 0 auth status runs
+    t += 70_000
+    fs.writeFileSync(cliLog, '')
+    const hitExpired = await w1.handlers.git({ op: 'pipelines', repo: entRepo, args: { all: true, cacheOnly: true } })
+    assert(hitExpired.items?.length === 2 && hitExpired.cache?.fromCache === true && hitExpired.cache?.stored === true, `expected cached rows after memo expiry, got ${JSON.stringify(hitExpired)}`)
+    assert(authStatusStarts() === 0, `expected 0 auth status runs on expired-memo cacheOnly, got ${authStatusStarts()}`)
+  } finally {
+    await w1.mod._test.stop()
+    w1.restoreEnv()
+  }
+
+  // Part 2: restarted worker with the SAME storage and cacheDir (empty memo): enterprise cacheOnly and watch hit cache with 0 auth status runs
+  const w2 = await startWorker({ storage, cacheDir, clock: () => t, pipeWatch: null, env })
+  try {
+    fs.writeFileSync(cliLog, '')
+    const hitRestart = await w2.handlers.git({ op: 'pipelines', repo: entRepo, args: { all: true, cacheOnly: true } })
+    assert(hitRestart.items?.length === 2 && hitRestart.cache?.fromCache === true && hitRestart.cache?.stored === true, `expected cached rows after worker restart, got ${JSON.stringify(hitRestart)}`)
+    const waRestart = await w2.handlers['pipelines.watch']({ repo: entRepo, visible: true, id: 'tab-t2-restart' })
+    assert(waRestart?.ok === true && waRestart.at === warmAt && waRestart.known === true, `expected known cached watch after restart, got ${JSON.stringify(waRestart)}`)
+    assert(authStatusStarts() === 0, `expected 0 auth status runs after worker restart, got ${authStatusStarts()}`)
+
+    // Recognised hostname with missing hint: cacheOnly and repeated cold watch pings start no auth status
+    fs.writeFileSync(cliLog, '')
+    const missGl = await w2.handlers.git({ op: 'pipelines', repo: glRepo, args: { all: true, cacheOnly: true } })
+    assert(missGl.items === null && missGl.cache?.fromCache === false, `expected cacheOnly miss with missing hint, got ${JSON.stringify(missGl)}`)
+    for (let i = 0; i < 3; i++) {
+      t += 70_000
+      const wa = await w2.handlers['pipelines.watch']({ repo: glRepo, visible: true, id: 'tab-t2-gl' })
+      assert(wa?.ok === true && wa.at === null && wa.known === false, `expected unknown watch with missing hint ping ${i + 1}, got ${JSON.stringify(wa)}`)
+    }
+    assert(authStatusStarts() === 0, `expected 0 auth status runs with missing hint, got ${authStatusStarts()}`)
+    assert(cliEvents().length === 0, `expected 0 CLI processes with missing hint, got ${JSON.stringify(cliEvents())}`)
+  } finally {
+    await w2.mod._test.stop()
+    w2.restoreEnv()
+  }
+
+  // Part 3: cold worker with nothing stored for enterprise host: cacheOnly answers miss and repeated cold watch pings start 0 processes
+  const wCold = await startWorker({ storage: new Map(), cacheDir, clock: () => t, pipeWatch: null, env })
+  try {
+    fs.writeFileSync(cliLog, '')
+    const missCold = await wCold.handlers.git({ op: 'pipelines', repo: entRepo, args: { all: true, cacheOnly: true } })
+    assert(missCold.items === null && missCold.cache?.fromCache === false && missCold.cache?.stored === false, `expected cache miss with nothing stored, got ${JSON.stringify(missCold)}`)
+    for (let i = 0; i < 3; i++) {
+      t += 70_000
+      const wa = await wCold.handlers['pipelines.watch']({ repo: entRepo, visible: true, id: 'tab-t2-ent' })
+      assert(wa?.ok === true && wa.at === null && wa.known === false, `expected unknown watch with nothing stored ping ${i + 1}, got ${JSON.stringify(wa)}`)
+    }
+    assert(authStatusStarts() === 0, `expected 0 auth status runs with nothing stored, got ${authStatusStarts()}`)
+    assert(cliEvents().length === 0, `expected 0 CLI processes with nothing stored, got ${JSON.stringify(cliEvents())}`)
+  } finally {
+    await wCold.mod._test.stop()
+    wCold.restoreEnv()
+  }
+
+  // Part 4: recognised hostname with unusable 'git' hint (no saved Git login): still starts no auth status
+  const storageBadHint = new Map([['via', { 'local|gitlab.corp.example': 'git' }]])
+  const w3 = await startWorker({ storage: storageBadHint, cacheDir, clock: () => t, pipeWatch: null, env })
+  try {
+    fs.writeFileSync(cliLog, '')
+    const missBad = await w3.handlers.git({ op: 'pipelines', repo: glRepo, args: { all: true, cacheOnly: true } })
+    assert(missBad.items === null && missBad.cache?.fromCache === false, `expected cacheOnly miss with unusable git hint, got ${JSON.stringify(missBad)}`)
+    for (let i = 0; i < 2; i++) {
+      t += 70_000
+      const wa = await w3.handlers['pipelines.watch']({ repo: glRepo, visible: true, id: 'tab-t2-bad' })
+      assert(wa?.ok === true && wa.at === null && wa.known === false, `expected unknown watch with unusable git hint ping ${i + 1}, got ${JSON.stringify(wa)}`)
+    }
+    assert(authStatusStarts() === 0, `expected 0 auth status runs with unusable git hint, got ${authStatusStarts()}`)
+    assert(cliEvents().length === 0, `expected 0 CLI processes with unusable git hint, got ${JSON.stringify(cliEvents())}`)
+  } finally {
+    await w3.mod._test.stop()
+    w3.restoreEnv()
+    await srv.close()
+  }
+})
+
 try {
   fs.rmSync(W, { recursive: true, force: true })
 } catch {}

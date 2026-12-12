@@ -6850,6 +6850,7 @@ let reviewsSeq = 0
 let reviewsDrawnSeq = 0
 let reviewsMoreSeq = 0
 let reviewsMoreFloor = 0
+let reviewsMoreBackground = false
 let reviewsDrawnSig = null
 let reviewsShownRepo = null
 let reviewsTabMinSeq = 0
@@ -6862,6 +6863,7 @@ function clearReviewsState() {
   reviewsDrawnSeq = ++reviewsSeq
   reviewsMoreSeq = reviewsDrawnSeq
   reviewsMoreFloor = reviewsDrawnSeq
+  reviewsMoreBackground = false
   reviewsPending = null
   state.reviews = null
   state.rvMore = null
@@ -6890,7 +6892,8 @@ function updateReviewsStatus(now = Date.now()) {
 function syncReviewsView() {
   if (state.tab !== 'reviews' || !isShown()) return
   const drawn = document.querySelector('#main .view.reviews .rv-list')
-  if (drawn && state.reviews && state.reviews.repo === state.repo && (state.reviews.seq || 0) >= reviewsTabMinSeq && reviewsSig(state.reviews) === reviewsDrawnSig) {
+  const needMore = state.reviewFilter === 'all' && state.rvMore?.repo !== state.repo && !mergedLoading
+  if (drawn && state.reviews && state.reviews.repo === state.repo && (state.reviews.seq || 0) >= reviewsTabMinSeq && reviewsSig(state.reviews) === reviewsDrawnSig && !needMore) {
     updateReviewsStatus()
     return
   }
@@ -6970,7 +6973,7 @@ function prefetchReviews() {
   reviewsPrefetchedRepo = state.repo
   loadReviews(false, false).catch(() => {})
 }
-function loadReviews(force = false, fresh = false) {
+function loadReviews(force = false, fresh = false, { background = false } = {}) {
   const repo = state.repo
   if (!repo) return Promise.resolve(state.reviews)
   if (!force && !fresh && reviewsPending?.repo === repo) return reviewsPending.p
@@ -6985,7 +6988,9 @@ function loadReviews(force = false, fresh = false) {
       reviewsDrawnSeq = seq
       const next = { ...r, repo, at: r.cache?.at ?? Date.now(), seq }
       const changed = !state.reviews || state.reviews.repo !== repo || reviewsSig(next) !== reviewsSig(state.reviews)
-      if (changed) {
+      const retryHeld = force && state.rvMore?.repo === repo && state.rvMore.held
+      if (changed || retryHeld || (fresh && mergedLoading)) {
+        reviewsMoreBackground = !!background
         if (force && state.rvMore?.repo === repo && !mergedLoading) state.rvMore = null
         reviewsMoreFloor = seq
         reviewsMoreSeq = Math.max(reviewsMoreSeq, seq)
@@ -7018,6 +7023,8 @@ async function viewReviews() {
   const entering = reviewsShownRepo !== reqRepo
   let p = null
   if (entering) {
+    reviewsMoreBackground = false
+    if (state.rvMore?.repo === reqRepo && state.rvMore.held && !mergedLoading) state.rvMore = null
     document.querySelector('#main .view.reviews')?.remove()
     reviewsDrawnSig = null
     reviewsShownRepo = reqRepo
@@ -7098,7 +7105,7 @@ async function viewReviews() {
       // All: every one this repository has, when GitLab told how many were merged (fetched when opened)
 
       const hot = k === 'todo' && pool.some(needsMe)
-      return h('button', { class: filter === k ? 'on' : '', title: k === 'todo' ? t('Every open merge request of the repositories you work in, and the ones asked of you anywhere, until merged') : t('Every merge request of this repository, open and merged'), onClick: () => ((state.reviewFilter = k), state.rvSel.clear(), renderView({ force: true })) }, l, h('span', { class: `rv-n ${hot ? 'hot' : ''}` }, String(n)))
+      return h('button', { class: filter === k ? 'on' : '', title: k === 'todo' ? t('Every open merge request of the repositories you work in, and the ones asked of you anywhere, until merged') : t('Every merge request of this repository, open and merged'), onClick: () => ((reviewsMoreBackground = false), k === 'all' && state.rvMore?.repo === state.repo && state.rvMore.held && !mergedLoading && (state.rvMore = null), (state.reviewFilter = k), state.rvSel.clear(), renderView({ force: true })) }, l, h('span', { class: `rv-n ${hot ? 'hot' : ''}` }, String(n)))
     })
   )
   root.append(
@@ -7286,7 +7293,7 @@ async function viewReviews() {
   root.append(list)
   if (filter === 'all') {
     // merged ones are fetched only here, when All is open (GitHub limits how often it is searched)
-    if (!extra && !mergedLoading) loadMerged(1)
+    if (!extra && !mergedLoading) loadMerged(1, { background: reviewsMoreBackground })
     root.append(moreMergedFooter(data, extra, words.length > 0 || !!q.repo || !!q.label))
   }
 
@@ -7525,11 +7532,13 @@ function mergedDay(ts) {
 /** The foot of All: Show more merged (the next 20 of each list), or that there are no more. */
 let mergedLoading = null
 /** One page of merged ones into state.rvMore; the list redraws when it lands. */
-function loadMerged(page) {
+function loadMerged(page, { background = false } = {}) {
   const repo = state.repo
   const seq = ++reviewsSeq
+  const isBg = !!background
   let dropped = false
-  const p = request('reviews.moreMerged', { repo, page }, 60000)
+  const input = isBg ? { repo, page, background: true } : { repo, page }
+  const p = request('reviews.moreMerged', input, 60000)
     .then((r) => {
       if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
         dropped = true
@@ -7538,7 +7547,12 @@ function loadMerged(page) {
       reviewsMoreSeq = seq
       const prev = page > 1 && state.rvMore?.repo === repo ? state.rvMore.items : []
       const got = r.items || []
-      state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+      const refused = (r.refusedHosts || []).length > 0 || (r.holds || []).some((x) => x && x.host && (x.until == null || x.until > Date.now()))
+      if (page === 1 && refused) {
+        state.rvMore = { repo, page: 1, more: false, items: got, held: true }
+      } else {
+        state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+      }
       if (page > 1 && !got.length) toast(t('No older merged merge requests'))
     })
     .catch((e) => {
@@ -7558,7 +7572,7 @@ function loadMerged(page) {
       }
       if (dropped) {
         if (page === 1 && state.reviewFilter === 'all' && state.repo && state.reviews?.repo === state.repo && !mergedLoading && state.rvMore?.repo !== state.repo) {
-          loadMerged(1)
+          loadMerged(1, { background: isBg && reviewsMoreBackground })
         } else {
           renderView({ force: true })
         }
@@ -7574,7 +7588,11 @@ function moreMergedFooter(data, extra, filtering) {
     return foot
   }
   if (extra.error) {
-    foot.append(h('span', { class: 'dim' }, icon('alert', 12), extra.error), h('button', { class: 'btn sm', onClick: () => ((state.rvMore = null), loadMerged(1), renderView({ force: true })) }, t('Try again')))
+    foot.append(h('span', { class: 'dim' }, icon('alert', 12), extra.error), h('button', { class: 'btn sm', onClick: () => ((reviewsMoreBackground = false), (state.rvMore = null), loadMerged(1), renderView({ force: true })) }, t('Try again')))
+    return foot
+  }
+  if (extra.held) {
+    foot.append(h('span', { class: 'dim', 'data-rv-held': '' }, icon('history', 12), t('Waiting')), h('button', { class: 'btn sm', onClick: () => ((reviewsMoreBackground = false), (state.rvMore = null), loadMerged(1), renderView({ force: true })) }, t('Try again')))
     return foot
   }
   const more = extra.more
@@ -7589,6 +7607,7 @@ function moreMergedFooter(data, extra, filtering) {
     clear(btn).append(icon('down', 12), t('Show more merged'))
   }
   btn.addEventListener('click', async () => {
+    if (mergedLoading) return
     btn.disabled = true
     clear(btn).append(h('span', { class: 'spinner sm' }), t('Loading older merged…'))
     const repo = state.repo
@@ -7603,9 +7622,12 @@ function moreMergedFooter(data, extra, filtering) {
       reviewsMoreSeq = seq
       const prev = state.rvMore?.repo === repo ? state.rvMore.items : []
       const got = r.items || []
-      state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+      const refused = (r.refusedHosts || []).length > 0 || (r.holds || []).some((x) => x && x.host && (x.until == null || x.until > Date.now()))
+      state.rvMore = refused
+        ? { repo, page, more: false, items: prev.concat(got), held: true }
+        : { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
       renderView({ force: true })
-      if (!got.length) toast(t('No older merged merge requests'))
+      if (!refused && !got.length) toast(t('No older merged merge requests'))
     } catch (e) {
       if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
         resetBtn()
@@ -9051,7 +9073,7 @@ setInterval(loadCi, 15000)
 function pollReviewsIfDue() {
   if (!state.repo || !isShown() || reviewsInFlight > 0) return
   if (Date.now() - lastReviewsAskAt < reviewInterval()) return
-  loadReviews(true, false)
+  loadReviews(true, false, { background: true })
     .then(() => state.tab === 'reviews' && syncReviewsView())
     .catch(() => {})
 }
@@ -9773,7 +9795,7 @@ if (hasOrca) {
         document.querySelector('#main .view.reviews')?.remove()
         return
       }
-      loadReviews(true, false)
+      loadReviews(true, false, { background: true })
         .then(() => state.tab === 'reviews' && isShown() && syncReviewsView())
         .catch(() => {})
     })

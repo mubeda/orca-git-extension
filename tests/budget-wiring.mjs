@@ -1855,6 +1855,72 @@ await check('H1 worker callers report refusing hold scope and message for search
   }
 })
 
+// T1: automatic reviews.moreMerged passes through background budget gate; person's request stays exempt
+await check('T1 automatic reviews.moreMerged uses background budget gate while user request stays exempt', async () => {
+  let t = T0
+  const srv = await startServer((rq, rs, u, send) => {
+    const p = u.pathname.replace(/^\/2\.0/, '')
+    if (p === '/user') return send(200, { uuid: '{u1}', username: 'me', nickname: 'me' })
+    if (/\/pullrequests$/.test(p)) {
+      return send(200, {
+        values: [
+          {
+            id: 91,
+            title: 'BB Merged 91',
+            state: 'MERGED',
+            links: { html: { href: 'https://bitbucket.org/ws/app/pull-requests/91' } },
+            author: { uuid: '{u1}', username: 'me', nickname: 'me' },
+            source: { branch: { name: 'feat-91' }, commit: { hash: 'abc91' } },
+            destination: { branch: { name: 'main' } },
+            updated_on: new Date(t).toISOString(),
+            created_on: new Date(t).toISOString(),
+            reviewers: [],
+            participants: []
+          }
+        ]
+      })
+    }
+    send(200, { values: [] })
+  })
+  const repo = makeRepo('bb-t1', 'https://bitbucket.org/ws/app.git')
+  setCredHost('https://bitbucket.org')
+  process.env.GITX_API_KIND = 'bitbucket'
+  process.env.GITX_API_BASE = `http://127.0.0.1:${srv.port}/2.0`
+  const curMin = Math.floor(t / 60_000)
+  // 691 + 9 (unflushed pad on load) = 700 -> Bitbucket background allowance is exhausted
+  const storage = new Map([['bb.count', { 'local|bitbucket.org': { [curMin]: 691 } }]])
+  const { mod, handlers } = await startWorker({ storage, clock: () => t })
+  try {
+    assert(mod._test.budget.count('local|bitbucket.org') === 700, `expected 700 bg count, got ${mod._test.budget.count('local|bitbucket.org')}`)
+    // Automatic merged request: sends 0 Bitbucket requests and answers without an error state
+    const bgRes = await handlers['reviews.moreMerged']({ repo, page: 1, background: true })
+    assert(srv.requests === 0, `expected 0 Bitbucket requests for automatic moreMerged at 700/hr, got ${srv.requests}`)
+    assert(Array.isArray(bgRes.items) && bgRes.items.length === 0, `expected empty items when refused, got ${JSON.stringify(bgRes.items)}`)
+    assert(Array.isArray(bgRes.errors) && bgRes.errors.length === 0, `expected no errors when refused by background gate, got ${JSON.stringify(bgRes.errors)}`)
+    assert(bgRes.cache?.failed === false, `expected cache.failed === false, got ${JSON.stringify(bgRes.cache)}`)
+    assert(Array.isArray(bgRes.refusedHosts) && bgRes.refusedHosts.includes('bitbucket.org'), `expected refusedHosts to include bitbucket.org, got ${JSON.stringify(bgRes.refusedHosts)}`)
+    assert(mod._test.budget.count('local|bitbucket.org') === 700, `bg count must stay 700, got ${mod._test.budget.count('local|bitbucket.org')}`)
+
+    // Person's own merged request: exempt from background allowance, sends Bitbucket request and returns merged PR
+    const userRes = await handlers['reviews.moreMerged']({ repo, page: 1 })
+    assert(srv.log.some((x) => /\/pullrequests$/.test(x.path)), `expected Bitbucket pullrequests call for user moreMerged, log=${JSON.stringify(srv.log)}`)
+    assert(userRes.items.some((it) => it.number === 91 && it.state === 'merged'), `expected merged PR 91, got ${JSON.stringify(userRes.items)}`)
+    assert(mod._test.budget.count('local|bitbucket.org') === 700, `user moreMerged must not increment bg count, got ${mod._test.budget.count('local|bitbucket.org')}`)
+
+    // Active hold on automatic merged request: sends 0 requests, answers in held form with no error state
+    const reqsBeforeHold = srv.requests
+    mod._test.budget.noteLimit('bitbucket.org', { until: t + 60_000, scope: 'host' })
+    const heldRes = await handlers['reviews.moreMerged']({ repo, page: 1, background: true })
+    assert(srv.requests === reqsBeforeHold, `expected 0 requests during hold, got ${srv.requests - reqsBeforeHold}`)
+    assert(Array.isArray(heldRes.errors) && heldRes.errors.length === 0, `expected no errors during held automatic moreMerged, got ${JSON.stringify(heldRes.errors)}`)
+    assert(Array.isArray(heldRes.holds) && heldRes.holds.some((h) => h.host === 'bitbucket.org'), `expected bitbucket.org in holds, got ${JSON.stringify(heldRes.holds)}`)
+    assert(Array.isArray(heldRes.refusedHosts) && heldRes.refusedHosts.includes('bitbucket.org'), `expected bitbucket.org in refusedHosts, got ${JSON.stringify(heldRes.refusedHosts)}`)
+  } finally {
+    await mod._test.stop()
+    await srv.close()
+  }
+})
+
 console.log(`budget-wiring: ${fails ? `${fails} failed` : 'all passed'}`)
 try {
   fs.rmSync(W, { recursive: true, force: true })

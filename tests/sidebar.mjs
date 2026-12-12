@@ -4802,6 +4802,275 @@ try {
     }
   })
 
+  await step('K1 reviews: automatic moreMerged drops old rows, shows held footer, retries on interval and Try again, and blocks Load more while reloading', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const moreCalls = []
+    let releaseReload = null
+    let moreReply = ({ page: pg }) => {
+      if (pg === 1) {
+        return {
+          items: [rvItem(9911, { provider: 'bitbucket', host: 'bitbucket.org', state: 'merged', title: 'K1 old BB merged' })],
+          moreMerged: true,
+          errors: [],
+          holds: []
+        }
+      }
+      return {
+        items: [rvItem(9912, { provider: 'bitbucket', host: 'bitbucket.org', state: 'merged', title: 'K1 BB page 2' })],
+        moreMerged: true,
+        errors: [],
+        holds: []
+      }
+    }
+    try {
+      let base = rvAnswer([rvItem(9910, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K1 open 1' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      reviewsOverride = () => base
+      handlers['reviews.moreMerged'] = async (input = {}) => {
+        moreCalls.push({ page: input.page, background: !!input.background })
+        return moreReply(input)
+      }
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 open 1')).catch(() => false), 'K1 open 1 drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'K1 on Open tab', 2000)
+      moreCalls.length = 0
+
+      // 1. Opening All by click: no background mark
+      const mm0 = await moreMergedHandled()
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await waitMoreMergedHandled(mm0 + 1, 'K1 All click moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 old BB merged')).catch(() => false), 'K1 merged page 1 drawn', 2000)
+      if (moreCalls.length !== 1 || moreCalls[0].page !== 1 || moreCalls[0].background !== false) {
+        throw new Error(`opening All must send page=1 without background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // 2. Clicking Show more merged: no background mark
+      const mm1 = await moreMergedHandled()
+      await page.evaluate(() => document.querySelector('.rv-more-btn')?.click())
+      await waitMoreMergedHandled(mm1 + 1, 'K1 Load more handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 BB page 2')).catch(() => false), 'K1 merged page 2 drawn', 2000)
+      if (moreCalls.length !== 2 || moreCalls[1].page !== 2 || moreCalls[1].background !== false) {
+        throw new Error(`Show more merged must send page=2 without background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // 3. Check (c) + (a): reviews.changed with changed inbox drops old rows, blocks Show more merged while page-1 reload is held, then shows held footer (not "No older merged")
+      let onReloadEntered
+      const reloadEntered = new Promise((r) => (onReloadEntered = r))
+      const reloadGate = new Promise((r) => (releaseReload = r))
+      moreReply = async () => {
+        onReloadEntered()
+        await reloadGate
+        return {
+          items: [rvItem(9914, { provider: 'github', host: 'github.com', state: 'merged', title: 'K1 partial GH merged' })],
+          moreMerged: false,
+          errors: [],
+          holds: [],
+          refusedHosts: ['bitbucket.org']
+        }
+      }
+      base = rvAnswer([rvItem(9910, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K1 open 2' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      const mm2 = await moreMergedHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await withDeadline(reloadEntered, 'K1 automatic page-1 reload entered')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 open 2')).catch(() => false), 'K1 open 2 drawn', 2000)
+
+      // While page-1 reload is under way: earlier rows are dropped and Show more merged cannot send a request
+      const whileReloading = await page.$eval('.reviews', (e) => {
+        const moreBtn = e.querySelector('.rv-more-btn')
+        if (moreBtn) moreBtn.click()
+        return {
+          hasOld1: e.textContent.includes('K1 old BB merged'),
+          hasMoreBtn: !!moreBtn,
+          footer: e.querySelector('.rv-more')?.textContent || ''
+        }
+      })
+      await syncBridge('K1 reload in-flight Show more check')
+      if (whileReloading.hasMoreBtn || moreCalls.length !== 3) {
+        throw new Error(`Show more merged must not be clickable or send a request during page-1 reload: ${JSON.stringify({ whileReloading, moreCalls })}`)
+      }
+      if (whileReloading.hasOld1) {
+        throw new Error('earlier merged rows must be dropped while page-1 reload is in flight')
+      }
+
+      releaseReload()
+      releaseReload = null
+      await waitMoreMergedHandled(mm2 + 1, 'K1 post-triggered moreMerged handled')
+      await until(() => page.$eval('.rv-more', (e) => e.textContent.includes('Try again')).catch(() => false), 'K1 held footer drawn', 2000)
+      if (moreCalls.length !== 3 || moreCalls[2].page !== 1 || moreCalls[2].background !== true) {
+        throw new Error(`reviews.changed reload must carry background: true, got ${JSON.stringify(moreCalls)}`)
+      }
+      const afterPost = await page.$eval('.reviews', (e) => ({
+        text: e.textContent,
+        footer: e.querySelector('.rv-more')?.textContent || '',
+        hasMoreBtn: !!e.querySelector('.rv-more-btn'),
+        hasHeld: !!e.querySelector('.rv-more [data-rv-held]')
+      }))
+      if (afterPost.text.includes('K1 old BB merged') || afterPost.text.includes('K1 BB page 2')) {
+        throw new Error(`earlier merged rows must be gone after changed inbox refusal: ${afterPost.text.slice(0, 300)}`)
+      }
+      if (!afterPost.text.includes('K1 partial GH merged')) {
+        throw new Error(`rows that did come must be drawn: ${afterPost.text.slice(0, 300)}`)
+      }
+      if (!afterPost.hasHeld || !afterPost.footer.includes('Waiting') || !afterPost.footer.includes('Try again') || afterPost.footer.includes('No older merged merge requests') || afterPost.hasMoreBtn) {
+        throw new Error(`expected held footer with Waiting + Try again and no "No older merged", got ${JSON.stringify(afterPost)}`)
+      }
+
+      // 4. Check (b) part 1: next interval read (even with UNCHANGED inbox) sends reviews.moreMerged again with background: true
+      moreReply = () => ({ items: [], moreMerged: false, errors: [], holds: [], refusedHosts: ['bitbucket.org'] })
+      const mm3 = await moreMergedHandled()
+      await page.evaluate(() => {
+        window.__savedDateNow = Date.now
+        Date.now = () => window.__savedDateNow() + 4 * 60_000
+        window.__gitxTick()
+      })
+      await waitMoreMergedHandled(mm3 + 1, 'K1 interval retry of held state handled')
+      if (moreCalls.length !== 4 || moreCalls[3].page !== 1 || moreCalls[3].background !== true) {
+        throw new Error(`interval read while held must retry with background: true, got ${JSON.stringify(moreCalls)}`)
+      }
+      const afterInterval = await page.$eval('.rv-more', (e) => ({ text: e.textContent || '', hasHeld: !!e.querySelector('[data-rv-held]') }))
+      if (!afterInterval.hasHeld || !afterInterval.text.includes('Waiting') || !afterInterval.text.includes('Try again') || afterInterval.text.includes('No older merged merge requests')) {
+        throw new Error(`expected held state kept after second refusal, got ${JSON.stringify(afterInterval)}`)
+      }
+
+      // 5. Check (b) part 2: clicking Try again sends reviews.moreMerged without background mark
+      moreReply = () => ({
+        items: [rvItem(9913, { provider: 'bitbucket', host: 'bitbucket.org', state: 'merged', title: 'K1 Try again BB merged' })],
+        moreMerged: true,
+        errors: [],
+        holds: []
+      })
+      const mm4 = await moreMergedHandled()
+      await page.evaluate(() => [...document.querySelectorAll('.rv-more button')].find((b) => b.textContent.includes('Try again'))?.click())
+      await waitMoreMergedHandled(mm4 + 1, 'K1 Try again handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 Try again BB merged')).catch(() => false), 'K1 Try again merged drawn', 2000)
+      if (moreCalls.length !== 5 || moreCalls[4].page !== 1 || moreCalls[4].background !== false) {
+        throw new Error(`Try again click must not carry background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // 6. Held state also retries unmarked on Refresh, opening All, and return to MR / PR tab
+      moreReply = () => ({ items: [], moreMerged: false, errors: [], holds: [], refusedHosts: ['bitbucket.org'] })
+      base = rvAnswer([rvItem(9910, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K1 open 3' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      const mm5 = await moreMergedHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitMoreMergedHandled(mm5 + 1, 'K1 held before Refresh')
+      moreReply = () => ({
+        items: [rvItem(9915, { provider: 'bitbucket', host: 'bitbucket.org', state: 'merged', title: 'K1 refreshed BB merged' })],
+        moreMerged: true,
+        errors: [],
+        holds: []
+      })
+      const mm6 = await moreMergedHandled()
+      await page.evaluate(() => [...document.querySelectorAll('.reviews .history-bar button')].find((b) => b.textContent.includes('Refresh'))?.click())
+      await waitMoreMergedHandled(mm6 + 1, 'K1 Refresh retry handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K1 refreshed BB merged')).catch(() => false), 'K1 Refresh merged drawn', 2000)
+      if (moreCalls.length !== 7 || moreCalls[6].page !== 1 || moreCalls[6].background !== false) {
+        throw new Error(`Refresh click on held state must not carry background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // Return to MR / PR tab after background post arrived while on Changes: unmarked
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'K1 on Changes', 2000)
+      base = rvAnswer([rvItem(9910, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K1 open 4' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      const rvBefore = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rvBefore + 1, 'K1 background post handled on Changes')
+      if (moreCalls.length !== 7) {
+        throw new Error(`moreMerged must not fire while on Changes tab, got ${JSON.stringify(moreCalls)}`)
+      }
+      const mm7 = await moreMergedHandled()
+      await clickTab('MR / PR')
+      await waitMoreMergedHandled(mm7 + 1, 'K1 return-to-tab moreMerged handled')
+      if (moreCalls.length !== 8 || moreCalls[7].page !== 1 || moreCalls[7].background !== false) {
+        throw new Error(`return to MR / PR tab must not carry background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+    } finally {
+      releaseReload?.()
+      await page.evaluate(() => {
+        if (window.__savedDateNow) {
+          Date.now = window.__savedDateNow
+          delete window.__savedDateNow
+        }
+      }).catch(() => {})
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('K2 reviews: dropped person moreMerged from All click re-sends without background mark after reviews.changed', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseFirst = null
+    const moreCalls = []
+    try {
+      let base = rvAnswer([rvItem(9920, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K2 open 1' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      reviewsOverride = () => base
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K2 open 1')).catch(() => false), 'K2 open 1 drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'K2 on Open tab', 2000)
+
+      let onFirstEntered
+      const firstEntered = new Promise((r) => (onFirstEntered = r))
+      const firstGate = new Promise((r) => (releaseFirst = r))
+      let onSecondEntered
+      const secondEntered = new Promise((r) => (onSecondEntered = r))
+      handlers['reviews.moreMerged'] = async (input = {}) => {
+        moreCalls.push({ page: input.page, background: !!input.background })
+        if (moreCalls.length === 1) {
+          onFirstEntered()
+          await firstGate
+          return { items: [rvItem(9921, { state: 'merged', title: 'K2 stale merged 1' })], moreMerged: true, errors: [], holds: [] }
+        }
+        onSecondEntered()
+        return { items: [rvItem(9922, { state: 'merged', title: 'K2 fresh merged 1' })], moreMerged: true, errors: [], holds: [] }
+      }
+
+      // Click All (person's own action) and hold the first merged answer
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await withDeadline(firstEntered, 'K2 first moreMerged entered')
+      if (moreCalls[0].background !== false) {
+        throw new Error(`first All click must not carry background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // Deliver a reviews.changed post with a changed inbox while the person's All request is in flight
+      base = rvAnswer([rvItem(9920, { provider: 'bitbucket', host: 'bitbucket.org', title: 'K2 open 2' })], {
+        providers: [{ provider: 'bitbucket', host: 'bitbucket.org', signedIn: true }]
+      })
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K2 open 2')).catch(() => false), 'K2 open 2 drawn', 2000)
+
+      // Release the dropped first request: the re-sent second request must carry no background mark
+      releaseFirst()
+      releaseFirst = null
+      await withDeadline(secondEntered, 'K2 re-sent moreMerged entered')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('K2 fresh merged 1')).catch(() => false), 'K2 fresh merged 1 drawn', 2000)
+      if (moreCalls.length !== 2 || moreCalls[1].page !== 1 || moreCalls[1].background !== false) {
+        throw new Error(`re-send of person's All click must carry no background mark, got ${JSON.stringify(moreCalls)}`)
+      }
+    } finally {
+      releaseFirst?.()
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
   if (errors.length) results.push([false, 'page errors: ' + errors.join(' | ')]), console.log('FAIL  page errors', errors)
 } catch (e) {
   results.push([false, 'crash'])

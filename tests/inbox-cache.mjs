@@ -5700,6 +5700,178 @@ await check('G5 stale refresh with changed item does not post a second time when
   }
 })
 
+// T3: due background refresh whose route switches mid-flight must not store the second account's items under the first account's key
+await check('T3 background recomposition does not mix accounts when route changes mid-flight', async () => {
+  let t = T0
+  let cliAuthed = false
+  let holdAliceSearch = false
+  let aliceSearchGate = null
+  let releaseAliceSearch = null
+  let onAliceSearchHeld = null
+  const reviewsAuthFor202 = []
+
+  const mkPr = (num, title) => ({
+    number: num,
+    title,
+    state: 'open',
+    html_url: `https://github.com/o/r/pull/${num}`,
+    repository_url: 'https://api.github.com/repos/o/r',
+    user: { login: 'author-x' },
+    updated_at: new Date(t).toISOString(),
+    draft: false,
+    labels: [],
+    comments: 0,
+    assignees: []
+  })
+
+  const srv = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const auth = req.headers.authorization || ''
+    const json = (code, body) => {
+      res.writeHead(code, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    if (u.pathname === '/auth-gate') {
+      res.writeHead(cliAuthed ? 200 : 401)
+      res.end(cliAuthed ? 'ok' : 'no')
+      return
+    }
+    if (u.pathname === '/user') {
+      return json(200, { login: auth === 'Bearer TOK_A' ? 'alice' : 'bob' })
+    }
+    if (u.pathname === '/search/issues') {
+      if (auth === 'Bearer TOK_A') {
+        const q = u.searchParams.get('q') || ''
+        if (holdAliceSearch && aliceSearchGate && q.includes('review-requested:')) {
+          onAliceSearchHeld?.()
+          await aliceSearchGate
+        }
+        return json(200, { items: [mkPr(101, 'Alice PR 101')] })
+      }
+      return json(200, { items: [mkPr(202, 'Bob PR 202')] })
+    }
+    if (u.pathname === '/repos/o/r/pulls/101/reviews') return json(200, [])
+    if (u.pathname === '/repos/o/r/pulls/202/reviews') {
+      reviewsAuthFor202.push(auth)
+      return json(200, [{ user: { login: 'bob' }, state: 'APPROVED' }])
+    }
+    if (u.pathname === '/repos/o/r/pulls/101' || u.pathname === '/repos/o/r/pulls/202') {
+      const num = u.pathname.endsWith('/101') ? 101 : 202
+      return json(200, { number: num, head: { sha: `sha-${num}` }, statusCheckRollup: [] })
+    }
+    if (/\/commits\/[^/]+\/check-runs$/.test(u.pathname)) return json(200, { check_runs: [] })
+    if (/\/commits\/[^/]+\/status$/.test(u.pathname)) return json(200, { state: 'success', statuses: [] })
+    if (u.pathname === '/repos/o/r') return json(200, { permissions: { push: true } })
+    json(404, { message: 'not found: ' + u.pathname })
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const origin = `http://127.0.0.1:${srv.address().port}`
+  const repo = makeRepo('t3-mix', 'https://github.com/o/r.git', 'github')
+  writeCreds([{ origin: 'https://github.com', token: 'TOK_A' }])
+  const storage = new Map()
+  const cacheDir = newCacheDir('t3-mix')
+  const waiters = []
+  const awaitPost = (pred, label, ms = 5000) => {
+    const hit = w.posts.find(pred)
+    if (hit) return Promise.resolve(hit)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry)
+        if (idx >= 0) waiters.splice(idx, 1)
+        reject(new Error(`timed out waiting for ${label}; saw ${JSON.stringify(w.posts)}`))
+      }, ms)
+      const entry = { pred, resolve: (p) => (clearTimeout(timer), resolve(p)) }
+      waiters.push(entry)
+    })
+  }
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    onPost: (name, data) => {
+      const ev = { name, data }
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(ev)) {
+          const entry = waiters.splice(i, 1)[0]
+          entry.resolve(ev)
+        }
+      }
+    },
+    env: {
+      GITX_API_KIND: 'github',
+      GITX_API_BASE: origin,
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: origin,
+      FAKE_FORGE_CLI_USER: 'bob',
+      FAKE_FORGE_CLI_HOLD_AUTH: `${origin}/auth-gate`
+    }
+  })
+  try {
+    // 1. Initial load uses saved git login A (alice); gh auth status returns 401 so route is 'git'
+    const rA = await w.handlers['reviews.list']({ repo })
+    assert(rA.items.length === 1 && rA.items[0].number === 101 && rA.items[0].via === 'git', `expected Alice PR 101 via git, got ${JSON.stringify(rA.items)}`)
+    const whoA = await w.mod._test.whoFor({ kind: 'github', host: 'github.com', protocol: 'https' }, 'git', repo)
+    assert(whoA, 'expected fingerprint for git login A')
+    const keyAForPr202 = JSON.stringify(['local', 'github.com', whoA, 'mr', 'https://github.com/o/r/pull/202'])
+    assert(w.mod._test.cache.get(keyAForPr202) === null, 'Alice cache must not hold PR 202 before refresh')
+
+    // 2. Make Alice's cache due (> 180s) and expire cliSignedIn memo (> 60s), enable CLI login B (bob), hold Alice's searches
+    t += 200_000
+    w.posts.length = 0
+    cliAuthed = true
+    holdAliceSearch = true
+    aliceSearchGate = new Promise((r) => (releaseAliceSearch = r))
+    let markHeld
+    const aliceSearchHeldP = new Promise((r) => (markHeld = r))
+    onAliceSearchHeld = markHeld
+
+    const withDeadline = (p, label, ms = 5000) => {
+      let timer
+      return Promise.race([
+        p,
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`timed out waiting for ${label}`)), ms)
+        })
+      ]).finally(() => clearTimeout(timer))
+    }
+
+    const sA = await w.mod._test.reviewsListSettled(w.orca, repo)
+    assert(sA.answer.cache.fromCache === true && sA.answer.items[0]?.number === 101, 'due read returned cached Alice inbox')
+    await withDeadline(aliceSearchHeldP, 'Alice search hold')
+    // Wait for refreshViaHint to detect CLI login B and switch viaHints from 'git' to 'cli'
+    await awaitPost(
+      (p) => p.name === 'reviews.changed' && storage.get('via')?.['local|github.com'] === 'cli',
+      'refreshViaHint route change to cli'
+    )
+    assert(storage.get('via')?.['local|github.com'] === 'cli', `expected via hint switched to cli, got ${JSON.stringify(storage.get('via'))}`)
+
+    // 3. Load Bob's inbox on the new 'cli' route while Alice's searches are still held
+    const rB = await withDeadline(w.handlers['reviews.list']({ repo }), 'Bob reviews.list while Alice searches held')
+    assert(rB.items.length === 1 && rB.items[0].number === 202 && rB.items[0].via === 'cli', `expected Bob PR 202 via cli, got ${JSON.stringify(rB.items)}`)
+    assert(rB.items[0].myApproved === true, 'Bob approved PR 202')
+    assert(w.mod._test.cache.get(keyAForPr202) === null, 'Alice cache must still not hold PR 202 before release')
+    reviewsAuthFor202.length = 0
+
+    // 4. Release Alice's held searches and wait for background recomposition + extras to settle
+    holdAliceSearch = false
+    releaseAliceSearch()
+    releaseAliceSearch = null
+    await withDeadline(sA.settled, 'Alice background refresh settle')
+
+    const leaked = w.mod._test.cache.get(keyAForPr202)
+    assert(leaked === null, `Bob item PR 202 was written under Alice key: ${JSON.stringify(leaked)}`)
+    assert(!reviewsAuthFor202.includes('Bearer TOK_A'), `Alice token TOK_A was sent for Bob PR 202 reviews: ${JSON.stringify(reviewsAuthFor202)}`)
+  } finally {
+    holdAliceSearch = false
+    releaseAliceSearch?.()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await new Promise((r) => srv.close(r))
+  }
+})
+
 console.log(`inbox-cache: ${fails ? `${fails} failed` : 'all passed'}`)
 try {
   fs.rmSync(W, { recursive: true, force: true })

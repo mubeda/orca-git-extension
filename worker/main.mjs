@@ -1432,16 +1432,46 @@ const cliSignedIn = (kind, host) => {
   })
 }
 
+async function cliSignedInMemo(kind, host) {
+  const name = cliFor(kind)
+  if (!name) return false
+  const hit = toolMemo.get(hostKey(`auth|${kind}|${serviceHost(host)}`))
+  const t = now()
+  if (!hit || hit.at > t || t - hit.at >= 60_000 || !hit.settled || hit.refused) return null
+  try {
+    const val = await hit.p
+    return typeof val === 'boolean' ? val : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * The service of a remote. A host named neither github nor gitlab is GitHub Enterprise when
  * `git config gitcontrol.provider github` says so or gh is signed in to it; otherwise GitLab.
  */
-async function remoteWhere(repo, remote) {
+async function remoteWhere(repo, remote, { localOnly = false } = {}) {
   const where = parseRemote((await git(repo, ['remote', 'get-url', remote])).trim())
   if (!where) return null
   const set = (await git(repo, ['config', '--get', 'gitcontrol.provider'], { okCodes: [0, 1] }).catch(() => '')).trim().toLowerCase()
   if (FORGES.includes(set)) where.kind = set
-  else if (!process.env.GITX_API_KIND && !/github|gitlab|bitbucket/i.test(where.hostname) && (await cliSignedIn('github', where.host))) where.kind = 'github'
+  else if (!process.env.GITX_API_KIND && !/github|gitlab|bitbucket/i.test(where.hostname)) {
+    const sh = serviceHost(where.host)
+    if (localOnly) {
+      const ghSigned = await cliSignedInMemo('github', where.host)
+      if (ghSigned !== null) {
+        if (ghSigned) where.kind = 'github'
+      } else {
+        const storedKind = !cacheOff() ? kindHints.get(`${execKey()}|${sh}`) || null : null
+        if (!storedKind) return null
+        where.kind = storedKind
+      }
+    } else {
+      const ghSigned = await cliSignedIn('github', where.host)
+      if (ghSigned) where.kind = 'github'
+      if (!cacheOff()) saveKindHint(execKey(), sh, where.kind)
+    }
+  }
   return where
 }
 
@@ -2510,26 +2540,28 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
   if (!meta && !droppedAccount && visible && !cacheOff() && cache) {
     try {
       const { w, via, ctx } = await pipeTargetAndCtx(repo, true, false, false)
-      const ck = ctx ? cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path }) : null
-      const blocked = Boolean(ctx && hostBlocked(ctx))
-      const entry = !blocked && ck ? cache.get(ck) : null
-      const rows = Array.isArray(entry?.value?.rows) ? entry.value.rows : null
-      const runCnt = rows ? rows.filter((r) => isPipeRunning(r?.state)).length : 0
-      meta = {
-        exec,
-        kind: w.kind,
-        host: serviceHost(w.host),
-        rawHost: w.host,
-        protocol: w.protocol,
-        projectPath: w.path,
-        via: ctx?.via || via || null,
-        cacheKey: ck,
-        who: ctx?.who || null,
-        hasRunning: !blocked && runCnt > 0,
-        at: entry?.at ?? null,
-        perCycle: Math.max(1, 1 + runCnt)
+      if (w && via) {
+        const ck = ctx ? cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path }) : null
+        const blocked = Boolean(ctx && hostBlocked(ctx))
+        const entry = !blocked && ck ? cache.get(ck) : null
+        const rows = Array.isArray(entry?.value?.rows) ? entry.value.rows : null
+        const runCnt = rows ? rows.filter((r) => isPipeRunning(r?.state)).length : 0
+        meta = {
+          exec,
+          kind: w.kind,
+          host: serviceHost(w.host),
+          rawHost: w.host,
+          protocol: w.protocol,
+          projectPath: w.path,
+          via: ctx?.via || via || null,
+          cacheKey: ck,
+          who: ctx?.who || null,
+          hasRunning: !blocked && runCnt > 0,
+          at: entry?.at ?? null,
+          perCycle: Math.max(1, 1 + runCnt)
+        }
+        pipeRepoMeta.set(watchKey, meta)
       }
-      pipeRepoMeta.set(watchKey, meta)
     } catch {}
   }
   watch = pipeWatches.get(watchKey) || null
@@ -2738,10 +2770,17 @@ function isPipeAbortErr(err, via) {
 }
 
 async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false, allowHintRefresh = true) {
+  const localOnly = !allowHintRefresh
   const remote = await defaultRemote(repo)
-  if (!remote) throw new GitError('This repository has no remote')
-  const w = await remoteWhere(repo, remote)
-  if (!w) throw new GitError('Could not tell where the remote is hosted')
+  if (!remote) {
+    if (localOnly) return { w: null, via: null, ctx: null }
+    throw new GitError('This repository has no remote')
+  }
+  const w = await remoteWhere(repo, remote, { localOnly })
+  if (!w) {
+    if (localOnly) return { w: null, via: null, ctx: null }
+    throw new GitError('Could not tell where the remote is hosted')
+  }
   let via = null
   if (useHints && !cacheOff()) {
     const exec = execKey()
@@ -2757,19 +2796,26 @@ async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false, allowHint
     }
   }
   if (!via) {
-    let cliHold = false
-    try {
-      via = await viaFor(w, repo)
-    } catch (e) {
-      if (e instanceof HoldError) {
-        if (cacheOff()) throw e
-        cliHold = true
-        via = (await hasGitLogin(w, repo)) ? 'git' : 'cli'
-      } else {
-        throw e
+    if (localOnly) {
+      const cliMemo = await cliSignedInMemo(w.kind, w.host)
+      if (cliMemo === true) via = 'cli'
+      else if (cliMemo === false && (await hasGitLogin(w, repo))) via = 'git'
+      else return { w, via: null, ctx: null }
+    } else {
+      let cliHold = false
+      try {
+        via = await viaFor(w, repo)
+      } catch (e) {
+        if (e instanceof HoldError) {
+          if (cacheOff()) throw e
+          cliHold = true
+          via = (await hasGitLogin(w, repo)) ? 'git' : 'cli'
+        } else {
+          throw e
+        }
       }
+      if (!cliHold && via && !cacheOff()) saveViaHint(execKey(), serviceHost(w.host), via)
     }
-    if (!cliHold && via && !cacheOff()) saveViaHint(execKey(), serviceHost(w.host), via)
   }
   if (!via && w.kind === 'bitbucket') throw new GitError(`Save a Bitbucket API token in Git first (MR / PR tab: Connect ${w.host})`)
   if (!via) throw new GitError(`Sign in to ${w.host} first: ${cliFor(w.kind)}, or a saved Git login with API access`)
@@ -3107,10 +3153,18 @@ async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = fal
     if (cacheClearGen !== startClearGen) throw clearedError()
     return { ...pipeShell(w, b), items }
   }
-  const { w, via, ctx } = await pipeTargetAndCtx(repo, true, !light, !cacheOnly)
+  const { w, via, ctx } = await pipeTargetAndCtx(repo, true, !light, !(cacheOnly && !fresh))
   if (cacheClearGen !== startClearGen) throw clearedError()
   const repoLocator = toLocator(repo)
   const watchKey = `${execKey()}|${repo}`
+  if (cacheOnly && !fresh && (!w || !via)) {
+    return {
+      ...(w ? pipeShell(w, null) : { kind: null, host: null, branch: null, web: null }),
+      items: null,
+      cache: { at: null, interval: w ? pipeIntervalFor(w.kind, null, watchKey) : 15_000, failed: false, fromCache: false, stored: false },
+      holds: w ? pipeHoldsFor(w.host) : []
+    }
+  }
   if (!_fromWatch && !cacheOnly && !light && w.kind === 'github' && ctx?.via === 'cli' && ctx.who) {
     const prevWho = pipeRepoMeta.get(watchKey)?.who ?? null
     if (prevWho !== ctx.who) toolMemo.delete(hostKey(`watch-gh-user|${serviceHost(w.host)}`))
@@ -4090,7 +4144,8 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
   if (!composeOnly && mergedOnly && here && lists[7] === null) {
     throw limitErr || firstErr || new GitError(`could not search merged pull requests on ${h.host}`)
   }
-  if (limitErr) warnings.push(limitErr.message)
+  const bgRefused = mergedOnly && budget.isBackground() && (limitErr instanceof HoldError || limitErr instanceof BudgetError)
+  if (limitErr && !bgRefused) warnings.push(limitErr.message)
   // the other repositories open in Orca: all their open pull requests, in one search
   const othersList = otherRepos.length
     ? (await q(
@@ -4103,6 +4158,7 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
     : []
   if (clearErr || cacheClearGen !== startClearGen) throw clearErr || clearedError()
   if (authErr) throw authErr
+  const finalBgRefused = mergedOnly && budget.isBackground() && (limitErr instanceof HoldError || limitErr instanceof BudgetError)
   const safeLists = lists.map((l) => l || [])
   const more = safeLists.slice(4).some((l) => l.length >= MERGED_PAGE)
   return Object.assign(
@@ -4125,7 +4181,7 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
         noAssignee: Array.isArray(p.assignees) ? !p.assignees.length : undefined
       }))
     ),
-    { warnings }
+    { warnings, ...(finalBgRefused ? { refused: true } : {}) }
   )
 }
 
@@ -4333,7 +4389,8 @@ async function gitlabInbox(h, where, via, { page = 1, mergedOnly = false, merged
   if (cliSwitchErr) throw cliSwitchErr
   const list = collect([[rev, 'review'], [asg, 'assigned'], [mine, 'mine'], [repo, 'repo'], [dRev, 'review'], [dAsg, 'assigned'], [dMine, 'mine'], [dRepo, 'repo'], [recent[0], 'review'], [recent[1], 'assigned'], [recent[2], 'mine'], ...othersLists.map((l) => [l, 'repo'])], gitlabItem(h, via, me.username))
   for (const it of list) if (it.state === 'merged' && it.mergedAt && now() / 1000 - it.mergedAt < 12 * 3600) it.recent = true
-  return Object.assign(withMore(more || othersMore, list), { mergedTotal, warnings })
+  const bgRefused = mergedOnly && budget.isBackground() && (limitErr instanceof HoldError || limitErr instanceof BudgetError)
+  return Object.assign(withMore(more || othersMore, list), { mergedTotal, warnings, ...(bgRefused ? { refused: true } : {}) })
 }
 
 // ---------- Bitbucket Cloud (pull requests through api.bitbucket.org with the saved Git login) ----------
@@ -4549,13 +4606,16 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
   const denied = failed.find((f) => f.e.status === 401 || f.e.status === 403)
   if (denied && !answered && (mergedOnly || mine === null))
     throw Object.assign(new GitError(`The saved Git login for ${h.host} cannot read pull requests (HTTP ${denied.e.status}). Replace it with a Bitbucket API token that may read repositories and pull requests.`), { data: { kind: 'git-login-denied', status: denied.e.status } })
+  const isBgGate = (e) => mergedOnly && budget.isBackground() && (e instanceof BudgetError || e instanceof HoldError)
   if (!composeOnly && (repos.length ? repoLists.every((l) => l === null) && (mergedOnly || mine === null) : !mergedOnly && mine === null)) {
     const f = repoFails[0] || failed[0] || (meErr && { e: meErr })
+    if (isBgGate(f?.e)) return Object.assign(withMore(false, []), { warnings: [], refused: true })
     if (f?.e.data?.kind === 'git-login-denied' && !repos.length) throw f.e
     throw new GitError(`could not list pull requests on ${h.host}: ${f ? String(f.e.message).replace(new RegExp(`^${h.host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: `), '') : 'no answer'}`)
   }
+  const bgRefused = repoFails.some((f) => isBgGate(f.e)) || isBgGate(meErr)
   const warnings = [
-    ...repoFails.map((f) => `${f.what}: ${String(f.e.message).replace(`${h.host}: `, '')}`),
+    ...repoFails.filter((f) => !isBgGate(f.e)).map((f) => `${f.what}: ${String(f.e.message).replace(`${h.host}: `, '')}`),
     ...cachedWarnings
   ]
   const fromRepos = [...repoLists.filter(Boolean).flat(), ...(dHere || [])]
@@ -4566,7 +4626,7 @@ async function bitbucketInbox(h, where, via, { page = 1, mergedOnly = false, mer
     [me ? all.filter((p) => p.author?.uuid === me.uuid) : [], 'mine'],
     [me ? all.filter((p) => (p.reviewers || []).some((r) => r?.uuid === me.uuid)) : [], 'review']
   ]
-  return Object.assign(withMore(more, collect(lists, bitbucketItem(h, via, me))), { warnings })
+  return Object.assign(withMore(more, collect(lists, bitbucketItem(h, via, me))), { warnings, ...(bgRefused ? { refused: true } : {}) })
 }
 
 /** One Bitbucket pull request in full, in the shape of reviewDetail. */
@@ -5637,6 +5697,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
   const where = await repoWhere(repo)
   const items = []
   const errors = []
+  const refusedHosts = []
   let moreMerged = false
   let mergedTotal = null
   const track = _track || makeTracker()
@@ -5707,7 +5768,10 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
         const sh = serviceHost(p.host)
         const via = p.via === 'git' ? 'git' : 'cli'
         const ctx = cacheOff() || mergedOnly ? null : await ctxFor(p._h, where, via, repo)
-        if (ctx) ctxByHost.set(sh, ctx)
+        if (ctx) {
+          ctxByHost.set(sh, ctx)
+          track.ctxByHost.set(sh, ctx)
+        }
         if (p.provider === 'bitbucket' && ctx && !_composeOnly) {
           const bk = `${ctx.exec}|${ctx.host}`
           bbBefore.set(bk, bbReqCount.get(bk) || 0)
@@ -5722,6 +5786,10 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
         }
         if (p._holdErr && !ctx) {
           track.failedHosts.add(sh)
+          if (mergedOnly && budget.isBackground()) {
+            refusedHosts.push(sh)
+            return
+          }
           errors.push(`${p.host}: ${p._holdErr.message}`)
           return
         }
@@ -5741,6 +5809,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
             }
             items.push(...list)
             moreMerged ||= !!list.more
+            if (list.refused) refusedHosts.push(sh)
             if (list.mergedTotal != null) mergedTotal = (mergedTotal || 0) + list.mergedTotal
             for (const w of list.warnings || []) errors.push(`${p.host}: ${w}`)
           },
@@ -5748,6 +5817,10 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
             if (e?.cacheCleared || cacheClearGen !== startClearGen) return
             track.failedHosts.add(sh)
             if (e?.cliAccountSwitched) return
+            if (mergedOnly && budget.isBackground() && (e instanceof HoldError || e instanceof BudgetError)) {
+              refusedHosts.push(sh)
+              return
+            }
             // Bitbucket: the saved login cannot read pull requests: not signed in for this, so the
             // page shows how to replace the login instead of an error
             if (p.provider === 'bitbucket' && e.data?.kind === 'git-login-denied') return Object.assign(p, { signedIn: false, via: null, problem: e.message })
@@ -5807,7 +5880,6 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
         track.extrasRefreshes.push(existing)
         continue
       }
-      const hostItems = cachedItems.filter((it) => serviceHost(it.host) === hm.host)
       const hObj = hosts.find((x) => serviceHost(x.host) === hm.host) || _fallbackHost || null
       const bk = hm.ctx?.kind === 'bitbucket' ? `${hm.ctx.exec}|${hm.ctx.host}` : null
       const bgBefore = bk ? bbBefore.get(bk) ?? (bbReqCount.get(bk) || 0) : 0
@@ -5816,18 +5888,21 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
           if (stopped || cacheClearGen !== startClearGen || (hm.ctx && hostBlocked(hm.ctx)) || budget.holdUntil(hm.host) > now()) return
           const listKeys = hm.keys.filter((k) => !k.endsWith(',"user"]'))
           if (listKeys.length && listKeys.every((k) => cache?.get(k)?.failed)) return
+          const recomposeTrack = makeTracker()
           const refreshed = await reviewsListUncached(orca, repo, {
             page,
             mergedOnly,
             merged,
             fresh: false,
+            _track: recomposeTrack,
             _composeOnly: true,
             _onlyHost: hm.host,
             _fallbackHost: hObj
           }).catch(() => null)
-          if (stopped || cacheClearGen !== startClearGen) return
-          const targetItems = refreshed ? refreshed.items : hostItems
-          await budget.background(() => fetchExtrasForItems(targetItems, ctxByHost, { notifyOnChange: true, startClearGen }))
+          if (stopped || cacheClearGen !== startClearGen || !refreshed) return
+          const rc = recomposeTrack.ctxByHost.get(hm.host) || null
+          if (!rc || !hm.ctx || rc.exec !== hm.ctx.exec || rc.host !== hm.ctx.host || rc.via !== hm.ctx.via || rc.who !== hm.ctx.who) return
+          await budget.background(() => fetchExtrasForItems(refreshed.items, new Map([[hm.host, hm.ctx]]), { notifyOnChange: true, startClearGen }))
         })
         .catch(() => {})
         .finally(() => {
@@ -5889,7 +5964,18 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
   }
   const hostSet = new Set(providers.map((p) => serviceHost(p.host)))
   const holds = budget.holds().filter((x) => hostSet.has(x.host))
-  return { items, providers, errors, moreMerged, mergedTotal, repoPath: where?.path || null, repoHost: where?.host || null, cache: cacheInfo, holds }
+  return {
+    items,
+    providers,
+    errors,
+    moreMerged,
+    mergedTotal,
+    repoPath: where?.path || null,
+    repoHost: where?.host || null,
+    cache: cacheInfo,
+    holds,
+    ...(refusedHosts.length ? { refusedHosts: [...new Set(refusedHosts)] } : {})
+  }
 }
 
 /** A review item as an API target, and how to reach it (gh/glab or the saved Git login). */
@@ -7469,6 +7555,7 @@ let cacheSalt = null
 let saltP = null
 let inboxChanged = () => {}
 const viaHints = new Map() // exec|host -> 'cli' | 'git'
+const kindHints = new Map() // exec|host -> 'github' | 'gitlab' | 'bitbucket'
 const viaRefreshInFlight = new Set()
 const pendingMetaWrites = new Set()
 const blockedLogins = new Map() // loginPrefix -> blockEpoch
@@ -7587,24 +7674,33 @@ async function whoFor(h, via, cwd, prefetchedCred) {
   return null
 }
 
+function persistViaHints() {
+  if (cacheOff() || !ORCA?.host?.has('storage.set')) return Promise.resolve()
+  const out = Object.fromEntries(viaHints)
+  for (const [k, v] of kindHints) out[`kind|${k}`] = v
+  return trackMetaWrite(storageSet('via', out).catch(() => {}))
+}
+
 async function loadViaHints() {
   viaHints.clear()
+  kindHints.clear()
   const stored = await storageGet('via')
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return
   let dropped = false
   for (const [k, v] of Object.entries(stored)) {
-    const sep = k.lastIndexOf('|')
-    const exec = sep > 0 ? k.slice(0, sep) : ''
+    const isKind = k.startsWith('kind|')
+    const key = isKind ? k.slice(5) : k
+    const sep = key.lastIndexOf('|')
+    const exec = sep > 0 ? key.slice(0, sep) : ''
     const validExec = exec === LOCAL_EXEC || (exec.startsWith(REMOTE_EXEC_PREFIX) && exec.length > REMOTE_EXEC_PREFIX.length)
-    if ((v === 'cli' || v === 'git') && validExec && sep < k.length - 1) {
-      viaHints.set(k, v)
+    if (validExec && sep < key.length - 1 && (isKind ? FORGES.includes(v) : v === 'cli' || v === 'git')) {
+      if (isKind) kindHints.set(key, v)
+      else viaHints.set(key, v)
     } else {
       dropped = true
     }
   }
-  if (dropped && !cacheOff() && ORCA?.host?.has('storage.set')) {
-    await trackMetaWrite(storageSet('via', Object.fromEntries(viaHints)).catch(() => {}))
-  }
+  if (dropped) await persistViaHints()
 }
 
 function saveViaHint(exec, host, route) {
@@ -7614,9 +7710,17 @@ function saveViaHint(exec, host, route) {
   if (prev === next) return
   if (next) viaHints.set(k, next)
   else viaHints.delete(k)
-  if (!cacheOff() && ORCA?.host?.has('storage.set')) {
-    trackMetaWrite(storageSet('via', Object.fromEntries(viaHints)).catch(() => {}))
-  }
+  persistViaHints()
+}
+
+function saveKindHint(exec, host, kind) {
+  const k = `${exec}|${host}`
+  const prev = kindHints.get(k) || null
+  const next = FORGES.includes(kind) ? kind : null
+  if (prev === next) return
+  if (next) kindHints.set(k, next)
+  else kindHints.delete(k)
+  persistViaHints()
 }
 
 function refreshViaHint(h, cwd, oldHint) {
@@ -7866,6 +7970,7 @@ function makeTracker() {
     failedHosts: new Set(),
     directRefreshedHosts: new Set(),
     hostOrder: new Map(), // serviceHost -> observation order when host requests started
+    ctxByHost: new Map(), // serviceHost -> ctx resolved during this list call
     hostMeta: new Map() // loginPrefix -> { ctx, host, fromCache, refreshes, keys, allKeys }
   }
 }
@@ -8260,6 +8365,7 @@ export default function activate(orca) {
   cacheSalt = null
   saltP = null
   viaHints.clear()
+  kindHints.clear()
   viaRefreshInFlight.clear()
   blockedLogins.clear()
   blockedHostLogins.clear()
@@ -8673,7 +8779,10 @@ Click to open Git Control`
   orca.panels.handle('mr.setup', async ({ repo, step } = {}) => mrSetup(orca, req(repo, 'repo'), { step }))
   orca.panels.handle('reviews.list', ({ repo, fresh } = {}) => reviewsList(orca, repo, { fresh }))
   // Show more under All: the next page of merged ones only
-  orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
+  orca.panels.handle('reviews.moreMerged', ({ repo, page, background } = {}) => {
+    const run = () => reviewsList(orca, repo, { page, mergedOnly: true })
+    return background ? budget.background(run) : run()
+  })
   orca.panels.handle('ai.review', async (input = {}) => aiReview(input, AI[input.agent] ? input.agent : await agentSetting()))
   orca.panels.handle('ai.reviewLocal', async (input = {}) => aiReviewLocal(req(input.repo, 'repo'), input, AI[input.agent] ? input.agent : await agentSetting()))
   orca.panels.handle('reviews.act', (input = {}) => reviewAct(input))
