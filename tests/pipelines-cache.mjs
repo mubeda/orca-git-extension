@@ -4192,6 +4192,312 @@ await check('C3 no cache identity: running pipeline finishing posts pipelines.ch
   }
 })
 
+// X1: catch-up read after watch answer with newer time uses cacheOnly and never starts a refresh loop
+await check('X1 watch catch-up read uses cacheOnly and adds no service request', async () => {
+  let t = T0
+  const srv = createPipesServer('gitlab', { count: 5, runningCount: 0 })
+  await srv.listen()
+  const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const repo = makeRepo('x1-gl', remoteUrl, 'gitlab')
+  writeCreds([{ origin, token: 'TOK_X1_GL' }])
+  const cacheDir = newCacheDir('x1-gl')
+  const storage = new Map()
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+  })
+  try {
+    const r1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(r1.items.length === 5 && r1.cache?.fromCache === false && r1.cache?.stored === true, 'initial load cached')
+    const w0 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x1' })
+    assert(w0?.ok === true && w0.at === T0, `expected initial watch at ${T0}, got ${JSON.stringify(w0)}`)
+
+    // Advance past PIPE_MAX_AGE (4s), then do one normal read (may refresh once in background)
+    t += 10_000
+    srv.resetCounts()
+    const r2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(r2.cache?.fromCache === true && r2.cache?.at === T0, `expected cached read at ${T0}, got ${JSON.stringify(r2.cache)}`)
+    let shownAt = r2.cache.at
+    await settlePipes(w)
+    assert(srv.listRequests === 1, `expected 1 background list refresh from normal read, got ${srv.listRequests}`)
+    const reqsAfterFirst = srv.totalRequests
+
+    // Three rounds of watch ping + panel catch-up read (each 10s later, past PIPE_MAX_AGE)
+    let catchUpReads = 0
+    for (let round = 1; round <= 3; round++) {
+      t += 10_000
+      const wa = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x1' })
+      assert(wa?.ok === true && typeof wa.at === 'number', `round ${round}: expected numeric watch at, got ${JSON.stringify(wa)}`)
+      if (wa.at > shownAt) {
+        catchUpReads++
+        const rCatch = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, cacheOnly: true } })
+        assert(rCatch.items?.length === 5, `round ${round}: expected 5 cached items`)
+        assert(rCatch.cache?.fromCache === true && rCatch.cache?.at === wa.at, `round ${round}: expected cache.at ${wa.at}, got ${JSON.stringify(rCatch.cache)}`)
+        assert(Array.isArray(rCatch.holds), `round ${round}: expected holds array`)
+        shownAt = rCatch.cache.at
+        await settlePipes(w)
+      }
+    }
+    assert(catchUpReads === 1, `expected exactly 1 catch-up read (round 1 only), got ${catchUpReads}`)
+    assert(
+      srv.totalRequests === reqsAfterFirst,
+      `expected 0 further service requests after first refresh, got ${srv.totalRequests - reqsAfterFirst}`
+    )
+
+    // Even an explicit cacheOnly read past PIPE_MAX_AGE starts no refresh, while a normal read still does
+    t += 10_000
+    const rStillCached = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, cacheOnly: true } })
+    await settlePipes(w)
+    assert(rStillCached.items?.length === 5 && rStillCached.cache?.fromCache === true, 'explicit cacheOnly read returns cached rows')
+    assert(srv.totalRequests === reqsAfterFirst, `explicit cacheOnly read sent ${srv.totalRequests - reqsAfterFirst} request(s)`)
+
+    // cacheOnly still enforces signed-in account checks (401-blocked login rejects)
+    srv.state.listStatus = 401
+    let err401 = null
+    try {
+      await w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+    } catch (e) {
+      err401 = e
+    }
+    assert(err401 && /401|not allowed/i.test(err401.message), '401 blocked login')
+    let errCacheOnly = null
+    try {
+      await w.handlers.git({ op: 'pipelines', repo, args: { all: true, cacheOnly: true } })
+    } catch (e) {
+      errCacheOnly = e
+    }
+    assert(errCacheOnly && /401|not allowed/i.test(errCacheOnly.message), `cacheOnly must reject when account is blocked, got ${errCacheOnly?.message}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// X2: visible watch detects external CLI account switch without a service request and drops stale account state
+await check('X2 visible watch detects CLI account switch with no service request', async () => {
+  // Part 1: GitHub CLI (gh) account switches from ana to bob outside the plugin
+  {
+    let t = T0
+    const srv = createPipesServer('github', { count: 3, runningCount: 0 })
+    for (let i = 0; i < srv.state.pipes.length; i++) {
+      srv.state.pipes[i].id = 101 + i
+      srv.state.pipes[i].commitTitle = `Account A pipeline ${i + 1}`
+    }
+    await srv.listen()
+    const { apiBase } = providerEnv('github', srv)
+    const repo = makeRepo('x2-gh', 'https://github.com/o/r.git', 'github')
+    writeCreds()
+    const userFile = path.join(W, 'cli-user-x2-gh.txt')
+    fs.writeFileSync(userFile, 'ana')
+    const cacheDir = newCacheDir('x2-gh')
+    const storage = new Map()
+    const w = await startWorker({
+      storage,
+      cacheDir,
+      clock: () => t,
+      env: {
+        GIT_CONTROL_GH_BIN: FAKE_CLI,
+        FAKE_FORGE_KIND: 'github',
+        FAKE_FORGE_URL: apiBase,
+        FAKE_FORGE_CLI_USER_FILE: userFile
+      }
+    })
+    try {
+      const rA = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(rA.items.length === 3 && rA.items.every((x) => x.title.startsWith('Account A')), 'initial load has Account A rows')
+      assert(rA.cache?.stored === true && typeof rA.cache.at === 'number', `expected stored cache for A, got ${JSON.stringify(rA.cache)}`)
+
+      const waA = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x2' })
+      assert(waA?.ok === true && waA.at === rA.cache.at, `expected watch to answer A's time ${rA.cache.at}, got ${JSON.stringify(waA)}`)
+
+      // Switch CLI account to B with no post and switch server rows to B
+      fs.writeFileSync(userFile, 'bob')
+      for (let i = 0; i < srv.state.pipes.length; i++) {
+        srv.state.pipes[i].id = 201 + i
+        srv.state.pipes[i].commitTitle = `Account B pipeline ${i + 1}`
+      }
+      srv.resetCounts()
+      t += 10_000
+
+      const waB = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x2' })
+      assert(waB?.ok === true && waB.at === null, `expected watch to answer at: null after account switch, got ${JSON.stringify(waB)}`)
+      assert(srv.totalRequests === 0, `expected 0 service requests during watch ping, got ${srv.totalRequests}`)
+
+      const rB = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(rB.items.length === 3 && rB.items.every((x) => x.title.startsWith('Account B')), `expected Account B rows, got ${JSON.stringify(rB.items.map((x) => x.title))}`)
+      assert(!rB.items.some((x) => x.title.startsWith('Account A')), 'Account A rows leaked into Account B answer')
+    } finally {
+      await w.mod._test.stop()
+      w.restoreEnv()
+      await srv.close()
+    }
+  }
+
+  // Part 2: GitLab CLI (glab) account switches in config.yml with zero CLI process spawns and zero service requests on ping
+  {
+    let t = T0
+    const srv = createPipesServer('gitlab', { count: 2, runningCount: 0 })
+    for (let i = 0; i < srv.state.pipes.length; i++) {
+      srv.state.pipes[i].id = 301 + i
+      srv.state.pipes[i].commitTitle = `GL Account A ${i + 1}`
+    }
+    await srv.listen()
+    const { host, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+    const repo = makeRepo('x2-gl', remoteUrl, 'gitlab')
+    writeCreds()
+    const glabDir = path.join(W, 'glab-cfg-x2')
+    fs.mkdirSync(glabDir, { recursive: true })
+    const writeGlabCfg = (user) =>
+      fs.writeFileSync(path.join(glabDir, 'config.yml'), `hosts:\n  ${host}:\n    user: ${user}\n    token: dummy\n`)
+    writeGlabCfg('ana')
+    const cliLog = path.join(W, 'cli-log-x2-gl.jsonl')
+    const cacheDir = newCacheDir('x2-gl')
+    const storage = new Map()
+    const w = await startWorker({
+      storage,
+      cacheDir,
+      clock: () => t,
+      env: {
+        GIT_CONTROL_GLAB_BIN: FAKE_CLI,
+        FAKE_FORGE_KIND: 'gitlab',
+        FAKE_FORGE_URL: `http://${host}`,
+        GLAB_CONFIG_DIR: glabDir,
+        FAKE_FORGE_CLI_LOG: cliLog
+      }
+    })
+    try {
+      const rA = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(rA.items.length === 2 && rA.items.every((x) => x.commitTitle.startsWith('GL Account A')), 'initial GL load has Account A rows')
+      const waA = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x2-gl' })
+      assert(waA?.ok === true && waA.at === rA.cache.at, `expected GL watch at ${rA.cache.at}, got ${JSON.stringify(waA)}`)
+
+      // Switch glab config.yml to bob, clear CLI log and server counts
+      writeGlabCfg('bob')
+      for (let i = 0; i < srv.state.pipes.length; i++) {
+        srv.state.pipes[i].id = 401 + i
+        srv.state.pipes[i].sha = `bbb${String(i).padStart(4, '0')}`
+        srv.state.pipes[i].commitTitle = `GL Account B ${i + 1}`
+      }
+      fs.writeFileSync(cliLog, '')
+      srv.resetCounts()
+      t += 10_000
+
+      const waB = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x2-gl' })
+      assert(waB?.ok === true && waB.at === null, `expected GL watch at: null after config switch, got ${JSON.stringify(waB)}`)
+      assert(srv.totalRequests === 0, `expected 0 service requests on GL watch ping, got ${srv.totalRequests}`)
+      assert(fs.readFileSync(cliLog, 'utf8').trim() === '', `expected 0 glab process starts on watch ping, got: ${fs.readFileSync(cliLog, 'utf8')}`)
+
+      const rB = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(rB.items.length === 2 && rB.items.every((x) => x.commitTitle.startsWith('GL Account B')), `expected GL Account B rows, got ${JSON.stringify(rB.items.map((x) => x.commitTitle))}`)
+      assert(!rB.items.some((x) => x.commitTitle.startsWith('GL Account A')), 'GL Account A rows leaked into Account B answer')
+    } finally {
+      await w.mod._test.stop()
+      w.restoreEnv()
+      await srv.close()
+    }
+  }
+})
+
+// X3: watch reports known: false after restart with cache off or no cache identity, and known: true once loaded
+await check('X3 watch reports known false after restart with cache off or no identity', async () => {
+  // Part 1: GITX_CACHE=off
+  {
+    let t = T0
+    const srv = createPipesServer('gitlab', { count: 2, runningCount: 1 })
+    await srv.listen()
+    const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+    const repo = makeRepo('x3-off', remoteUrl, 'gitlab')
+    writeCreds([{ origin, token: 'TOK_X3_OFF' }])
+    const w1 = await startWorker({
+      cacheOff: true,
+      clock: () => t,
+      env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+    })
+    try {
+      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0].state === 'running' && r1.cache?.stored === false, 'worker 1 loaded running uncached list')
+      const wa1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
+      assert(wa1?.ok === true && wa1.at === null && wa1.known === true, `expected known: true on worker 1, got ${JSON.stringify(wa1)}`)
+    } finally {
+      await w1.mod._test.stop()
+      w1.restoreEnv()
+    }
+
+    // Worker restarts with cache off: watch has no state yet -> known: false
+    const w2 = await startWorker({
+      cacheOff: true,
+      clock: () => t,
+      env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+    })
+    try {
+      const waBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
+      assert(waBefore?.ok === true && waBefore.at === null && waBefore.known === false, `expected known: false after restart, got ${JSON.stringify(waBefore)}`)
+
+      // Panel catches up with one read -> worker now knows the running list and watches it to completion
+      const r2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r2.items[0].state === 'running', 'worker 2 loaded running list')
+      const waAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
+      assert(waAfter?.ok === true && waAfter.at === null && waAfter.known === true, `expected known: true after read, got ${JSON.stringify(waAfter)}`)
+
+      srv.state.pipes[0].state = 'passed'
+      w2.posts.length = 0
+      t += 15_000
+      await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
+      await w2.mod._test.tickWatch()
+      assert(w2.posts.some((p) => p.name === 'pipelines.changed' && p.data?.repo === repo), 'worker 2 should post when running pipeline finishes')
+    } finally {
+      await w2.mod._test.stop()
+      w2.restoreEnv()
+      await srv.close()
+    }
+  }
+
+  // Part 2: cache on, no cache identity (GH_TOKEN set)
+  {
+    let t = T0
+    const srv = createPipesServer('github', { count: 2, runningCount: 1 })
+    await srv.listen()
+    const { apiBase } = providerEnv('github', srv)
+    const repo = makeRepo('x3-noid', 'https://github.com/o/r.git', 'github')
+    writeCreds()
+    const cacheDir = newCacheDir('x3-noid')
+    const env = {
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: apiBase,
+      FAKE_FORGE_CLI_USER: 'ana',
+      GH_TOKEN: 'tok-x3-noid'
+    }
+    const w1 = await startWorker({ cacheDir, clock: () => t, env })
+    try {
+      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(r1.items[0].state === 'running' && r1.cache?.stored === false, 'worker 1 unstored with GH_TOKEN')
+      const wa1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
+      assert(wa1?.ok === true && wa1.at === null && wa1.known === true, `expected known: true on worker 1 (no id), got ${JSON.stringify(wa1)}`)
+    } finally {
+      await w1.mod._test.stop()
+      w1.restoreEnv()
+    }
+
+    const w2 = await startWorker({ cacheDir, clock: () => t, env })
+    try {
+      const waBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
+      assert(waBefore?.ok === true && waBefore.at === null && waBefore.known === false, `expected known: false after restart (no id), got ${JSON.stringify(waBefore)}`)
+
+      await w2.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      const waAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
+      assert(waAfter?.ok === true && waAfter.at === null && waAfter.known === true, `expected known: true after read (no id), got ${JSON.stringify(waAfter)}`)
+    } finally {
+      await w2.mod._test.stop()
+      w2.restoreEnv()
+      await srv.close()
+    }
+  }
+})
+
 try {
   fs.rmSync(W, { recursive: true, force: true })
 } catch {}

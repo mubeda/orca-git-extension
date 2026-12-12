@@ -10310,20 +10310,22 @@ function sendPipeWatch(repo, visible) {
       const prevAt = sameRepo ? pipeWatchAt.at : null
       const prevNullReloaded = sameRepo ? pipeWatchAt.nullReloaded : false
       const nextAt = r.at ?? null
-      const shownAt = pipesCache.get(repo)?.data?.cache?.at ?? null
+      const shown = pipesCache.get(repo)?.data || null
+      const shownAt = shown?.cache?.at ?? null
       if (nextAt == null) {
-        if (prevAt != null && shownAt != null && !prevNullReloaded) {
+        const unknownRunning = r.known === false && Boolean(shown?.items?.some((p) => p.state === 'running' || p.state === 'pending'))
+        if (shownAt != null && !prevNullReloaded && (prevAt != null || (unknownRunning && pipesLoading?.repo !== repo))) {
           pipeWatchAt = { repo, at: null, nullReloaded: true }
           pipesDrawnSeq = ++pipesSeq
           refreshPipes(repo, { force: true }).catch(() => {})
         } else {
-          pipeWatchAt = { repo, at: null, nullReloaded: prevNullReloaded }
+          pipeWatchAt = { repo, at: null, nullReloaded: r.known === true ? false : prevNullReloaded }
         }
         return
       }
       pipeWatchAt = { repo, at: nextAt, nullReloaded: false }
       if (shownAt != null && nextAt > shownAt && pipesLoading?.repo !== repo) {
-        refreshPipes(repo, { force: true }).catch(() => {})
+        refreshPipes(repo, { force: true, cacheOnly: true }).catch(() => {})
       }
     })
     .catch(() => {})
@@ -10374,15 +10376,16 @@ function stopPipeWatch() {
   sendPipeWatch(prev, false)
 }
 
-function refreshPipes(repo, { force = false, fresh = false, sync = true } = {}) {
+function refreshPipes(repo, { force = false, fresh = false, cacheOnly = false, sync = true } = {}) {
   if (!repo) return Promise.resolve()
   if (!force && !fresh && pipesLoading?.repo === repo) return pipesLoading.p
   const seq = ++pipesSeq
-  const args = fresh ? { all: true, fresh: true } : { all: true }
+  const args = fresh ? { all: true, fresh: true } : cacheOnly ? { all: true, cacheOnly: true } : { all: true }
   const p = request('git', { op: 'pipelines', repo, args }, 120000)
     .then((data) => {
       if (pipesLoading?.seq === seq) pipesLoading = null
       if (seq < pipesDrawnSeq || repo !== state.repo || state.tab !== 'pipelines') return
+      if (cacheOnly && !Array.isArray(data?.items)) return
       pipesDrawnSeq = seq
       pipeWatchGen++
       const sig = pipesSig(data)

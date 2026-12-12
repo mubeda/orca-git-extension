@@ -3424,6 +3424,131 @@ try {
     }
   })
 
+  await step('X1 pipelines: watch catch-up read sets cacheOnly while pipelines.changed does not', async () => {
+    const t1 = 1_700_000_200_000
+    const t2 = t1 + 10_000
+    const calls = []
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(991, { state: 'passed', title: 'X1 finished row' })], {
+          cache: { at: t1, interval: null, failed: false, fromCache: true, stored: true }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: t1 })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('X1 finished row')).catch(() => false), 'X1 initial row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'X1 initial list handled')
+      await waitWatchHandled(w0 + 1, 'X1 initial watch handled')
+      if (calls[0]?.cacheOnly) throw new Error('initial reopen read set cacheOnly: ' + JSON.stringify(calls[0]))
+
+      // Watch answer with newer time triggers a catch-up read with cacheOnly: true
+      calls.length = 0
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(991, { state: 'passed', title: 'X1 finished row' })], {
+          cache: { at: t2, interval: null, failed: false, fromCache: true, stored: true }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: t2 })
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'X1 newer watch handled')
+      await waitPipesHandled(p0 + 2, 'X1 watch catch-up read handled')
+      if (calls.length !== 1) throw new Error(`expected 1 watch catch-up read, got ${calls.length}`)
+      if (calls[0]?.cacheOnly !== true) throw new Error('watch catch-up read did not set cacheOnly: true: ' + JSON.stringify(calls[0]))
+      if (calls[0]?.fresh) throw new Error('watch catch-up read set fresh: ' + JSON.stringify(calls[0]))
+
+      // pipelines.changed post triggers a normal read without cacheOnly
+      calls.length = 0
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await waitPipesHandled(p0 + 3, 'X1 pipelines.changed read handled')
+      if (calls.length !== 1) throw new Error(`expected 1 pipelines.changed read, got ${calls.length}`)
+      if (calls[0]?.cacheOnly) throw new Error('pipelines.changed read unexpectedly set cacheOnly: ' + JSON.stringify(calls[0]))
+      if (calls[0]?.fresh) throw new Error('pipelines.changed read unexpectedly set fresh: ' + JSON.stringify(calls[0]))
+    } finally {
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('X3 pipelines: running list reloads once on watch known false and not again for same unknown state', async () => {
+    const t1 = 1_700_000_220_000
+    const t2 = t1 + 10_000
+    const calls = []
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(995, { state: 'running', title: 'X3 running initial' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null, known: true })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('X3 running initial')).catch(() => false), 'X3 initial running row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'X3 initial list handled')
+      await waitWatchHandled(w0 + 1, 'X3 initial watch handled')
+      if (calls.length !== 1) throw new Error(`expected 1 initial read, got ${calls.length}`)
+
+      // Heartbeat while worker knows the list: no extra read
+      if (!(await fireWatchHeartbeat())) throw new Error('no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'X3 known true heartbeat handled')
+      if (calls.length !== 1) throw new Error(`known: true triggered unexpected read: ${calls.length}`)
+
+      // Worker restarted (known: false): panel reads once (normal read, not cacheOnly)
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(995, { state: 'running', title: 'X3 running recovered' })], {
+          cache: { at: t2, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'X3 first known false handled')
+      await waitPipesHandled(p0 + 2, 'X3 recovery read handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('X3 running recovered')).catch(() => false), 'X3 recovered row drawn', 3000)
+      if (calls.length !== 2) throw new Error(`expected 1 recovery read on known: false, got ${calls.length - 1}`)
+      if (calls[1]?.cacheOnly || calls[1]?.fresh) throw new Error('X3 recovery read sent wrong args: ' + JSON.stringify(calls[1]))
+
+      // Second known: false for the same unknown state does not read again
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 4, 'X3 second known false handled')
+      if (calls.length !== 2) throw new Error(`repeated known: false triggered extra read: ${calls.length}`)
+
+      // Finished list does not reload on known: false
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(995, { state: 'passed', title: 'X3 finished row' })], {
+          cache: { at: t2 + 5000, interval: null, failed: false, fromCache: false, stored: false }
+        })
+      )
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await waitPipesHandled(p0 + 3, 'X3 finished list handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('X3 finished row')).catch(() => false), 'X3 finished row drawn', 3000)
+      pipeWatchOverride = () => ({ ok: true, at: null, known: true })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 5, 'X3 finished known true handled')
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 6, 'X3 finished known false handled')
+      if (calls.length !== 3) throw new Error(`finished list reloaded on known: false: calls=${calls.length}`)
+    } finally {
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
   if (errors.length) results.push([false, 'page errors: ' + errors.join(' | ')]), console.log('FAIL  page errors', errors)
 } catch (e) {
   results.push([false, 'crash'])

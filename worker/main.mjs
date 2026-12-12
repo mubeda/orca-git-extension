@@ -2259,9 +2259,12 @@ function syncPipeWatchState(watchKey, meta) {
   if (!watch) return
   if (merged.kind) watch.kind = merged.kind
   if (merged.host) watch.host = merged.host
+  if (merged.rawHost) watch.rawHost = merged.rawHost
+  if (merged.protocol) watch.protocol = merged.protocol
   if (merged.projectPath) watch.projectPath = merged.projectPath
-  if (merged.cacheKey) watch.cacheKey = merged.cacheKey
-  if (merged.who) watch.who = merged.who
+  if ('via' in meta) watch.via = meta.via
+  if ('cacheKey' in meta) watch.cacheKey = meta.cacheKey
+  if ('who' in meta) watch.who = meta.who
   watch.hasRunning = !!merged.hasRunning
   if ('sig' in merged) watch.lastSig = merged.sig
   if (merged.perCycle > 0) watch.perCycle = merged.perCycle
@@ -2357,6 +2360,37 @@ async function tickPipeWatches() {
   if (jobs.length) await Promise.allSettled(jobs)
 }
 
+async function pipeWatchAccountCheck(repo, meta, watch) {
+  const who = meta?.who || watch?.who || null
+  const ck = watch?.cacheKey || meta?.cacheKey || null
+  if (!who && !ck) return { ok: true, currentWho: null }
+  const exec = meta?.exec || watch?.exec || execKey()
+  const host = meta?.host || watch?.host || null
+  const kind = meta?.kind || watch?.kind || null
+  const via = meta?.via || watch?.via || null
+  if (host) {
+    const hint = !cacheOff() ? viaHints.get(`${exec}|${host}`) || null : null
+    if (via && hint && hint !== via) return { ok: false, currentWho: null }
+    if (who && hostBlocked({ exec, host, who })) return { ok: false, currentWho: null }
+  }
+  if (!who) return { ok: true, currentWho: null }
+  if (via === 'cli') {
+    const currentWho = await onHost(exec === 'local' ? null : exec, () =>
+      kind === 'github' ? ghConfigUser(host) : kind === 'gitlab' ? glabConfigUser(host) : null
+    )
+    return { ok: currentWho === who, currentWho }
+  }
+  if (via === 'git' && host) {
+    const currentWho = await whoFor(
+      { kind, host: meta?.rawHost || watch?.rawHost || host, protocol: meta?.protocol || watch?.protocol || 'https' },
+      'git',
+      repo
+    )
+    return { ok: currentWho === who, currentWho }
+  }
+  return { ok: true, currentWho: who }
+}
+
 async function pipelinesWatch(repo, { visible, id } = {}) {
   repo = req(repo, 'repo')
   const surfaceId = String(id || 'default')
@@ -2365,9 +2399,36 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
   const watchKey = `${exec}|${repo}`
   const locator = toLocator(repo)
   let meta = pipeRepoMeta.get(watchKey) || null
-  if (!meta && visible && !cacheOff() && cache) {
+  let watch = pipeWatches.get(watchKey) || null
+  let droppedAccount = false
+  if (visible && (meta || watch)) {
+    const checkedWho = meta?.who || watch?.who || null
+    const idCheck = await pipeWatchAccountCheck(repo, meta, watch)
+    meta = pipeRepoMeta.get(watchKey) || null
+    watch = pipeWatches.get(watchKey) || null
+    if (!idCheck.ok) {
+      const sameStored = !checkedWho || (meta?.who ?? watch?.who ?? null) === checkedWho
+      if (sameStored) {
+        droppedAccount = true
+        pipeRepoMeta.delete(watchKey)
+        meta = null
+        if (watch) {
+          if (idCheck.currentWho === null && watch.hasRunning) {
+            watch.cacheKey = null
+            watch.who = null
+            watch.via = null
+            watch.lastSig = null
+          } else {
+            dropWatch(watch)
+            watch = null
+          }
+        }
+      }
+    }
+  }
+  if (!meta && !droppedAccount && visible && !cacheOff() && cache) {
     try {
-      const { w, ctx } = await pipeTargetAndCtx(repo, true, false)
+      const { w, via, ctx } = await pipeTargetAndCtx(repo, true, false, false)
       const ck = ctx ? cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path }) : null
       const blocked = Boolean(ctx && hostBlocked(ctx))
       const entry = !blocked && ck ? cache.get(ck) : null
@@ -2377,7 +2438,10 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
         exec,
         kind: w.kind,
         host: serviceHost(w.host),
+        rawHost: w.host,
+        protocol: w.protocol,
         projectPath: w.path,
+        via: ctx?.via || via || null,
         cacheKey: ck,
         who: ctx?.who || null,
         hasRunning: !blocked && runCnt > 0,
@@ -2387,7 +2451,7 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
       pipeRepoMeta.set(watchKey, meta)
     } catch {}
   }
-  let watch = pipeWatches.get(watchKey)
+  watch = pipeWatches.get(watchKey) || null
   if (visible) {
     if (!watch) {
       watch = {
@@ -2398,7 +2462,10 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
         locator,
         kind: meta?.kind || null,
         host: meta?.host || null,
+        rawHost: meta?.rawHost || null,
+        protocol: meta?.protocol || null,
         projectPath: meta?.projectPath || null,
+        via: meta?.via || null,
         cacheKey: meta?.cacheKey || null,
         who: meta?.who || null,
         surfaces: new Map(),
@@ -2417,7 +2484,10 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
       if (meta) {
         watch.kind = meta.kind || watch.kind
         watch.host = meta.host || watch.host
+        watch.rawHost = meta.rawHost || watch.rawHost
+        watch.protocol = meta.protocol || watch.protocol
         watch.projectPath = meta.projectPath || watch.projectPath
+        watch.via = meta.via || watch.via
         watch.cacheKey = meta.cacheKey || watch.cacheKey
         watch.who = meta.who || watch.who
         watch.hasRunning = !!meta.hasRunning
@@ -2452,7 +2522,8 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
   }
   const ck = watch?.cacheKey || meta?.cacheKey || null
   const at = !cacheOff() && ck && cache ? (cache.get(ck)?.at ?? null) : null
-  return { ok: true, at }
+  const known = at !== null || Boolean(watch?.lastSig || meta?.sig)
+  return { ok: true, at, known }
 }
 const pipeHoldsFor = (host) => {
   const sh = serviceHost(host)
@@ -2585,7 +2656,7 @@ function isPipeAbortErr(err, via) {
   return false
 }
 
-async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false) {
+async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false, allowHintRefresh = true) {
   const remote = await defaultRemote(repo)
   if (!remote) throw new GitError('This repository has no remote')
   const w = await remoteWhere(repo, remote)
@@ -2598,10 +2669,10 @@ async function pipeTargetAndCtx(repo, useHints, needDetailCtx = false) {
     const cli = cliFor(w.kind)
     if (hint === 'cli' && cli) {
       via = 'cli'
-      refreshViaHint(w, repo, 'cli')
+      if (allowHintRefresh) refreshViaHint(w, repo, 'cli')
     } else if (hint === 'git' && (await hasGitLogin(w, repo))) {
       via = 'git'
-      if (cli) refreshViaHint(w, repo, 'git')
+      if (cli && allowHintRefresh) refreshViaHint(w, repo, 'git')
     }
   }
   if (!via) {
@@ -2943,7 +3014,7 @@ async function fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx, stats
     .map((it) => ({ ...it, by: it.by || '', duration: it.duration ?? null }))
 }
 
-async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq = 0, _fromWatch = false, _watch = null } = {}) {
+async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = false, _afterActionSeq = 0, _fromWatch = false, _watch = null } = {}) {
   const startClearGen = cacheClearGen
   if (!all || sha) {
     const { w, via } = await pipeTarget(repo)
@@ -2955,7 +3026,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
     if (cacheClearGen !== startClearGen) throw clearedError()
     return { ...pipeShell(w, b), items }
   }
-  const { w, via, ctx } = await pipeTargetAndCtx(repo, true, !light)
+  const { w, via, ctx } = await pipeTargetAndCtx(repo, true, !light, !cacheOnly)
   if (cacheClearGen !== startClearGen) throw clearedError()
   const repoLocator = toLocator(repo)
   const watchKey = `${execKey()}|${repo}`
@@ -2969,6 +3040,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
     holds: pipeHoldsFor(w.host)
   })
   if (!ctx || cacheOff() || !cache) {
+    if (cacheOnly && !fresh) return wrapAnswer(null, { at: null, failed: false, fromCache: false, stored: false })
     const shouldStop =
       _fromWatch && _watch
         ? () => {
@@ -2991,7 +3063,10 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
       exec: execKey(),
       kind: w.kind,
       host: serviceHost(w.host),
+      rawHost: w.host,
+      protocol: w.protocol,
       projectPath: w.path,
+      via: ctx?.via || via || null,
       cacheKey: null,
       who: ctx?.who || null,
       hasRunning: runCnt > 0,
@@ -3006,7 +3081,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
   const key = cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'pipes', id: w.path })
   const noteMeta = (rows, at, perCycle) => {
     const runCnt = Array.isArray(rows) ? rows.filter((r) => isPipeRunning(r?.state)).length : 0
-    syncPipeWatchState(watchKey, { exec: ctx.exec, kind: w.kind, host: serviceHost(w.host), projectPath: w.path, cacheKey: key, who: ctx.who, hasRunning: runCnt > 0, at, perCycle })
+    syncPipeWatchState(watchKey, { exec: ctx.exec, kind: w.kind, host: serviceHost(w.host), rawHost: w.host, protocol: w.protocol, projectPath: w.path, via: ctx.via, cacheKey: key, who: ctx.who, hasRunning: runCnt > 0, at, perCycle })
   }
   const syncAcceptedFromCache = (perCycleSeq, perCycleVal) => {
     if (stopped || !cache || cacheClearGen !== startClearGen) return
@@ -3043,6 +3118,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
         noteMeta(entry.value.rows, entry.at, 0)
         return wrapAnswer(entry.value.rows, { at: entry.at, failed: entry.failed, fromCache: true, stored: true })
       }
+      if (cacheOnly) return wrapAnswer(null, { at: null, failed: false, fromCache: false, stored: false })
     }
     const startBlockCount = loginBlockCounter(ctx)
     try {
@@ -3068,6 +3144,13 @@ async function pipelines(repo, { branch, sha, all, light, fresh, _afterActionSeq
   }
   const existing = cache.get(key)
   if (existing && existing.value?.full !== true) cache.delete(key)
+  if (cacheOnly && !fresh) {
+    if (existing && existing.value?.full === true && Array.isArray(existing.value.rows)) {
+      noteMeta(existing.value.rows, existing.at, 0)
+      return wrapAnswer(existing.value.rows, { at: existing.at, failed: existing.failed, fromCache: true, stored: true })
+    }
+    return wrapAnswer(null, { at: null, failed: false, fromCache: false, stored: false })
+  }
   if (fresh && _afterActionSeq > 0) {
     let cur
     while ((cur = forcedPipesInFlight.get(key)) && cur.seq < _afterActionSeq) {
