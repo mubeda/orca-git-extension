@@ -1540,11 +1540,61 @@ function isValidEtagBody(etagKey, json) {
   if (etagKey.startsWith('github:pull:')) {
     return !Array.isArray(json) && typeof json.head?.sha === 'string' && json.head.sha.length > 0
   }
-  return true
+  return false
+}
+
+function trimEtagBody(etagKey, json) {
+  if (etagKey.startsWith('pipes:') || etagKey.startsWith('github:runs:')) {
+    return {
+      workflow_runs: json.workflow_runs.map((x) => {
+        const o = { id: x.id }
+        if (x.name !== undefined) o.name = x.name
+        if (x.display_title) o.display_title = x.display_title
+        else if (typeof x.head_commit?.message === 'string') o.head_commit = { message: x.head_commit.message.split('\n')[0] }
+        if (x.status !== undefined) o.status = x.status
+        if (x.conclusion !== undefined) o.conclusion = x.conclusion
+        if (x.head_branch !== undefined) o.head_branch = x.head_branch
+        if (x.head_sha !== undefined) o.head_sha = x.head_sha
+        if (x.event !== undefined) o.event = x.event
+        if (typeof x.actor?.login === 'string') o.actor = { login: x.actor.login }
+        if (x.run_started_at !== undefined) o.run_started_at = x.run_started_at
+        if (x.created_at !== undefined) o.created_at = x.created_at
+        if (x.updated_at !== undefined) o.updated_at = x.updated_at
+        if (x.html_url !== undefined) o.html_url = x.html_url
+        return o
+      })
+    }
+  }
+  if (etagKey.startsWith('github:reviews:')) {
+    return json.map((r) => {
+      const o = {}
+      if (typeof r.user?.login === 'string' && r.user.login) o.user = { login: r.user.login }
+      if (r.state !== undefined) o.state = r.state
+      return o
+    })
+  }
+  if (etagKey.startsWith('github:check-runs:')) {
+    return {
+      check_runs: json.check_runs.map((c) => {
+        const o = {}
+        if (c.status !== undefined) o.status = c.status
+        if (c.conclusion !== undefined) o.conclusion = c.conclusion
+        if (c.completed_at !== undefined) o.completed_at = c.completed_at
+        return o
+      })
+    }
+  }
+  if (etagKey.startsWith('github:pull:')) {
+    return {
+      ...(json.number !== undefined ? { number: json.number } : {}),
+      head: { sha: json.head.sha }
+    }
+  }
+  return undefined
 }
 
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey, validate, etagOut, startClearGen } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, ctx, etagKey, etagOut, startClearGen } = {}) {
   const hasClearGen = startClearGen !== undefined
   const clearGen = hasClearGen ? startClearGen : cacheClearGen
   if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
@@ -1570,7 +1620,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   const storedEtag = ek ? cache.get(ek)?.value || null : null
   const sentEtag = storedEtag?.etag || null
   const sentBody = storedEtag && 'body' in storedEtag ? storedEtag.body : undefined
-  const runOpts = where.kind === 'bitbucket' ? { scope, who: `${currentHost() || 'local'}|${host}`, hourly: BITBUCKET_HOURLY } : { scope }
+  const runOpts = where.kind === 'bitbucket' ? { scope, who: `${execKey()}|${host}`, hourly: BITBUCKET_HOURLY } : { scope }
   const send = (auth, extraHeaders = {}) => {
     for (const v of Object.values(auth || {})) if (typeof v === 'string' && v) sentAuthValues.push(v)
     return budget
@@ -1646,14 +1696,26 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
       throw Object.assign(new GitError(blk?.message || `Sign-in error for ${where.host} (HTTP 401)`), { status: 401 })
     }
     const current = cache.get(ek)?.value || null
-    const okSent =
-      current !== null &&
-      sentBody !== undefined &&
-      (typeof validate === 'function' ? validate(sentBody) : isValidEtagBody(etagKey, sentBody))
+    const okSent = current !== null && sentBody !== undefined && isValidEtagBody(etagKey, sentBody)
     if (okSent) {
+      const trimmed = trimEtagBody(etagKey, sentBody)
       const exec = ctx?.exec || execKey()
       if (isHostPossiblyBlocked(exec, host)) clearBlock(ctx, reqEpoch)
-      return sentBody
+      if (
+        trimmed !== undefined &&
+        current.etag === sentEtag &&
+        JSON.stringify(current.body) !== JSON.stringify(trimmed) &&
+        !stopped &&
+        !hostBlocked(ctx) &&
+        cacheClearGen === clearGen
+      ) {
+        if (etagOut && typeof etagOut === 'object') {
+          etagOut.pending = { ek, value: { etag: sentEtag, body: trimmed }, gen: etagGen, startBlockCount, startClearGen: clearGen, committed: false }
+        } else {
+          cache.set(ek, { etag: sentEtag, body: trimmed }, { at: now(), gen: etagGen })
+        }
+      }
+      return trimmed ?? sentBody
     }
     if (current && current.etag === sentEtag) cache.delete(ek)
     res = await send(pat ? { 'PRIVATE-TOKEN': cred.token } : { Authorization: `Bearer ${cred.token}` })
@@ -1697,12 +1759,13 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
       }
       if (ek && res.status === 200) {
         const etag = res.headers.get('etag')
-        const okBody = typeof validate === 'function' ? validate(json) : isValidEtagBody(etagKey, json)
-        if (etag && okBody && !stopped && !hostBlocked(ctx) && cacheClearGen === clearGen) {
+        const okBody = isValidEtagBody(etagKey, json)
+        const storedBody = okBody ? trimEtagBody(etagKey, json) : undefined
+        if (etag && okBody && storedBody !== undefined && !stopped && !hostBlocked(ctx) && cacheClearGen === clearGen) {
           if (etagOut && typeof etagOut === 'object') {
-            etagOut.pending = { ek, value: { etag, body: json }, gen: etagGen, startBlockCount, startClearGen: clearGen, committed: false }
+            etagOut.pending = { ek, value: { etag, body: storedBody }, gen: etagGen, startBlockCount, startClearGen: clearGen, committed: false }
           } else {
-            cache.set(ek, { etag, body: json }, { at: now(), gen: etagGen })
+            cache.set(ek, { etag, body: storedBody }, { at: now(), gen: etagGen })
           }
         }
       }
@@ -2393,7 +2456,7 @@ async function pipeWatchAccountCheck(repo, meta, watch) {
   }
   if (!who) return { ok: true, currentWho: null }
   if (via === 'cli') {
-    const currentWho = await onHost(exec === 'local' ? null : exec, () =>
+    const currentWho = await onHost(execToHost(exec), () =>
       kind === 'github' ? slow(`watch-gh-user|${serviceHost(host)}`, () => ghConfigUser(host), 30_000) : kind === 'gitlab' ? glabConfigUser(host) : null
     )
     return { ok: currentWho === who, currentWho }
@@ -5238,6 +5301,17 @@ const PERM_TTL_MS = 24 * 3600_000
 const permInFlight = new Map() // cacheKey -> Promise<value>
 const extrasRefreshInFlight = new Map() // loginPrefix -> Promise
 const lastRepoByHost = new Map() // exec|host -> repo path
+const inboxExecsByHost = new Map() // serviceHost -> Set<exec>
+function recordInboxExec(exec, host) {
+  if (!exec || !host) return
+  const sh = serviceHost(host)
+  let set = inboxExecsByHost.get(sh)
+  if (!set) {
+    set = new Set()
+    inboxExecsByHost.set(sh, set)
+  }
+  set.add(exec)
+}
 function mrRecordKey(ctx, it) {
   return cacheKey({ exec: ctx.exec, host: ctx.host, who: ctx.who, kind: 'mr', id: it.url })
 }
@@ -5574,6 +5648,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
   if (_onlyHost) hosts = hosts.filter((x) => serviceHost(x.host) === _onlyHost)
   const install = canInstall()
   const exec = execKey()
+  if (where) recordInboxExec(exec, where.host)
   if (repo && where) lastRepoByHost.set(`${exec}|${serviceHost(where.host)}`, repo)
   // via: 'gh' | 'glab' (the CLI is signed in) or 'git' (the saved Git login), null when neither
   const providers = (await Promise.all(
@@ -5618,7 +5693,13 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
   )).filter((p, _, all) => !(p._h.implied && !p.signedIn && all.length > 1)) // no "Connect github.com" for someone whose repositories are all elsewhere (Bitbucket, GitLab)
   const ctxByHost = new Map()
   const bbBefore = new Map()
-  for (const p of providers) if (p.signedIn) track.signedInHosts.add(serviceHost(p.host))
+  for (const p of providers) {
+    if (p.signedIn) {
+      const sh = serviceHost(p.host)
+      track.signedInHosts.add(sh)
+      recordInboxExec(exec, sh)
+    }
+  }
   await Promise.all(
     providers
       .filter((p) => p.signedIn)
@@ -5703,7 +5784,24 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
   // When a cached host started a background refresh, refresh its per-item extras once those lists finish.
   if (!_composeOnly) {
     for (const [loginKey, hm] of track.hostMeta) {
-      if (!hm.fromCache || !hm.refreshes.length) continue
+      if (!hm.refreshes.length) continue
+      if (hm.staleKeys.length) {
+        const staleKeys = hm.staleKeys
+        const staleP = Promise.allSettled(hm.refreshes).then(() => {
+          if (stopped || cacheClearGen !== startClearGen || !cache || (hm.ctx && hostBlocked(hm.ctx))) return
+          if (
+            !staleKeys.some(([, , cs]) => cs?.posted) &&
+            staleKeys.some(([k, servedAt]) => {
+              const e = cache.get(k)
+              return e && !e.failed && e.at > servedAt
+            })
+          ) {
+            inboxChanged(hm.ctx)
+          }
+        })
+        track.extrasRefreshes.push(staleP)
+      }
+      if (!hm.fromCache) continue
       const existing = extrasRefreshInFlight.get(loginKey)
       if (existing) {
         track.extrasRefreshes.push(existing)
@@ -7382,8 +7480,17 @@ function cacheOff() {
   return process.env.GITX_CACHE === 'off' && !process.env.GITX_CACHE_DIR
 }
 
+const LOCAL_EXEC = 'local'
+const REMOTE_EXEC_PREFIX = 'ssh:'
+
 function execKey() {
-  return currentHost() || 'local'
+  const h = currentHost()
+  return h ? `${REMOTE_EXEC_PREFIX}${h}` : LOCAL_EXEC
+}
+
+function execToHost(exec) {
+  if (!exec || exec === LOCAL_EXEC) return null
+  return exec.startsWith(REMOTE_EXEC_PREFIX) ? exec.slice(REMOTE_EXEC_PREFIX.length) : exec
 }
 
 function trackMetaWrite(p) {
@@ -7484,8 +7591,19 @@ async function loadViaHints() {
   viaHints.clear()
   const stored = await storageGet('via')
   if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return
+  let dropped = false
   for (const [k, v] of Object.entries(stored)) {
-    if (v === 'cli' || v === 'git') viaHints.set(k, v)
+    const sep = k.lastIndexOf('|')
+    const exec = sep > 0 ? k.slice(0, sep) : ''
+    const validExec = exec === LOCAL_EXEC || (exec.startsWith(REMOTE_EXEC_PREFIX) && exec.length > REMOTE_EXEC_PREFIX.length)
+    if ((v === 'cli' || v === 'git') && validExec && sep < k.length - 1) {
+      viaHints.set(k, v)
+    } else {
+      dropped = true
+    }
+  }
+  if (dropped && !cacheOff() && ORCA?.host?.has('storage.set')) {
+    await trackMetaWrite(storageSet('via', Object.fromEntries(viaHints)).catch(() => {}))
   }
 }
 
@@ -7560,7 +7678,7 @@ async function ctxFor(h, where, via, cwd) {
 
 async function cliIdentityStillMatches(ctx) {
   if (!ctx || ctx.via !== 'cli') return true
-  const currentWho = await onHost(ctx.exec === 'local' ? null : ctx.exec, () =>
+  const currentWho = await onHost(execToHost(ctx.exec), () =>
     ctx.kind === 'github' ? ghConfigUser(ctx.host) : ctx.kind === 'gitlab' ? glabConfigUser(ctx.host) : null
   )
   return currentWho === ctx.who
@@ -7627,7 +7745,7 @@ function blockHost(ctx, reason) {
   blockedHostLogins.set(lk, blk)
 
   const seenExecs = new Set([ctx.exec])
-  const execs = new Set([ctx.exec, 'local'])
+  const execs = new Set([ctx.exec, LOCAL_EXEC])
   const memExecs = knownLoginExecs.get(lk)
   if (memExecs)
     for (const ex of memExecs) {
@@ -7770,14 +7888,19 @@ function recordTrack(track, ctx, r) {
     const key = loginPrefix(ctx)
     let hm = track.hostMeta.get(key)
     if (!hm) {
-      hm = { ctx, host: ctx.host, fromCache: true, refreshes: [], keys: [], allKeys: [] }
+      hm = { ctx, host: ctx.host, fromCache: true, refreshes: [], keys: [], allKeys: [], staleKeys: [] }
       track.hostMeta.set(key, hm)
     }
     if (!r.fromCache) hm.fromCache = false
     if (r.key && !hm.allKeys.includes(r.key)) hm.allKeys.push(r.key)
     if (r.refresh) {
       hm.refreshes.push(r.refresh)
-      if (r.key) hm.keys.push(r.key)
+      if (r.key) {
+        hm.keys.push(r.key)
+        if (r.fromCache && !r.miss && r.at > 0 && now() - r.at > 2 * iv) {
+          hm.staleKeys.push([r.key, r.at, r.changeState])
+        }
+      }
     }
   }
 }
@@ -7873,8 +7996,10 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
         return t - ref >= Math.max(1, interval - pollJitter)
       }
     : undefined
+  const changeState = { posted: false }
   const onChange = () => {
     if (cacheClearGen !== startClearGen) return
+    changeState.posted = true
     inboxChanged(ctx)
   }
   const onError = (k, err) => {
@@ -7927,8 +8052,8 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
       const blk = getBlockedInfo(ctx)
       throw Object.assign(new GitError(blk?.message || `Sign-in error for ${ctx.host} (HTTP 401)`), { status: 401, blockMoved: true })
     }
-    if (fetchErr && res.fromCache) return { ...res, key, error: fetchErr }
-    return { ...res, key }
+    if (fetchErr && res.fromCache) return { ...res, key, changeState, error: fetchErr }
+    return { ...res, key, changeState }
   } catch (e) {
     const actualErr = fetchErr && isLimitError(fetchErr) && e?.httpStatus === 403 ? fetchErr : e
     if (!hadCached && !stopped && !actualErr?.cacheCleared && cacheClearGen === startClearGen && !actualErr?.cliAccountSwitched && !(actualErr instanceof HoldError) && !(actualErr instanceof BudgetError) && !isLimitError(actualErr) && actualErr?.status !== 401 && !(actualErr?.status === 403 && !isLimitError(actualErr))) {
@@ -8152,6 +8277,7 @@ export default function activate(orca) {
   permInFlight.clear()
   extrasRefreshInFlight.clear()
   lastRepoByHost.clear()
+  inboxExecsByHost.clear()
   bbReqCount.clear()
   bbLastPerCycle.clear()
   ghLogin.clear()
@@ -8177,9 +8303,20 @@ export default function activate(orca) {
   cacheClearGen = 0
   const onHoldChange = (host) => {
     if (stopped) return
-    const cur = execKey()
-    if (cur !== 'local') inboxChanged({ exec: cur })
-    inboxChanged({ exec: 'local' })
+    const execs = new Set([LOCAL_EXEC, execKey()])
+    if (host) {
+      const sh = serviceHost(host)
+      const seen = inboxExecsByHost.get(sh)
+      if (seen) for (const ex of seen) execs.add(ex)
+      const suffix = `|${sh}`
+      for (const k of viaHints.keys()) if (k.endsWith(suffix)) execs.add(k.slice(0, -suffix.length))
+      for (const k of lastRepoByHost.keys()) if (k.endsWith(suffix)) execs.add(k.slice(0, -suffix.length))
+      const prefix = `${sh}|`
+      for (const [lk, set] of knownLoginExecs) {
+        if (lk.startsWith(prefix)) for (const ex of set) execs.add(ex)
+      }
+    }
+    for (const ex of execs) inboxChanged({ exec: ex })
     pipesHoldChanged(host)
   }
   budget = createBudget({ now, storageGet, storageSet, log: (m) => orca.log(m), onHoldChange })
@@ -8724,13 +8861,13 @@ Click to open Git Control`
     const exec = ctx?.exec || execKey()
     if (forcePaint) forcePaintExecs.add(exec)
     if (changedTimers.has(exec)) return
-    const isRemote = exec !== 'local'
+    const remoteHost = execToHost(exec)
     const id = trackTimeout(async () => {
       changedTimers.delete(exec)
       const mustPaint = forcePaintExecs.delete(exec)
       if (stopped) return
-      if (isRemote) {
-        orca.panels.post?.('reviews.changed', { host: exec })
+      if (remoteHost !== null) {
+        orca.panels.post?.('reviews.changed', { host: remoteHost })
         return
       }
       orca.panels.post?.('reviews.changed', {})

@@ -77,6 +77,7 @@ async function startWorker({
   cacheDir,
   cacheOff = false,
   inboxInterval = 200,
+  onPost = null,
   env = {}
 } = {}) {
   const prevEnv = {}
@@ -105,7 +106,10 @@ async function startWorker({
   const orca = {
     panels: {
       handle: (n, f) => (handlers[n] = f),
-      post: (name, data) => posts.push({ name, data })
+      post: (name, data) => {
+        posts.push({ name, data })
+        onPost?.(name, data)
+      }
     },
     host: {
       has: (n) => {
@@ -308,8 +312,8 @@ await check('4.1c two machines', async () => {
     const ctxB = await w.mod._test.onHost('srv-b', () => w.mod._test.ctxFor(h, null, 'git'))
     const ctxL = await w.mod._test.ctxFor(h, null, 'git')
     assert(ctxA && ctxB && ctxL, 'all three contexts should resolve')
-    assert(ctxA.exec === 'srv-a', `expected exec srv-a, got ${ctxA.exec}`)
-    assert(ctxB.exec === 'srv-b', `expected exec srv-b, got ${ctxB.exec}`)
+    assert(ctxA.exec === 'ssh:srv-a', `expected exec ssh:srv-a, got ${ctxA.exec}`)
+    assert(ctxB.exec === 'ssh:srv-b', `expected exec ssh:srv-b, got ${ctxB.exec}`)
     assert(ctxL.exec === 'local', `expected exec local, got ${ctxL.exec}`)
     assert(ctxA.who !== ctxB.who && ctxA.who !== ctxL.who && ctxB.who !== ctxL.who, 'distinct tokens must produce distinct identities')
   } finally {
@@ -3027,14 +3031,18 @@ await check('4.5a nothing changed', async () => {
   try {
     const r1 = await w.handlers['reviews.list']({ repo })
     assert(r1.items.length === 1 && r1.items[0].ci === 'passed' && r1.items[0].myApproved === true, 'initial load populated PR 1')
-    const at1 = r1.cache.at
-    // Flush the 100ms debounce timer from the initial cold load before counting refresh posts
+    // Refresh the list at 12m so its copy is within 2x the 3m interval when the 15m CI recheck runs
+    t += 12 * 60_000 + 1000
+    const mid = await w.mod._test.reviewsListSettled(w.orca, repo)
+    const rMid = await mid.settled
+    const at1 = rMid.cache.at
+    // Flush the 100ms debounce timer before counting ordinary 304 refresh posts
     await new Promise((r) => setTimeout(r, 150))
     const postsBefore = w.posts.filter((p) => p.name === 'reviews.changed').length
 
-    // Advance 15 minutes so CI (pull + check-runs) is rechecked while updated_at is unchanged
+    // Advance 3 minutes (past 15 minutes since initial CI check, within 2x interval) so CI (pull + check-runs) is rechecked while updated_at is unchanged
     srv.resetCounts()
-    t += 15 * 60_000 + 1000
+    t += 3 * 60_000 + 1000
     const { settled } = await w.mod._test.reviewsListSettled(w.orca, repo)
     const r2 = await settled
     await new Promise((r) => setTimeout(r, 150))
@@ -5245,6 +5253,450 @@ await check('F3 GitHub CI permanent 403/404 lets answering half decide while 500
       w.restoreEnv()
       await srv.close()
     }
+  }
+})
+
+// S3: a hold starting or ending on a service host raises reviews.changed for remote machines with an inbox for that host
+await check('S3 hold start and end raise reviews.changed for remote machine inbox', async () => {
+  let t = T0
+  const srv = createForgeServer('gitlab', { items: 2 })
+  await srv.listen()
+  const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const localRepo = makeRepo('s3-local', remoteUrl, 'gitlab')
+  const remoteRepo = makeRepo('s3-remote', remoteUrl, 'gitlab')
+  const homeA = path.join(W, 's3-remote-home-a')
+  fs.mkdirSync(homeA, { recursive: true })
+  writeCreds([{ origin, token: 'TOK_S3_LOCAL' }])
+  writeCreds([{ origin, token: 'TOK_S3_REMOTE' }], path.join(homeA, '.gitconfig'))
+  const cacheDir = newCacheDir('s3')
+  const storage = new Map()
+  const waiters = []
+  const awaitPost = (pred, label, ms = 1500) => {
+    const hit = w.posts.find(pred)
+    if (hit) return Promise.resolve(hit)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry)
+        if (idx >= 0) waiters.splice(idx, 1)
+        reject(new Error(`timed out waiting for ${label}; saw ${JSON.stringify(w.posts)}`))
+      }, ms)
+      const entry = { pred, resolve: (p) => (clearTimeout(timer), resolve(p)) }
+      waiters.push(entry)
+    })
+  }
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    onPost: (name, data) => {
+      const ev = { name, data }
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(ev)) {
+          const entry = waiters.splice(i, 1)[0]
+          entry.resolve(ev)
+        }
+      }
+    },
+    env: {
+      GITX_API_KIND: 'gitlab',
+      GITX_API_BASE: apiBase,
+      FAKE_SSH_HOMES: JSON.stringify({ serverA: homeA }),
+      FAKE_ORCA_ENVS: JSON.stringify([])
+    }
+  })
+  try {
+    await w.handlers['reviews.list']({ repo: `ssh://serverA${remoteRepo}` })
+    await w.handlers['reviews.list']({ repo: localRepo })
+    await awaitPost((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA', 'initial serverA post')
+    await awaitPost((p) => p.name === 'reviews.changed' && !p.data?.host, 'initial desktop post')
+
+    // Trigger hold on the shared service host from a desktop request
+    w.posts.length = 0
+    srv.state.limitList = true
+    await w.handlers['reviews.list']({ repo: localRepo, fresh: true })
+    await awaitPost((p) => p.name === 'reviews.changed' && !p.data?.host, 'desktop hold start post')
+    await awaitPost((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA', 'serverA hold start post')
+
+    // Hold expires -> budget._tick() ends hold -> serverA must be notified too
+    w.posts.length = 0
+    t += 46_000
+    w.mod._test.budget._tick()
+    await awaitPost((p) => p.name === 'reviews.changed' && !p.data?.host, 'desktop hold end post')
+    await awaitPost((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA', 'serverA hold end post')
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+function createTimerTracker() {
+  const origSet = globalThis.setTimeout
+  const origClear = globalThis.clearTimeout
+  const active = new Map()
+  const restore = () => {
+    globalThis.setTimeout = origSet
+    globalThis.clearTimeout = origClear
+  }
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const delay = Number(ms) || 0
+    if (delay > 500) return origSet(fn, ms, ...args)
+    let finish
+    const done = new Promise((r) => (finish = r))
+    let id
+    id = origSet(
+      async (...a) => {
+        try {
+          await fn(...a)
+        } finally {
+          active.delete(id)
+          finish()
+        }
+      },
+      ms,
+      ...args
+    )
+    active.set(id, { done, finish })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    const entry = active.get(id)
+    if (entry) {
+      active.delete(id)
+      entry.finish()
+    }
+    return origClear(id)
+  }
+  const flush = async (label = 'scheduled timers', deadlineMs = 2000) => {
+    const end = Date.now() + deadlineMs
+    while (true) {
+      await new Promise((r) => setImmediate(r))
+      const pending = [...active.values()].map((e) => e.done)
+      if (!pending.length) return
+      const left = end - Date.now()
+      if (left <= 0) throw new Error(`timed out flushing ${label}`)
+      await new Promise((resolve, reject) => {
+        const t = origSet(() => reject(new Error(`timed out flushing ${label}`)), left)
+        Promise.all(pending).then(() => (origClear(t), resolve()))
+      })
+    }
+  }
+  return { flush, restore }
+}
+
+// G3: loadViaHints drops old bare-host keys and one hold raises one post for that machine
+await check('G3 loadViaHints drops old bare-host keys and one hold raises one post for that machine', async () => {
+  let t = T0
+  const srv = createForgeServer('gitlab', { items: 2 })
+  await srv.listen()
+  const { host, origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const localRepo = makeRepo('g3-local', remoteUrl, 'gitlab')
+  const remoteRepo = makeRepo('g3-remote', remoteUrl, 'gitlab')
+  const homeA = path.join(W, 'g3-remote-home-a')
+  fs.mkdirSync(homeA, { recursive: true })
+  writeCreds([{ origin, token: 'TOK_G3_LOCAL' }])
+  writeCreds([{ origin, token: 'TOK_G3_REMOTE' }], path.join(homeA, '.gitconfig'))
+  const cacheDir = newCacheDir('g3')
+  const oldKey = `serverA|${host}`
+  const localKey = `local|${host}`
+  const storage = new Map([['via', { [oldKey]: 'git', [localKey]: 'git' }]])
+  const waiters = []
+  const awaitPost = (pred, label, ms = 1500) => {
+    const hit = w.posts.find(pred)
+    if (hit) return Promise.resolve(hit)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry)
+        if (idx >= 0) waiters.splice(idx, 1)
+        reject(new Error(`timed out waiting for ${label}; saw ${JSON.stringify(w.posts)}`))
+      }, ms)
+      const entry = { pred, resolve: (p) => (clearTimeout(timer), resolve(p)) }
+      waiters.push(entry)
+    })
+  }
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    onPost: (name, data) => {
+      const ev = { name, data }
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(ev)) {
+          const entry = waiters.splice(i, 1)[0]
+          entry.resolve(ev)
+        }
+      }
+    },
+    env: {
+      GITX_API_KIND: 'gitlab',
+      GITX_API_BASE: apiBase,
+      FAKE_SSH_HOMES: JSON.stringify({ serverA: homeA }),
+      FAKE_ORCA_ENVS: JSON.stringify([])
+    }
+  })
+  const timers = createTimerTracker()
+  try {
+    const viaAfterLoad = storage.get('via') || {}
+    const oldKeyDroppedAtLoad = !(oldKey in viaAfterLoad) && viaAfterLoad[localKey] === 'git'
+
+    await w.handlers['reviews.list']({ repo: `ssh://serverA${remoteRepo}` })
+    await w.handlers['reviews.list']({ repo: localRepo })
+    await awaitPost((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA', 'initial serverA post')
+    await awaitPost((p) => p.name === 'reviews.changed' && !p.data?.host, 'initial desktop post')
+    await timers.flush('G3 initial posts')
+
+    w.posts.length = 0
+    srv.state.limitList = true
+    await w.handlers['reviews.list']({ repo: localRepo, fresh: true })
+    await awaitPost((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA', 'serverA hold start post')
+    await timers.flush('G3 hold start posts')
+
+    const serverAPosts = w.posts.filter((p) => p.name === 'reviews.changed' && p.data?.host === 'serverA')
+    const viaAfterHold = storage.get('via') || {}
+    assert(
+      oldKeyDroppedAtLoad && !(oldKey in viaAfterHold) && viaAfterHold[`ssh:serverA|${host}`] === 'git' && serverAPosts.length === 1,
+      `expected old via key dropped and 1 serverA hold post; oldKeyDroppedAtLoad=${oldKeyDroppedAtLoad}, via=${JSON.stringify(viaAfterHold)}, serverAPosts=${JSON.stringify(serverAPosts)}`
+    )
+  } finally {
+    timers.restore()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// S4: an unchanged refresh of a copy older than 2x interval posts reviews.changed once; an ordinary unchanged refresh posts nothing
+await check('S4 stale unchanged refresh posts reviews.changed once while ordinary unchanged refresh posts nothing', async () => {
+  let t = T0
+  const srv = createForgeServer('gitlab', { items: 2 })
+  await srv.listen()
+  const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const repo = makeRepo('s4-age', remoteUrl, 'gitlab')
+  writeCreds([{ origin, token: 'TOK_S4_AGE' }])
+  const cacheDir = newCacheDir('s4-age')
+  const storage = new Map()
+  const waiters = []
+  const MAX_ROUNDS = 5
+  let answerPosts = false
+  let panelReads = 0
+  let lastPanelRead = null
+  let pendingRead = Promise.resolve()
+  const awaitPost = (pred, label, ms = 1500) => {
+    const hit = w.posts.find(pred)
+    if (hit) return Promise.resolve(hit)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry)
+        if (idx >= 0) waiters.splice(idx, 1)
+        reject(new Error(`timed out waiting for ${label}; saw ${JSON.stringify(w.posts)}`))
+      }, ms)
+      const entry = { pred, resolve: (p) => (clearTimeout(timer), resolve(p)) }
+      waiters.push(entry)
+    })
+  }
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    onPost: (name, data) => {
+      const ev = { name, data }
+      if (answerPosts && name === 'reviews.changed' && panelReads < MAX_ROUNDS) {
+        panelReads++
+        pendingRead = pendingRead.then(() =>
+          w.handlers['reviews.list']({ repo }).then(
+            (r) => (lastPanelRead = r),
+            () => {}
+          )
+        )
+      }
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(ev)) {
+          const entry = waiters.splice(i, 1)[0]
+          entry.resolve(ev)
+        }
+      }
+    },
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+  })
+  const timers = createTimerTracker()
+  try {
+    const r0 = await w.handlers['reviews.list']({ repo })
+    assert(r0.items.length === 2, `expected 2 initial items, got ${r0.items.length}`)
+    await awaitPost((p) => p.name === 'reviews.changed', 'initial cold load post')
+    await timers.flush('S4 initial cold load')
+
+    // Case 1: cached copy is 15h old (> 2 * 3m interval); unchanged refresh succeeds -> posts reviews.changed once even as panel answers every post
+    w.posts.length = 0
+    panelReads = 0
+    lastPanelRead = null
+    answerPosts = true
+    t += 15 * 3600_000
+    const s1 = await w.mod._test.reviewsListSettled(w.orca, repo)
+    assert(s1.answer.cache.fromCache === true, 'expected stale answer from cache')
+    assert(t - s1.answer.cache.at > 2 * s1.answer.cache.interval, 'expected stale answer older than 2x interval')
+    const afterStale = await s1.settled
+    assert(afterStale.cache.at === t, `expected cache.at updated to ${t}, got ${afterStale.cache.at}`)
+    await awaitPost((p) => p.name === 'reviews.changed', 'stale unchanged refresh post')
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await pendingRead
+      await timers.flush(`S4 stale round ${round + 1}`)
+      if (w.posts.filter((p) => p.name === 'reviews.changed').length === panelReads) break
+    }
+    await pendingRead
+    await timers.flush('S4 stale final flush')
+    const stalePosts = w.posts.filter((p) => p.name === 'reviews.changed')
+    assert(
+      stalePosts.length === 1 && panelReads === 1 && lastPanelRead?.cache?.at === t,
+      `expected 1 reviews.changed and 1 fresh panel read after stale unchanged refresh, got posts=${stalePosts.length}, reads=${panelReads}, at=${lastPanelRead?.cache?.at}`
+    )
+
+    // Case 2: ordinary unchanged refresh (3m1s <= 2 * 3m interval) -> posts nothing
+    w.posts.length = 0
+    panelReads = 0
+    t += 181_000
+    const s2 = await w.mod._test.reviewsListSettled(w.orca, repo)
+    assert(s2.answer.cache.fromCache === true, 'expected ordinary answer from cache')
+    assert(t - s2.answer.cache.at <= 2 * s2.answer.cache.interval, 'expected ordinary answer within 2x interval')
+    const afterOrd = await s2.settled
+    assert(afterOrd.cache.at === t, `expected cache.at updated to ${t}, got ${afterOrd.cache.at}`)
+    await timers.flush('S4 ordinary unchanged refresh')
+    await pendingRead
+    const ordPosts = w.posts.filter((p) => p.name === 'reviews.changed')
+    assert(ordPosts.length === 0 && panelReads === 0, `expected 0 reviews.changed on ordinary unchanged refresh, got posts=${ordPosts.length}, reads=${panelReads}`)
+  } finally {
+    answerPosts = false
+    timers.restore()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// G5: a stale refresh that already posted a change does not post a second time when another list settles after debounce
+await check('G5 stale refresh with changed item does not post a second time when late list settles', async () => {
+  let t = T0
+  let title = 'MR 1'
+  let holdAuthorGate = null
+  let onAuthorHeld = null
+  const srv = await startServer(async (rq, rs, u, send) => {
+    const p = u.pathname.replace(/^\/api\/v4/, '')
+    if (p === '/user') return send(200, { id: 1, username: 'me' })
+    if (p === '/merge_requests') {
+      const reviewer = u.searchParams.get('reviewer_username')
+      const author = u.searchParams.get('author_username')
+      if (author && holdAuthorGate) {
+        onAuthorHeld?.()
+        await holdAuthorGate
+      }
+      if (reviewer) {
+        return send(200, [
+          {
+            iid: 1,
+            project_id: 42,
+            title,
+            state: 'opened',
+            draft: false,
+            author: { username: 'dev' },
+            reviewers: [{ username: 'me' }],
+            assignees: [],
+            source_branch: 'feat-1',
+            target_branch: 'main',
+            sha: 'aaa1111',
+            updated_at: '2026-12-10T10:00:00Z',
+            created_at: '2026-12-10T09:00:00Z',
+            web_url: `http://127.0.0.1:${srv.port}/team/app/-/merge_requests/1`,
+            references: { full: 'team/app!1' },
+            head_pipeline: { status: 'success' },
+            user: { can_merge: true }
+          }
+        ])
+      }
+      return send(200, [])
+    }
+    if (p.endsWith('/approvals')) return send(200, { approvals_required: 0, approved_by: [] })
+    if (p.startsWith('/projects/')) {
+      if (p.endsWith('/merge_requests')) return send(200, [])
+      if (p.endsWith('/protected_branches')) return send(200, [])
+      return send(200, { id: 42, permissions: { project_access: { access_level: 40 } } })
+    }
+    send(200, [])
+  })
+  const origin = `http://127.0.0.1:${srv.port}`
+  const repo = makeRepo('g5-stale-change', `${origin}/team/app.git`, 'gitlab')
+  writeCreds([{ origin, token: 'TOK_G5_STALE' }])
+  const cacheDir = newCacheDir('g5-stale')
+  const storage = new Map()
+  const waiters = []
+  const awaitPost = (pred, label, ms = 1500) => {
+    const hit = w.posts.find(pred)
+    if (hit) return Promise.resolve(hit)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry)
+        if (idx >= 0) waiters.splice(idx, 1)
+        reject(new Error(`timed out waiting for ${label}; saw ${JSON.stringify(w.posts)}`))
+      }, ms)
+      const entry = { pred, resolve: (p) => (clearTimeout(timer), resolve(p)) }
+      waiters.push(entry)
+    })
+  }
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    onPost: (name, data) => {
+      const ev = { name, data }
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i].pred(ev)) {
+          const entry = waiters.splice(i, 1)[0]
+          entry.resolve(ev)
+        }
+      }
+    },
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: `${origin}/api/v4` }
+  })
+  const timers = createTimerTracker()
+  let releaseAuthor = null
+  try {
+    const r0 = await w.handlers['reviews.list']({ repo })
+    assert(r0.items.length === 1 && r0.items[0].title === 'MR 1', `expected initial MR 1, got ${JSON.stringify(r0.items)}`)
+    await awaitPost((p) => p.name === 'reviews.changed', 'G5 initial post')
+    await timers.flush('G5 initial flush')
+
+    w.posts.length = 0
+    title = 'MR 1 updated'
+    holdAuthorGate = new Promise((r) => (releaseAuthor = r))
+    let authorHeldResolve
+    const authorHeldP = new Promise((r) => (authorHeldResolve = r))
+    onAuthorHeld = authorHeldResolve
+    t += 15 * 3600_000
+
+    const s1 = await w.mod._test.reviewsListSettled(w.orca, repo)
+    await Promise.race([
+      authorHeldP,
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for author gate')), 1500))
+    ])
+    // Wait until reviewer's change post has already fired (past the 100ms debounce) before releasing the late author list
+    await awaitPost((p) => p.name === 'reviews.changed', 'G5 first change post before late list settles')
+    holdAuthorGate = null
+    releaseAuthor()
+    releaseAuthor = null
+
+    await s1.settled
+    await timers.flush('G5 after late list settles')
+    const changePosts = w.posts.filter((p) => p.name === 'reviews.changed')
+    assert(changePosts.length === 1, `expected 1 reviews.changed post when change already posted, got ${changePosts.length}`)
+  } finally {
+    holdAuthorGate = null
+    releaseAuthor?.()
+    timers.restore()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
   }
 })
 

@@ -1568,6 +1568,390 @@ process.exit(1)
     }
   })
 
+  // S1: ETag store drops unused fields (check-run output.text, pull/review/run bodies) and still rebuilds identical items on 304
+  await check('S1 ETag store drops check-run output and pull description while 304 rebuilds identical item', async () => {
+    const CHECK_LOG_MARKER = 'CHECK-OUTPUT-LOG-MARKER-91'
+    const PULL_BODY_MARKER = 'PULL-DESCRIPTION-MARKER-92'
+    const REVIEW_BODY_MARKER = 'REVIEW-BODY-MARKER-93'
+    const RUN_BODY_MARKER = 'RUN-COMMIT-BODY-MARKER-94'
+    let updatedAt = '2026-12-10T10:00:00Z'
+    let pullTag = 'W/"pull-s1"'
+    let checkTag = 'W/"chk-s1"'
+    const got304 = new Set()
+    const srv = http.createServer((rq, rs) => {
+      const u = new URL(rq.url, 'http://127.0.0.1')
+      const p = u.pathname
+      const inm = rq.headers['if-none-match']
+      const send = (code, body, extra = {}) => {
+        rs.writeHead(code, { 'Content-Type': 'application/json', ...extra })
+        rs.end(JSON.stringify(body))
+      }
+      if (p === '/user') return send(200, { login: 'me' })
+      if (p === '/search/issues') {
+        const isReview = (u.searchParams.get('q') || '').includes('review-requested:')
+        const items = isReview
+          ? [
+              {
+                number: 1,
+                html_url: 'https://github.com/o/r/pull/1',
+                title: 'PR with sensitive output',
+                repository_url: 'https://api.github.com/repos/o/r',
+                user: { login: 'dev' },
+                state: 'open',
+                updated_at: updatedAt,
+                draft: false,
+                labels: [],
+                comments: 0,
+                assignees: []
+              }
+            ]
+          : []
+        return send(200, { total_count: items.length, incomplete_results: false, items })
+      }
+      if (p === '/repos/o/r/pulls/1') {
+        if (inm === pullTag) {
+          got304.add('pull')
+          rs.writeHead(304, { ETag: pullTag })
+          return rs.end()
+        }
+        return send(
+          200,
+          { number: 1, head: { sha: 'sha1' }, state: 'open', body: `PR description ${PULL_BODY_MARKER}` },
+          { ETag: pullTag }
+        )
+      }
+      if (p === '/repos/o/r/pulls/1/reviews') {
+        if (inm === 'W/"rev-s1"') {
+          got304.add('reviews')
+          rs.writeHead(304, { ETag: 'W/"rev-s1"' })
+          return rs.end()
+        }
+        return send(
+          200,
+          [{ user: { login: 'alice' }, state: 'APPROVED', body: `LGTM ${REVIEW_BODY_MARKER}` }],
+          { ETag: 'W/"rev-s1"' }
+        )
+      }
+      if (p === '/repos/o/r/commits/sha1/check-runs') {
+        if (inm === checkTag) {
+          got304.add('check-runs')
+          rs.writeHead(304, { ETag: checkTag })
+          return rs.end()
+        }
+        return send(
+          200,
+          {
+            check_runs: [
+              {
+                id: 1,
+                name: 'ci',
+                status: 'completed',
+                conclusion: 'success',
+                completed_at: '2026-12-10T10:05:00Z',
+                output: { title: 'CI', summary: 'details', text: `job output ${CHECK_LOG_MARKER}` }
+              }
+            ]
+          },
+          { ETag: checkTag }
+        )
+      }
+      if (p === '/repos/o/r/commits/sha1/status') return send(200, { statuses: [] })
+      if (p === '/repos/o/r') return send(200, { permissions: { push: true } })
+      if (p === '/repos/o/r/actions/runs') {
+        if (inm === 'W/"runs-s1"') {
+          got304.add('runs')
+          rs.writeHead(304, { ETag: 'W/"runs-s1"' })
+          return rs.end()
+        }
+        return send(
+          200,
+          {
+            workflow_runs: [
+              {
+                id: 101,
+                name: 'CI',
+                display_title: 'Run 1',
+                status: 'completed',
+                conclusion: 'success',
+                head_branch: 'main',
+                head_sha: 'sha1',
+                event: 'push',
+                actor: { login: 'me' },
+                run_started_at: '2026-12-10T10:00:00Z',
+                created_at: '2026-12-10T10:00:00Z',
+                updated_at: '2026-12-10T10:01:00Z',
+                html_url: 'https://github.com/o/r/actions/runs/101',
+                head_commit: { message: `subject\n${RUN_BODY_MARKER}` },
+                logs_url: `https://example.test/${RUN_BODY_MARKER}`
+              }
+            ]
+          },
+          { ETag: 'W/"runs-s1"' }
+        )
+      }
+      send(200, [])
+    })
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+    const apiBase = `http://127.0.0.1:${srv.address().port}`
+    const repo = makeRepo('gh-s1-etag', 'https://github.com/o/r.git', 'github')
+    writeCreds([{ origin: 'https://github.com', user: 'me', token: 'tok-s1-etag' }])
+    const storage = new Map()
+    const cacheDir = newCacheDir('s1-etag')
+    let t = 1_700_000_000_000
+    let w = await startWorker({
+      storage,
+      cacheDir,
+      clock: () => t,
+      workspaces: [{ path: repo, name: 'r' }],
+      env: { GITX_API_KIND: 'github', GITX_API_BASE: apiBase }
+    })
+    let w2 = null
+    try {
+      const r1 = await w.handlers['reviews.list']({ repo })
+      assert(r1.items.length === 1, `expected 1 GitHub inbox item, got ${r1.items.length}`)
+      const it1 = r1.items[0]
+      assert(
+        it1.ci === 'passed' && it1.ciFinishedAt === Date.parse('2026-12-10T10:05:00Z') && it1.approvedCount === 1 && it1.canMerge === true,
+        `unexpected initial item: ${JSON.stringify(it1)}`
+      )
+
+      const p1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(p1.items.length === 1 && p1.items[0].state === 'passed', `unexpected initial pipeline: ${JSON.stringify(p1.items)}`)
+
+      const assertNoMarkersOnDisk = (markers) => {
+        const files = fs.readdirSync(cacheDir)
+        assert(files.some((f) => f.includes('cache-v1.sqlite')), 'cache file missing')
+        for (const f of files) {
+          const raw = fs.readFileSync(path.join(cacheDir, f))
+          const txt = raw.toString('latin1')
+          const txtUtf8 = raw.toString('utf8')
+          for (const m of markers) {
+            assert(!txt.includes(m) && !txtUtf8.includes(m), `cache file ${f} contained forbidden marker ${m}`)
+          }
+        }
+      }
+      const forbidden = [CHECK_LOG_MARKER, PULL_BODY_MARKER, REVIEW_BODY_MARKER, RUN_BODY_MARKER]
+      assertNoMarkersOnDisk(forbidden)
+      for (const [k, v] of storage) {
+        const s = JSON.stringify(v)
+        for (const m of forbidden) {
+          assert(!s.includes(m), `storage key ${k} contained forbidden marker ${m}`)
+        }
+      }
+
+      // Advance past CI recheck window and bump search updated_at so pull, reviews, check-runs, and runs all re-query and receive 304
+      t += 16 * 60_000
+      updatedAt = '2026-12-10T10:20:00Z'
+      const r2 = await w.handlers['reviews.list']({ repo, fresh: true })
+      const it2 = r2.items[0]
+      assert(got304.has('pull') && got304.has('reviews') && got304.has('check-runs'), `expected 304 for pull/reviews/check-runs, got ${JSON.stringify([...got304])}`)
+      assert(
+        it2.ci === it1.ci &&
+          it2.ciFinishedAt === it1.ciFinishedAt &&
+          it2.approvedCount === it1.approvedCount &&
+          it2.myApproved === it1.myApproved &&
+          it2.canMerge === it1.canMerge,
+        `304 item differed: before=${JSON.stringify(it1)} after=${JSON.stringify(it2)}`
+      )
+
+      const p2 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true, fresh: true } })
+      assert(got304.has('runs'), `expected 304 for workflow runs, got ${JSON.stringify([...got304])}`)
+      assert(JSON.stringify(p2.items) === JSON.stringify(p1.items), `304 pipelines differed: before=${JSON.stringify(p1.items)} after=${JSON.stringify(p2.items)}`)
+
+      // Legacy full-body entries stored by an earlier build stay readable on 304 and are rewritten trimmed so markers disappear from disk
+      const LEGACY_PULL_MARKER = 'LEGACY-PULL-BODY-MARKER-95'
+      const LEGACY_CHECK_MARKER = 'LEGACY-CHECK-OUTPUT-MARKER-96'
+      const where = { kind: 'github', host: 'github.com', hostname: 'github.com', protocol: 'https', path: 'o/r' }
+      const ctx = await w.mod._test.ctxFor(where, null, 'git')
+      pullTag = 'W/"pull-legacy"'
+      checkTag = 'W/"chk-legacy"'
+      const pullEk = JSON.stringify([ctx.exec, ctx.host, ctx.who, 'etag', 'github:pull:o/r#1'])
+      const checkEk = JSON.stringify([ctx.exec, ctx.host, ctx.who, 'etag', 'github:check-runs:o/r@sha1'])
+      w.mod._test.cache.set(pullEk, { etag: pullTag, body: { number: 1, head: { sha: 'sha1' }, body: `old ${LEGACY_PULL_MARKER}`, extra: true } }, { at: t })
+      w.mod._test.cache.set(
+        checkEk,
+        {
+          etag: checkTag,
+          body: {
+            check_runs: [
+              {
+                id: 1,
+                status: 'completed',
+                conclusion: 'success',
+                completed_at: '2026-12-10T10:05:00Z',
+                output: { title: 'CI', summary: 'old', text: `old ${LEGACY_CHECK_MARKER}` }
+              }
+            ]
+          }
+        },
+        { at: t }
+      )
+      await w.stop()
+      w = null
+      const beforeLegacyBytes = fs.readFileSync(path.join(cacheDir, 'cache-v1.sqlite')).toString('latin1')
+      assert(
+        beforeLegacyBytes.includes(LEGACY_PULL_MARKER) && beforeLegacyBytes.includes(LEGACY_CHECK_MARKER),
+        'expected legacy markers to be on disk before 304'
+      )
+
+      w2 = await startWorker({
+        storage,
+        cacheDir,
+        clock: () => t,
+        workspaces: [{ path: repo, name: 'r' }],
+        env: { GITX_API_KIND: 'github', GITX_API_BASE: apiBase }
+      })
+      got304.clear()
+      t += 16 * 60_000
+      updatedAt = '2026-12-10T10:40:00Z'
+      const r3 = await w2.handlers['reviews.list']({ repo, fresh: true })
+      assert(got304.has('pull') && got304.has('check-runs'), `expected 304 against legacy stored entries, got ${JSON.stringify([...got304])}`)
+      assert(
+        r3.items[0].ci === it1.ci && r3.items[0].ciFinishedAt === it1.ciFinishedAt,
+        `legacy 304 failed to preserve CI state: ${JSON.stringify(r3.items[0])}`
+      )
+      await w2.stop()
+      w2 = null
+      assertNoMarkersOnDisk([LEGACY_PULL_MARKER, LEGACY_CHECK_MARKER])
+    } finally {
+      if (w) await w.stop()
+      if (w2) await w2.stop()
+      srv.closeAllConnections?.()
+      await new Promise((r) => srv.close(r))
+    }
+  })
+
+  // G2: forgeApi has no validate bypass; ETag bodies are always trimmed and unknown kinds are not stored
+  await check('G2 forgeApi does not skip trimming when validate is passed', async () => {
+    const VALIDATE_MARKER = 'VALIDATE-BYPASS-MARKER-97'
+    const srv = http.createServer((rq, rs) => {
+      rs.writeHead(200, { 'Content-Type': 'application/json', ETag: 'W/"g2-1"' })
+      rs.end(JSON.stringify({ number: 1, head: { sha: 'sha1' }, body: `secret ${VALIDATE_MARKER}` }))
+    })
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+    const apiBase = `http://127.0.0.1:${srv.address().port}`
+    writeCreds([{ origin: 'https://github.com', user: 'me', token: 'tok-g2' }])
+    const cacheDir = newCacheDir('g2-validate')
+    const w = await startWorker({
+      cacheDir,
+      env: { GITX_API_KIND: 'github', GITX_API_BASE: apiBase }
+    })
+    try {
+      const where = { kind: 'github', host: 'github.com', hostname: 'github.com', protocol: 'https', path: 'o/r' }
+      const ctx = await w.mod._test.ctxFor(where, null, 'git')
+      await w.mod._test.forgeApi(where, 'GET', '/repos/o/r/pulls/1', {
+        ctx,
+        etagKey: 'github:pull:o/r#1',
+        validate: () => true
+      })
+      const pullEk = JSON.stringify([ctx.exec, ctx.host, ctx.who, 'etag', 'github:pull:o/r#1'])
+      const stored = w.mod._test.cache.get(pullEk)?.value
+      assert(stored && !JSON.stringify(stored).includes(VALIDATE_MARKER), `stored pull entry kept untrimmed body: ${JSON.stringify(stored)}`)
+
+      await w.mod._test.forgeApi(where, 'GET', '/repos/o/r/pulls/1', {
+        ctx,
+        etagKey: 'github:unknown:o/r#1',
+        validate: () => true
+      })
+      const unkEk = JSON.stringify([ctx.exec, ctx.host, ctx.who, 'etag', 'github:unknown:o/r#1'])
+      assert(w.mod._test.cache.get(unkEk) === null, `unknown etagKey should not be stored: ${JSON.stringify(w.mod._test.cache.get(unkEk))}`)
+    } finally {
+      await w.stop()
+      srv.closeAllConnections?.()
+      await new Promise((r) => srv.close(r))
+    }
+  })
+
+  // S2: remote host named "local" (ssh://local/...) never shares cache entries or watch state with the desktop
+  await check('S2 ssh://local gets separate cache entries and watch state from desktop', async () => {
+    const srv = await startGitLabServer({
+      pipelines: [
+        {
+          id: 301,
+          status: 'running',
+          ref: 'main',
+          sha: 'aaa11112222',
+          web_url: '',
+          created_at: '2026-12-10T10:00:00Z',
+          updated_at: '2026-12-10T10:01:00Z',
+          source: 'push',
+          user: { username: 'me', name: 'Me' }
+        }
+      ]
+    })
+    const repo = makeRepo('gl-s2-local', `${srv.origin}/team/app.git`, 'gitlab')
+    const remoteRepo = `ssh://local${repo}`
+    const remoteHome = path.join(W, 's2-remote-local-home')
+    fs.mkdirSync(remoteHome, { recursive: true })
+    const credCfg = [
+      '[user]',
+      '\tname = T',
+      '\temail = t@example.test',
+      '[init]',
+      '\tdefaultBranch = main',
+      `[credential "${srv.origin}"]`,
+      `\thelper = "!f() { echo username=me; echo password=tok-s2-shared; }; f"`
+    ].join('\n') + '\n'
+    fs.writeFileSync(gcfg, credCfg)
+    fs.writeFileSync(path.join(remoteHome, '.gitconfig'), credCfg)
+    const cacheDir = newCacheDir('s2-local-host')
+    let t = 1_700_000_000_000
+    const w = await startWorker({
+      cacheDir,
+      clock: () => t,
+      workspaces: [{ path: repo, name: 'app' }],
+      env: {
+        FAKE_SSH_HOMES: JSON.stringify({ local: remoteHome }),
+        FAKE_ORCA_ENVS: JSON.stringify([])
+      }
+    })
+    try {
+      const target = { kind: 'gitlab', host: srv.host, hostname: '127.0.0.1', protocol: 'http', path: 'team/app' }
+      const ctxDesk = await w.mod._test.ctxFor(target, null, 'git', repo)
+      const ctxRem = await w.mod._test.onHost('local', () => w.mod._test.ctxFor(target, null, 'git', repo))
+      assert(ctxDesk && ctxRem && ctxDesk.exec !== ctxRem.exec, `desktop and ssh://local must have distinct exec keys: desk=${ctxDesk?.exec} rem=${ctxRem?.exec}`)
+
+      // 1. Separate cache entries for identical project + login + path
+      const d1 = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      assert(d1.cache?.fromCache === false && d1.items[0]?.id === 301, `desktop load failed: ${JSON.stringify(d1)}`)
+      const reqsAfterDesk = srv.state.pipeListRequests
+
+      const r1 = await w.handlers.git({ op: 'pipelines', repo: remoteRepo, args: { all: true } })
+      assert(
+        r1.cache?.fromCache === false && srv.state.pipeListRequests > reqsAfterDesk,
+        `ssh://local reused desktop cache entry: fromCache=${r1.cache?.fromCache}, reqsBefore=${reqsAfterDesk}, reqsAfter=${srv.state.pipeListRequests}`
+      )
+
+      // 2. Separate watch state: register both, hide desktop only, then tick — remote watch must keep running and post only for remoteRepo
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'desk-panel' })
+      await w.handlers['pipelines.watch']({ repo: remoteRepo, visible: true, id: 'remote-panel' })
+      await w.handlers['pipelines.watch']({ repo, visible: false, id: 'desk-panel' })
+
+      srv.state.pipelines[0].status = 'success'
+      srv.state.pipelines[0].updated_at = '2026-12-10T10:02:00Z'
+      w.posts.length = 0
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo: remoteRepo, visible: true, id: 'remote-panel' })
+      await w.mod._test.tickWatch()
+
+      const pipePosts = w.posts.filter((p) => p.name === 'pipelines.changed')
+      assert(
+        pipePosts.some((p) => p.data?.repo === remoteRepo) && !pipePosts.some((p) => p.data?.repo === repo),
+        `expected pipelines.changed only for ssh://local repo, got ${JSON.stringify(pipePosts)}`
+      )
+      // Desktop cache entry still holds its earlier running state while remote updated to passed
+      const dCached = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      const rCached = await w.handlers.git({ op: 'pipelines', repo: remoteRepo, args: { all: true } })
+      assert(
+        dCached.cache?.fromCache === true && dCached.items[0]?.state === 'running' && rCached.cache?.fromCache === true && rCached.items[0]?.state === 'passed',
+        `expected desktop=running and ssh://local=passed, got desk=${dCached.items[0]?.state} rem=${rCached.items[0]?.state}`
+      )
+    } finally {
+      await w.stop()
+      await srv.close()
+    }
+  })
+
   // W3(a): cache off, 401 login, stand-in panel answering every reviews.changed post with a list read stays bounded over 10 rounds
   await check('W3(a) cache off 401 raises reviews.changed once per login without looping', async () => {
     let statusCode = 401

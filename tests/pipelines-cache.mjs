@@ -3486,8 +3486,8 @@ await check('C1 in-flight request on machine B after 401 on machine A returns an
       const ctxB = await w.mod._test.onHost('srv-b', () =>
         w.mod._test.ctxFor({ kind: 'github', host: 'github.com', protocol: 'https', path: 'o/r' }, null, 'git', appPath)
       )
-      const listKeyB = JSON.stringify(['srv-b', ctxB.host, ctxB.who, 'pipes', 'o/r'])
-      const etagKeyB = JSON.stringify(['srv-b', ctxB.host, ctxB.who, 'etag', 'pipes:o/r'])
+      const listKeyB = JSON.stringify([ctxB.exec, ctxB.host, ctxB.who, 'pipes', 'o/r'])
+      const etagKeyB = JSON.stringify([ctxB.exec, ctxB.host, ctxB.who, 'etag', 'pipes:o/r'])
       assert(w.mod._test.cache.get(etagKeyB) !== null, 'etag stored for srv-b')
 
       // Start forced refresh #2 on srv-b and hold it on the server
@@ -3620,7 +3620,7 @@ await check('C1 in-flight request on machine B after 401 on machine A returns an
       const ctxGlB = await w.mod._test.onHost('srv-b', () =>
         w.mod._test.ctxFor({ kind: 'gitlab', host: 'gitlab.c1.test', protocol: 'https', path: 'g/p' }, null, 'git', appPath)
       )
-      const inboxAuthorKeyB = JSON.stringify(['srv-b', ctxGlB.host, ctxGlB.who, 'list', 'author'])
+      const inboxAuthorKeyB = JSON.stringify([ctxGlB.exec, ctxGlB.host, ctxGlB.who, 'list', 'author'])
       assert(w.mod._test.cache.get(inboxAuthorKeyB) === null, 'in-flight srv-b inbox must not write list back to cache after srv-a 401')
     } finally {
       if (releaseB) releaseB()
