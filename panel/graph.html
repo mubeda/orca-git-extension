@@ -2961,14 +2961,15 @@ async function resolveRepo({ explicit = false, fromFollow = false } = {}) {
     if (state.pinned && state.pinned !== pinnedAtStart) return false
   }
   state.folder = nextFolder
-  if (target !== state.repo) setRepo(target)
+  const changed = target !== state.repo
+  if (changed) setRepo(target)
   renderFolderBar()
   // A Git Control tab file (untitled.gitgraph from the + menu) must never show up as a change.
   if (IN_TAB && target && !ignoredGraphIn.has(target)) {
     ignoredGraphIn.add(target)
     request('repo.ignoreGraphFiles', { repo: target }).catch(() => {})
   }
-  return true
+  return changed
 }
 
 /** In-memory commit draft and amend flag per repository; remote ssh:// paths stay case-sensitive like sameRepoPath. */
@@ -2984,12 +2985,12 @@ function setRepo(p) {
   const prev = state.repo
   if (p === prev) return
   const switching = Boolean(prev && p)
+  renderSeq++
+  closeOverlays()
   if (prev) {
     if (state.commitDraft.trim()) repoDrafts.set(repoDraftKey(prev), { text: state.commitDraft, amend: state.amend })
     else repoDrafts.delete(repoDraftKey(prev))
   }
-  renderSeq++
-  closeOverlays()
   clearTimeout(scrollSaveTimer)
   rowCache?.clear()
   clearPipesState()
@@ -3001,6 +3002,7 @@ function setRepo(p) {
   state.ci = null
   state.statusError = null
   state.localNames = null
+  state.changesSel = null
   const draft = p ? repoDrafts.get(repoDraftKey(p)) : null
   state.commitDraft = draft?.text || ''
   state.amend = Boolean(draft?.amend)
@@ -3024,7 +3026,11 @@ function setRepo(p) {
   }
   syncPipeWatch()
   if (switching) return showLoadingSkeleton()
-  const s = p && snap.load(p)
+  if (!p) {
+    renderAll()
+    return
+  }
+  const s = snap.load(p)
   if (s?.status) {
     state.status = s.status
     state.refs = s.refs
@@ -3033,7 +3039,7 @@ function setRepo(p) {
       state.history.stale = true
       state.history.fromSnap = true
     }
-  } else if (p) {
+  } else {
     state.loadingRepo = true
     return showLoadingSkeleton()
   }
@@ -4464,6 +4470,7 @@ async function renderAll() {
 const isShown = () => document.visibilityState === 'visible' && window.innerWidth > 0 && window.innerHeight > 0
 async function pollStatus(force) {
   if (!force && (!isShown() || !state.repo || state.busy || refreshing || document.querySelector('.overlay'))) return
+  if (state.loadingRepo) return state.repo ? refreshAll() : undefined
   const repo = state.repo
   try {
     const st = await call('status')
@@ -4517,6 +4524,8 @@ async function renderView({ force = false } = {}) {
   const loading = main.querySelector('.loading')
   if (!state.repo) {
     document.body.classList.remove('is-loading-repo')
+    main.classList.remove('stale')
+    clearTimeout(staleTimer)
     clear(main).append(emptyRepo())
     return
   }
@@ -5469,6 +5478,7 @@ async function viewChanges() {
   // Full tab: the file list on the left, the selected file's diff on the right (↑/↓ to move).
   const split = splitWrap(root, t('Select a file to see its changes'))
   requestAnimationFrame(() => {
+    if (!root.isConnected || state.repo !== repo) return
     const sel = state.changesSel
     const row = sel && [...root.querySelectorAll('.item[data-path]')].find((r) => r.dataset.path === sel.path && r.dataset.staged === sel.staged)
     if (row) row.click()
@@ -6604,6 +6614,10 @@ async function checkout(name, opts = {}) {
       out = await call('checkout', { ref: name, ...rest }, repo)
     } catch (e) {
       setBusy(-1)
+      if (state.repo !== repo) {
+        toast(e.message, 'error')
+        return false
+      }
       const inUse = e.message.match(/checked out in another worktree:\s*(.+)$/)
       if (inUse) {
         const where = inUse[1].trim()
@@ -6628,7 +6642,7 @@ ${t('A branch can be checked out in only one worktree at a time.')}`,
         return checkout(name, { ...opts, keep: false, stash: r.mode === 'stash', merge: r.mode === 'merge', discard: r.mode === 'reset', clean: r.mode === 'reset' && r.clean, repo })
       }
       toast(e.message, 'error')
-      if (state.repo === repo) await refreshAll()
+      await refreshAll()
       return false
     }
     setBusy(-1)
@@ -12310,9 +12324,7 @@ async function followFocus() {
   }
 }
 async function followFocusOnce() {
-  const before = state.repo
-  const ok = await resolveRepo({ fromFollow: true })
-  if (ok && state.repo !== before) refreshAll()
+  if (await resolveRepo({ fromFollow: true })) refreshAll()
 }
 // The Git Control tab tells the worker when it is shown or hidden, so switching to another workspace
 // while on Git Control brings that workspace's Git Control to the front. A hidden tab may only shrink
