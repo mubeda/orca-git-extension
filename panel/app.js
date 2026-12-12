@@ -856,7 +856,7 @@ function setRepo(p) {
   // switching projects: the whole page shows a loading skeleton until the new repository answers
   // (its remembered tab, scroll and open commit still come back once it does)
   const switching = !!state.repo && !!p && p !== state.repo
-  if (p !== state.repo) (rowCache?.clear(), clearPipesState())
+  if (p !== state.repo) (rowCache?.clear(), clearPipesState(), (reviewsShownRepo = null), (reviewsTabMinSeq = 0), (reviewsDrawnSig = null), (reviewsLeftSeq = reviewsSeq))
   state.repo = p
   state.loadingRepo = switching
   state.status = null
@@ -873,7 +873,10 @@ function setRepo(p) {
     viewRestore = m.scroll || m.open ? { ...m } : null
   }
   syncPipeWatch()
-  if (switching) return showLoadingSkeleton()
+  if (switching) {
+    renderTabs()
+    return showLoadingSkeleton()
+  }
   const s = p && snap.load(p)
   if (s) {
     state.status = s.status
@@ -2203,6 +2206,12 @@ function renderTabs() {
 function setTab(id) {
   state.tab = id
   if (id !== 'pipelines') clearPipesState()
+  if (id !== 'reviews') {
+    reviewsShownRepo = null
+    reviewsTabMinSeq = 0
+    reviewsDrawnSig = null
+    reviewsLeftSeq = reviewsSeq
+  }
   document.querySelector('.rov-nav-btn')?.classList.toggle('on', id === 'repos')
   clearSheets()
   if (id !== 'history') state.history.open = null
@@ -6842,10 +6851,28 @@ let reviewsDrawnSeq = 0
 let reviewsMoreSeq = 0
 let reviewsMoreFloor = 0
 let reviewsDrawnSig = null
+let reviewsShownRepo = null
+let reviewsTabMinSeq = 0
+let reviewsLeftSeq = 0
 let reviewsPrefetchedRepo = null
 let lastReviewsAskAt = 0
 let reviewsPollTimer = null
 let rvSearchBox = null
+function clearReviewsState() {
+  reviewsDrawnSeq = ++reviewsSeq
+  reviewsMoreSeq = reviewsDrawnSeq
+  reviewsMoreFloor = reviewsDrawnSeq
+  reviewsPending = null
+  state.reviews = null
+  state.rvMore = null
+  reviewsDrawnSig = null
+  reviewsShownRepo = null
+  reviewsTabMinSeq = 0
+  reviewsLeftSeq = reviewsDrawnSeq
+  reviewsPrefetchedRepo = null
+  lastReviewsAskAt = 0
+  scheduleHoldExpire()
+}
 const reviewsSig = (d) => (d ? JSON.stringify({ repo: d.repo, items: d.items || [], errors: d.errors || [], providers: d.providers || [] }) : null)
 function reviewInterval() {
   const n = state.reviews?.cache?.interval
@@ -6861,9 +6888,9 @@ function updateReviewsStatus(now = Date.now()) {
   renderCacheStatus(el, state.reviews.cache, state.reviews.holds, now)
 }
 function syncReviewsView() {
-  if (state.tab !== 'reviews') return
+  if (state.tab !== 'reviews' || !isShown()) return
   const drawn = document.querySelector('#main .view.reviews .rv-list')
-  if (drawn && state.reviews && reviewsSig(state.reviews) === reviewsDrawnSig) {
+  if (drawn && state.reviews && state.reviews.repo === state.repo && (state.reviews.seq || 0) >= reviewsTabMinSeq && reviewsSig(state.reviews) === reviewsDrawnSig) {
     updateReviewsStatus()
     return
   }
@@ -6896,16 +6923,21 @@ function rvNewComments(it) {
 const rvMarkSeen = (it) => it.comments != null && store.set('rvSeen', { ...rvSeen(), [it.url]: it.comments })
 /** Does a review item belong to the open repository (same host and project path as its remote)? */
 const inThisRepo = (it, data) => !!data.repoPath && it.repo?.toLowerCase() === data.repoPath.toLowerCase() && (!data.repoHost || !it.host || it.host.toLowerCase() === data.repoHost.toLowerCase())
+function reviewsForCurrentHost() {
+  const d = state.reviews
+  if (!d || !state.repo) return null
+  return remoteHostKey(d.repo) === remoteHostKey(state.repo) ? d : null
+}
 /** The tab's badge: waiting for me, in this repository unless "All repos" is chosen. */
 function reviewCount() {
   // every open one, as the Open tab and the status bar count them (MR / PR shows every repository)
-  const d = state.reviews
+  const d = reviewsForCurrentHost()
   if (!d) return 0
   return d.items.filter((it) => isOpenMr(it)).length
 }
 /** How many of the open ones wait for my approval (the tab's badge stands out when some do). */
 function reviewForMe() {
-  return (state.reviews?.items || []).filter((it) => needsMe(it)).length
+  return (reviewsForCurrentHost()?.items || []).filter((it) => needsMe(it)).length
 }
 /** Waiting for me: I am asked to review it or it is assigned to me, it is not mine, and I have not approved it yet. */
 const isMine = (it) => it.roles.includes('mine') || (!!it.me && it.author === it.me)
@@ -6951,7 +6983,7 @@ function loadReviews(force = false, fresh = false) {
     .then((r) => {
       if (seq < reviewsDrawnSeq || repo !== state.repo) return state.reviews
       reviewsDrawnSeq = seq
-      const next = { ...r, repo, at: r.cache?.at ?? Date.now() }
+      const next = { ...r, repo, at: r.cache?.at ?? Date.now(), seq }
       const changed = !state.reviews || state.reviews.repo !== repo || reviewsSig(next) !== reviewsSig(state.reviews)
       if (changed) {
         if (force && state.rvMore?.repo === repo && !mergedLoading) state.rvMore = null
@@ -6961,6 +6993,7 @@ function loadReviews(force = false, fresh = false) {
       state.reviews = next
       renderTabs()
       updateReviewsStatus()
+      for (const s of [...state.sheets]) s.onInbox?.(next)
       return state.reviews
     })
     .finally(() => {
@@ -6981,11 +7014,24 @@ async function viewReviews() {
   state.rvSel ||= new Set()
   const root = h('div', { class: 'view reviews' })
   const reqRepo = state.repo
-  const need = !state.reviews || state.reviews.repo !== reqRepo
-  if (need) {
-    const p = loadReviews(false, false)
+  const hasCurrent = () => Boolean(state.reviews && state.reviews.repo === state.repo && (state.reviews.seq || 0) >= reviewsTabMinSeq)
+  const entering = reviewsShownRepo !== reqRepo
+  let p = null
+  if (entering) {
+    document.querySelector('#main .view.reviews')?.remove()
+    reviewsDrawnSig = null
+    reviewsShownRepo = reqRepo
+    const adopt = !state.reviews && reviewsPending?.repo === reqRepo && reviewsPending.seq > reviewsLeftSeq
+    p = adopt ? reviewsPending.p : loadReviews(true, false)
+    reviewsTabMinSeq = p.seq || 0
+    if (!adopt && p.seq) reviewsDrawnSeq = Math.max(reviewsDrawnSeq, p.seq)
+  } else if (!hasCurrent()) {
+    p = reviewsPending?.repo === reqRepo ? reviewsPending.p : loadReviews(true, false)
+    if ((p.seq || 0) > reviewsTabMinSeq) reviewsTabMinSeq = p.seq
+  }
+  if (p && !hasCurrent()) {
     const settled = await Promise.race([p.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 60))])
-    if (!settled && (!state.reviews || state.reviews.repo !== state.repo)) {
+    if (!settled && !hasCurrent()) {
       reviewsDrawnSig = null
       p.then(
         () => state.tab === 'reviews' && state.repo === reqRepo && (p.seq == null || p.seq >= reviewsDrawnSeq) && syncReviewsView(),
@@ -6998,7 +7044,7 @@ async function viewReviews() {
       root.append(h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
       return root
     }
-    if (!state.reviews || state.reviews.repo !== state.repo) {
+    if (!hasCurrent()) {
       reviewsDrawnSig = null
       const err = await p.then(() => null, (e) => e)
       if (err) {
@@ -7010,7 +7056,7 @@ async function viewReviews() {
         root.append(h('div', { class: 'empty', role: 'status', 'aria-atomic': 'true' }, icon('alert', 28), h('div', null, err.message)))
         return root
       }
-      if (!state.reviews || state.reviews.repo !== state.repo) {
+      if (!hasCurrent()) {
         if (reviewsPending?.repo === state.repo) {
           reviewsPending.p.then(() => state.tab === 'reviews' && syncReviewsView(), () => {})
         }
@@ -7018,7 +7064,7 @@ async function viewReviews() {
         return root
       }
     }
-  } else {
+  } else if (!entering) {
     pollReviewsIfDue()
   }
   const data = state.reviews
@@ -7889,63 +7935,59 @@ const mrNoun = (it) => (it.provider === 'gitlab' ? t('merge request') : t('pull 
 const mrRef = (it) => `${it.provider === 'gitlab' ? '!' : '#'}${it.number}`
 const isOwnMr = (it) => it.roles?.length > 0 && it.roles.every((r) => r === 'mine' || r === 'repo') && it.roles.includes('mine')
 const initials = (n) => (String(n || '?').replace(/[^A-Za-z0-9]/g, '')[0] || '?').toUpperCase()
+const sameReviewItem = (a, b) => Boolean(a && b && (a.url && b.url ? a.url === b.url : a.provider === b.provider && a.host === b.host && a.repo === b.repo && a.number === b.number))
 
 /** The detail page of one pull/merge request: header, Overview / Commits / Changes / Pipeline, and the decision bar. */
 async function reviewDetailSheet(it, tab = 'overview') {
   rvMarkSeen(it)
+  let item = { ...it }
+  const inOpenRepo = !!it.inOpenRepo
   const body = h('div', { class: 'mrd' }, h('div', { class: 'inline-skeleton', style: { margin: '16px' } }, h('span'), h('span'), h('span')))
-  openSheet(`${mrRef(it)} · ${it.title}`, body, [h('button', { class: 'btn sm', title: t('Open the {noun} in the browser', { noun: mrNoun(it) }), onClick: () => openLink(it.url) }, icon('open', 12), t('Open'))])
+  openSheet(`${mrRef(item)} · ${item.title}`, body, [h('button', { class: 'btn sm', title: t('Open the {noun} in the browser', { noun: mrNoun(item) }), onClick: () => openLink(item.url) }, icon('open', 12), t('Open'))])
   const sheet = state.sheets[state.sheets.length - 1]
   sheet.el.classList.add('wide-sheet', 'mr-detail')
   placeSheet(sheet.el)
-  let d
-  try {
-    d = await request('reviews.detail', { ...it, ci: undefined }, 90000)
-  } catch (e) {
-    if (!sheet.el.isConnected) return
-    return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message), h('div', { class: 'empty-actions' }, h('button', { class: 'btn sm', onClick: () => openLink(it.url) }, icon('open', 12), t('Open in the browser'))))])
-  }
-  if (!sheet.el.isConnected) return
-  const own = isOwnMr(it)
-  const localRepo = !!(state.status && (it.inOpenRepo || (state.reviews?.repo === state.repo && inThisRepo(it, state.reviews))))
-  const stateLabel = d.state === 'merged' ? t('Merged') : d.state === 'closed' ? t('Closed') : d.draft ? t('Draft') : t('Open')
 
-  const head = h(
-    'div',
-    { class: 'mrd-head' },
-    h('h2', { class: 'mrd-title' }, d.title, h('span', { class: 'mrd-ref mono' }, ` ${mrRef(it)}`)),
-    h(
-      'div',
-      { class: 'mrd-meta' },
-      h('span', { class: `mrd-state s-${d.draft && d.state === 'open' ? 'draft' : d.state}` }, stateLabel),
-      d.source && h('span', { class: 'mrd-route' }, h('span', { class: 'ref' }, icon('branch', 10), h('span', { class: 'ref-t' }, d.source)), icon('right', 12), h('span', { class: 'ref' }, icon('branch', 10), h('span', { class: 'ref-t' }, d.target))),
-      h('span', { class: 'dim' }, t('{author} · opened {ago} · {repo}', { author: d.author, ago: ago(d.created), repo: it.repo })),
-      it.ci && h('button', { class: `ci ci-${it.ci}`, title: t('See the pipeline'), onClick: () => go('pipeline') }, ciBusy(it) ? h('span', { class: 'spinner sm' }) : ciIcon(it.ci), `CI ${it.ci}`),
-      d.state === 'open' && d.myApproved && h('span', { class: 'pill rv-waiting' }, icon('check', 10), t('Approved · waiting merge'))
-    )
-  )
-  const counts = { commits: d.commits.length, changes: d.stats.files }
+  const findInbox = (rev) => (rev?.items || []).find((x) => sameReviewItem(x, item)) || null
+  const initInbox = findInbox(state.reviews)
+  let seenUpdated = typeof initInbox?.updated === 'number' ? initInbox.updated : typeof item.updated === 'number' ? item.updated : Date.now() / 1000
+  let d = null
+  let curTab = tab === 'commits' ? 'commits' : 'overview'
+  let detailSeq = 0
+  let appliedSeq = 0
+  let inFlight = null
+  let queuedUpdated = null
+  let confirming = false
+  let acting = false
+  let userSquash = null
+  let userRemove = null
+  let pendingDetail = null
+  let blurHost = null
   const tabs = h('div', { class: 'mrd-tabs', role: 'tablist' })
   const pane = h('div', { class: 'mrd-pane' })
-  const TABS_MR = [
-    ['overview', t('Overview')],
-    ['commits', t('Commits'), counts.commits],
-    ['changes', t('Changes'), counts.changes],
-    ['pipeline', t('Pipeline')]
-  ]
+
+  const isLocalRepo = () => !!(state.status && (inOpenRepo || (state.reviews?.repo === state.repo && inThisRepo(item, state.reviews))))
+
   function drawTabs(cur) {
+    const TABS_MR = [
+      ['overview', t('Overview')],
+      ['commits', t('Commits'), d.commits.length],
+      ['changes', t('Changes'), d.stats.files],
+      ['pipeline', t('Pipeline')]
+    ]
     clear(tabs)
-    for (const [id, label, n] of TABS_MR) tabs.append(h('button', { class: `mrd-tab ${cur === id ? 'on' : ''}`, role: 'tab', 'aria-selected': cur === id, onClick: () => go(id) }, label, n != null && h('span', { class: 'mrd-count mono' }, String(n))))
+    for (const [id, label, n] of TABS_MR) tabs.append(h('button', { class: `mrd-tab ${cur === id ? 'on' : ''}`, role: 'tab', 'aria-selected': cur === id, 'data-mrd-focus': `tab:${id}`, onClick: () => go(id) }, label, n != null && h('span', { class: 'mrd-count mono' }, String(n))))
   }
   function go(id) {
     // Changes and Pipeline open their own page over this one (Back returns here)
-    if (id === 'changes') return reviewDiffSheet(it)
+    if (id === 'changes') return reviewDiffSheet(item)
     if (id === 'pipeline') {
-      if (localRepo && d.headSha) return openPipelines({ sha: d.headSha, branch: d.source })
-      return openLink(it.provider === 'github' ? `${d.url}/checks` : it.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/pipelines` : `${d.url}/pipelines`)
+      if (isLocalRepo() && d.headSha) return openPipelines({ sha: d.headSha, branch: d.source })
+      return openLink(item.provider === 'github' ? `${d.url}/checks` : item.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/pipelines` : `${d.url}/pipelines`)
     }
-    drawTabs(id)
-    clear(pane).append(id === 'commits' ? commitsPane() : overviewPane())
+    curTab = id
+    drawTabs(curTab)
+    clear(pane).append(curTab === 'commits' ? commitsPane() : overviewPane())
   }
 
   function person(name, extra) {
@@ -7994,11 +8036,11 @@ async function reviewDetailSheet(it, tab = 'overview') {
     const side = h(
       'aside',
       { class: 'mrd-side' },
-      h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Opened by')), person(d.author || it.author || '?', h('span', { class: 'dim mrd-when-small' }, ago(d.created)))),
+      h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Opened by')), person(d.author || item.author || '?', h('span', { class: 'dim mrd-when-small' }, ago(d.created)))),
       h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Approvals')), h('div', { class: 'mrd-big' }, d.approvals.required ? t('{given} of {required}', { given: d.approvals.given, required: d.approvals.required }) : String(d.approvals.given), h('span', { class: 'dim' }, d.approvals.required ? ' ' + t('approved') : d.approvals.given === 1 ? ' ' + t('approval') : ' ' + t('approvals')))),
       h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Reviewers')), d.reviewers.length ? d.reviewers.map((r) => person(r.name, stateIcon(r.state))) : h('div', { class: 'dim' }, t('None'))),
       // Bitbucket has no assignees
-      it.provider !== 'bitbucket' && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Assignees')), d.assignees.length ? d.assignees.map((a) => person(a)) : h('div', { class: 'dim' }, t('None'))),
+      item.provider !== 'bitbucket' && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Assignees')), d.assignees.length ? d.assignees.map((a) => person(a)) : h('div', { class: 'dim' }, t('None'))),
       d.labels.length > 0 && h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Labels')), h('div', { class: 'mrd-labels' }, d.labels.map((l) => h('span', { class: 'pill role' }, l)))),
       (d.stats.add != null || d.stats.files != null) &&
         h('div', { class: 'mrd-box' }, h('div', { class: 'mrd-label' }, t('Changes')), h('div', { class: 'mono' }, d.stats.files != null && (d.stats.files === 1 ? t('{n} file', { n: d.stats.files }) : t('{n} files', { n: d.stats.files })) + ' ', d.stats.add != null && [h('span', { class: 'a' }, `+${d.stats.add}`), ' ', h('span', { class: 'd' }, `−${d.stats.del}`)]))
@@ -8008,32 +8050,45 @@ async function reviewDetailSheet(it, tab = 'overview') {
   // Like GitLab's merge widget: pipeline, then approvals (Approve / Revoke), then Merge with its options.
   function mergeWidget() {
     const m = d.merge || {}
-    const ci = m.ci || it.ci
+    const ci = m.ci || item.ci
     const open = d.state === 'open'
     const rowEl = (cls, ic, ...kids) => h('div', { class: `mrw-row ${cls}` }, h('span', { class: 'mrw-ic' }, ic), ...kids)
     const busy = (b, text) => ((b.disabled = true), clear(b).append(h('span', { class: 'spinner' }), text))
     async function act(b, action, options, text) {
+      if (acting) return
+      acting = true
       const keep = [...b.childNodes]
       busy(b, text)
       try {
-        const r = await doReviewAction(it, action, options)
+        const r = await doReviewAction(item, action, options)
         widget.classList.add(`mrw-done-${action}`)
-        toast({ approve: t('Approved: {title}', { title: it.title }), unapprove: t('Approval revoked: {title}', { title: it.title }), merge: r?.state === 'auto' ? t('Set to merge when the pipeline passes: {title}', { title: it.title }) : t('Merged: {title}', { title: it.title }) }[action])
+        toast({ approve: t('Approved: {title}', { title: item.title }), unapprove: t('Approval revoked: {title}', { title: item.title }), merge: r?.state === 'auto' ? t('Set to merge when the pipeline passes: {title}', { title: item.title }) : t('Merged: {title}', { title: item.title }) }[action])
         await new Promise((res) => setTimeout(res, 600))
         refreshReviewsAfterAction()
-        if (state.sheets.includes(sheet)) (closeSheet(), reviewDetailSheet(it))
+        acting = false
+        if (state.sheets.includes(sheet)) {
+          pendingDetail = null
+          queuedUpdated = null
+          fetchDetail({ targetUpdated: seenUpdated })
+        }
       } catch (e) {
+        acting = false
         toast(e.message, 'error')
-        b.disabled = false
-        clear(b).append(...keep)
-        widget.classList.add('rv-shake')
-        setTimeout(() => widget.classList.remove('rv-shake'), 600)
+        if (b.isConnected) {
+          b.disabled = false
+          clear(b).append(...keep)
+        }
+        if (widget.isConnected) {
+          widget.classList.add('rv-shake')
+          setTimeout(() => widget.classList.remove('rv-shake'), 600)
+        }
+        flushPendingDetail()
       }
     }
     const rows = []
     if (ci)
       rows.push(
-        rowEl(`ci-${ci}`, ci === 'running' || ci === 'pending' ? h('span', { class: 'spinner sm' }) : ciIcon(ci), h('span', { class: 'grow' }, h('b', null, t('Pipeline {state}', { state: PIPE_LABEL[ci]?.toLowerCase() || ci })), d.headSha && h('span', { class: 'dim mono' }, ' ' + t('for {sha}', { sha: d.headSha.slice(0, 8) }))), h('button', { class: 'btn sm', onClick: () => go('pipeline') }, icon('pipeline', 12), t('View pipeline')))
+        rowEl(`ci-${ci}`, ci === 'running' || ci === 'pending' ? h('span', { class: 'spinner sm' }) : ciIcon(ci), h('span', { class: 'grow' }, h('b', null, t('Pipeline {state}', { state: PIPE_LABEL[ci]?.toLowerCase() || ci })), d.headSha && h('span', { class: 'dim mono' }, ' ' + t('for {sha}', { sha: d.headSha.slice(0, 8) }))), h('button', { class: 'btn sm', 'data-mrd-focus': 'mrw-pipeline', onClick: () => go('pipeline') }, icon('pipeline', 12), t('View pipeline')))
       )
     const approvedBy = d.reviewers.filter((r) => r.state === 'approved').map((r) => r.name)
     const need = d.approvals.required
@@ -8048,18 +8103,20 @@ async function reviewDetailSheet(it, tab = 'overview') {
         apOk ? 'ok' : '',
         icon(apOk ? 'check' : 'user', 13),
         h('span', { class: 'grow' }, ...apText, d.myApproved && h('span', { class: 'mrw-you' }, ' · ' + t('you approved'))),
-        open && d.canApprove && !d.myApproved && h('button', { class: 'btn sm primary mrw-approve', onClick: (e) => act(e.currentTarget, 'approve', null, t('Approving…')) }, icon('check', 12), t('Approve')),
+        open && d.canApprove && !d.myApproved && h('button', { class: 'btn sm primary mrw-approve', 'data-mrd-focus': 'mrw-approve', onClick: (e) => act(e.currentTarget, 'approve', null, t('Approving…')) }, icon('check', 12), t('Approve')),
         open && !d.canApprove && !d.myApproved && d.approveBlock && h('span', { class: 'dim mrw-noapprove', title: d.approveError || '' }, d.approveBlock === 'own' ? t('You opened it, so you cannot approve it') : t('Approve is not shown: could not tell who is signed in')),
         open && d.myApproved && h('span', { class: 'pill rv-waiting' }, icon('check', 10), t('Approved')),
-        open && d.myApproved && d.canUnapprove && h('button', { class: 'btn sm mrw-revoke', title: t('Take back your approval'), onClick: (e) => act(e.currentTarget, 'unapprove', null, t('Revoking…')) }, t('Revoke'))
+        open && d.myApproved && d.canUnapprove && h('button', { class: 'btn sm mrw-revoke', 'data-mrd-focus': 'mrw-revoke', title: t('Take back your approval'), onClick: (e) => act(e.currentTarget, 'unapprove', null, t('Revoking…')) }, t('Revoke'))
       )
     )
     if (!open) rows.push(rowEl(d.state === 'merged' ? 'merged' : '', icon(d.state === 'merged' ? 'merge' : 'x', 13), h('span', { class: 'grow' }, h('b', null, d.state === 'merged' ? t('Merged') : t('Closed')))))
     else {
-      const squash = h('input', { type: 'checkbox' })
-      squash.checked = !!m.squash
-      const remove = h('input', { type: 'checkbox' })
-      remove.checked = !!m.removeSource
+      const squash = h('input', { type: 'checkbox', 'data-mrd-focus': 'mrw-squash' })
+      squash.checked = userSquash != null ? userSquash : !!m.squash
+      squash.addEventListener('change', () => (userSquash = squash.checked))
+      const remove = h('input', { type: 'checkbox', 'data-mrd-focus': 'mrw-remove' })
+      remove.checked = userRemove != null ? userRemove : !!m.removeSource
+      remove.addEventListener('change', () => (userRemove = remove.checked))
       const opts = () => ({ squash: squash.checked, removeSource: remove.checked })
       const target = d.target ? ' ' + t('into {branch}', { branch: d.target }) : ''
       const can = m.ready || m.canAuto
@@ -8074,12 +8131,73 @@ async function reviewDetailSheet(it, tab = 'overview') {
             (can || ci === 'running' || ci === 'pending') && h('div', { class: 'mrw-opts' }, h('label', { class: 'check' }, remove, t('Delete source branch')), h('label', { class: 'check' }, squash, t('Squash commits')))
           ),
           m.ready
-            ? h('button', { class: 'btn primary mrw-merge-btn', onClick: async (e, btn = e.currentTarget) => (await confirmBox(t('Merge {ref}{target} now?', { ref: mrRef(it), target }), `${it.title}${squash.checked ? '\n' + t('Commits are squashed into one.') : ''}${remove.checked ? '\n' + t('The branch {branch} is deleted afterwards.', { branch: d.source }) : ''}`, t('Merge'))) && act(btn, 'merge', opts(), t('Merging…')) }, icon('merge', 12), t('Merge now'))
+            ? h(
+                'button',
+                {
+                  class: 'btn primary mrw-merge-btn',
+                  'data-mrd-focus': 'mrw-merge',
+                  onClick: async (e) => {
+                    const btn = e.currentTarget
+                    if (confirming || acting) return
+                    const snapSha = d.headSha || ''
+                    const snapTarget = d.target || ''
+                    const snapOpts = opts()
+                    confirming = true
+                    let ok = false
+                    try {
+                      ok = await confirmBox(
+                        t('Merge {ref}{target} now?', { ref: mrRef(item), target }),
+                        `${item.title}${squash.checked ? '\n' + t('Commits are squashed into one.') : ''}${remove.checked ? '\n' + t('The branch {branch} is deleted afterwards.', { branch: d.source }) : ''}`,
+                        t('Merge')
+                      )
+                    } finally {
+                      confirming = false
+                    }
+                    if (!state.sheets.includes(sheet)) return
+                    const held = pendingDetail
+                    const changed = Boolean(held && ((held.headSha || '') !== snapSha || (held.target || '') !== snapTarget))
+                    if (ok && changed) {
+                      flushPendingDetail()
+                      toast(t('This {noun} changed while you were confirming. Review the update before merging.', { noun: mrNoun(item) }), 'error')
+                      return
+                    }
+                    if (!ok) {
+                      flushPendingDetail()
+                      return
+                    }
+                    await act(btn, 'merge', snapOpts, t('Merging…'))
+                  }
+                },
+                icon('merge', 12),
+                t('Merge now')
+              )
             : m.canAuto && !m.autoSet
-              ? h('button', { class: 'btn primary mrw-merge-btn', title: t('GitLab merges it as soon as the pipeline passes'), onClick: (e) => act(e.currentTarget, 'merge', { ...opts(), auto: true }, t('Setting…')) }, h('span', { class: 'spinner sm' }), t('Merge when pipeline passes'))
+              ? h('button', { class: 'btn primary mrw-merge-btn', 'data-mrd-focus': 'mrw-merge', title: t('GitLab merges it as soon as the pipeline passes'), onClick: (e) => act(e.currentTarget, 'merge', { ...opts(), auto: true }, t('Setting…')) }, h('span', { class: 'spinner sm' }), t('Merge when pipeline passes'))
               : !m.autoSet && (ci === 'running' || ci === 'pending')
-                ? h('button', { class: 'btn primary mrw-merge-btn', title: t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)'), onClick: async (e) => ((e.currentTarget.disabled = true), await queueMerge([it], false, opts()), toast(t('{ref} merges when the pipeline passes', { ref: mrRef(it) }))) }, h('span', { class: 'spinner sm' }), t('Merge when pipeline passes'))
-                : !m.autoSet && h('button', { class: 'btn mrw-merge-btn', disabled: true, title: m.reason || '' }, icon('merge', 12), t('Merge'))
+                ? h(
+                    'button',
+                    {
+                      class: 'btn primary mrw-merge-btn',
+                      'data-mrd-focus': 'mrw-merge',
+                      title: t('Merges in the background as soon as the pipeline passes (and whatever else it waits for)'),
+                      onClick: async (e) => {
+                        if (acting) return
+                        const btn = e.currentTarget
+                        acting = true
+                        btn.disabled = true
+                        try {
+                          await queueMerge([item], false, opts())
+                          toast(t('{ref} merges when the pipeline passes', { ref: mrRef(item) }))
+                        } finally {
+                          acting = false
+                          flushPendingDetail()
+                        }
+                      }
+                    },
+                    h('span', { class: 'spinner sm' }),
+                    t('Merge when pipeline passes')
+                  )
+                : !m.autoSet && h('button', { class: 'btn mrw-merge-btn', 'data-mrd-focus': 'mrw-merge', disabled: true, title: m.reason || '' }, icon('merge', 12), t('Merge'))
         )
       )
     }
@@ -8097,10 +8215,11 @@ async function reviewDetailSheet(it, tab = 'overview') {
           'button',
           {
             class: 'mrd-commit',
-            title: localRepo ? t('Show this commit') : t('Open this commit in the browser'),
+            'data-mrd-focus': `commit:${c.sha}`,
+            title: isLocalRepo() ? t('Show this commit') : t('Open this commit in the browser'),
             onClick: async () => {
-              if (localRepo && (await call('commitShow', { hash: c.sha }).then(() => true, () => false))) return openCommit(c.sha)
-              openLink(it.provider === 'github' ? `${d.url}/commits/${c.sha}` : it.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/commits/${c.sha}` : `${d.url}/diffs?commit_id=${c.sha}`)
+              if (isLocalRepo() && (await call('commitShow', { hash: c.sha }).then(() => true, () => false))) return openCommit(c.sha)
+              openLink(item.provider === 'github' ? `${d.url}/commits/${c.sha}` : item.provider === 'bitbucket' ? `${d.url.replace(/\/pull-requests\/\d+\/?$/, '')}/commits/${c.sha}` : `${d.url}/diffs?commit_id=${c.sha}`)
             }
           },
           h('span', { class: 'mono dim' }, c.sha.slice(0, 7)),
@@ -8112,18 +8231,139 @@ async function reviewDetailSheet(it, tab = 'overview') {
     )
   }
 
-  // the decision bar: one primary action (Approve), the rest secondary
-  const bar = h(
-    'div',
-    { class: 'mrd-bar' },
-    h('span', { class: 'dim grow' }, own ? t('Your own {noun}', { noun: mrNoun(it) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(it) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(it) }) : t('This {noun} is {state}', { noun: mrNoun(it), state: d.state })) : t('Approve and merge are in the box under the description')),
-    h('button', { class: 'btn', title: t('AI explains what this changes and why, in plain words'), onClick: () => explainSheet({ item: it }) }, icon('wand', 12), t('Explain')),
-    h('button', { class: 'btn', onClick: () => aiReviewModal(it) }, icon('wand', 12), t('AI review')),
-    d.state === 'open' && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'comment') }, icon('edit', 12), t('Comment')),
-    d.state === 'open' && !own && h('button', { class: 'btn', onClick: () => reviewDialog(it, 'changes') }, icon('x', 12), t('Request changes'))
-  )
-  append(clear(body), [head, tabs, pane, bar])
-  go(tab === 'commits' ? 'commits' : 'overview')
+  function renderDetail() {
+    const sheetBody = sheet.el.querySelector('.sheet-body')
+    const keepScroll = sheetBody ? sheetBody.scrollTop : 0
+    const active = document.activeElement
+    const focusKey = active && body.contains(active) ? active.closest?.('[data-mrd-focus]')?.getAttribute('data-mrd-focus') || null : null
+    const titleEl = sheet.el.querySelector('.sheet-title')
+    if (titleEl && d.title) titleEl.textContent = titleEl.title = `${mrRef(item)} · ${d.title}`
+    const own = isOwnMr(item)
+    const stateLabel = d.state === 'merged' ? t('Merged') : d.state === 'closed' ? t('Closed') : d.draft ? t('Draft') : t('Open')
+    const head = h(
+      'div',
+      { class: 'mrd-head' },
+      h('h2', { class: 'mrd-title' }, d.title, h('span', { class: 'mrd-ref mono' }, ` ${mrRef(item)}`)),
+      h(
+        'div',
+        { class: 'mrd-meta' },
+        h('span', { class: `mrd-state s-${d.draft && d.state === 'open' ? 'draft' : d.state}` }, stateLabel),
+        d.source && h('span', { class: 'mrd-route' }, h('span', { class: 'ref' }, icon('branch', 10), h('span', { class: 'ref-t' }, d.source)), icon('right', 12), h('span', { class: 'ref' }, icon('branch', 10), h('span', { class: 'ref-t' }, d.target))),
+        h('span', { class: 'dim' }, t('{author} · opened {ago} · {repo}', { author: d.author, ago: ago(d.created), repo: item.repo })),
+        item.ci && h('button', { class: `ci ci-${item.ci}`, 'data-mrd-focus': 'head-ci', title: t('See the pipeline'), onClick: () => go('pipeline') }, ciBusy(item) ? h('span', { class: 'spinner sm' }) : ciIcon(item.ci), `CI ${item.ci}`),
+        d.state === 'open' && d.myApproved && h('span', { class: 'pill rv-waiting' }, icon('check', 10), t('Approved · waiting merge'))
+      )
+    )
+    // the decision bar: one primary action (Approve), the rest secondary
+    const bar = h(
+      'div',
+      { class: 'mrd-bar' },
+      h('span', { class: 'dim grow' }, own ? t('Your own {noun}', { noun: mrNoun(item) }) : d.state !== 'open' ? (d.state === 'merged' ? t('This {noun} is merged', { noun: mrNoun(item) }) : d.state === 'closed' ? t('This {noun} is closed', { noun: mrNoun(item) }) : t('This {noun} is {state}', { noun: mrNoun(item), state: d.state })) : t('Approve and merge are in the box under the description')),
+      h('button', { class: 'btn', 'data-mrd-focus': 'bar-explain', title: t('AI explains what this changes and why, in plain words'), onClick: () => explainSheet({ item }) }, icon('wand', 12), t('Explain')),
+      h('button', { class: 'btn', 'data-mrd-focus': 'bar-ai', onClick: () => aiReviewModal(item) }, icon('wand', 12), t('AI review')),
+      d.state === 'open' && h('button', { class: 'btn', 'data-mrd-focus': 'bar-comment', onClick: () => reviewDialog(item, 'comment') }, icon('edit', 12), t('Comment')),
+      d.state === 'open' && !own && h('button', { class: 'btn', 'data-mrd-focus': 'bar-changes', onClick: () => reviewDialog(item, 'changes') }, icon('x', 12), t('Request changes'))
+    )
+    append(clear(body), [head, tabs, pane, bar])
+    go(curTab)
+    if (sheetBody) sheetBody.scrollTop = keepScroll
+    if (focusKey) {
+      const nextFocus = body.querySelector(`[data-mrd-focus="${CSS.escape(focusKey)}"]`)
+      if (nextFocus && !nextFocus.disabled) nextFocus.focus({ preventScroll: true })
+    }
+    if (sheetBody) sheetBody.scrollTop = keepScroll
+  }
+
+  function flushPendingDetail() {
+    if (!state.sheets.includes(sheet) || !pendingDetail || confirming || acting) return
+    const next = pendingDetail
+    pendingDetail = null
+    applyDetail(next)
+  }
+
+  function applyDetail(nextD) {
+    if (confirming || acting) {
+      pendingDetail = nextD
+      return
+    }
+    const active = document.activeElement
+    if (active && sheet.el.contains(active) && active.matches?.('input:not([type=checkbox]):not([type=radio]), textarea, [contenteditable]')) {
+      pendingDetail = nextD
+      if (blurHost !== active) {
+        blurHost = active
+        active.addEventListener(
+          'blur',
+          () => {
+            blurHost = null
+            flushPendingDetail()
+          },
+          { once: true }
+        )
+      }
+      return
+    }
+    pendingDetail = null
+    d = nextD
+    renderDetail()
+  }
+
+  function maybeFollowUp() {
+    if (queuedUpdated != null && (seenUpdated == null || queuedUpdated > seenUpdated) && !inFlight && isShown() && state.sheets.includes(sheet)) {
+      const nextTarget = queuedUpdated
+      queuedUpdated = null
+      fetchDetail({ targetUpdated: nextTarget })
+    }
+  }
+
+  async function fetchDetail({ targetUpdated = seenUpdated, initial = false } = {}) {
+    const seq = ++detailSeq
+    const req = { seq, targetUpdated }
+    inFlight = req
+    let nextD
+    try {
+      nextD = await request('reviews.detail', { ...item, ci: undefined }, 90000)
+    } catch (e) {
+      if (inFlight === req) inFlight = null
+      if (!state.sheets.includes(sheet) || seq < appliedSeq) return
+      if (initial && !d) {
+        append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message), h('div', { class: 'empty-actions' }, h('button', { class: 'btn sm', onClick: () => openLink(item.url) }, icon('open', 12), t('Open in the browser'))))])
+      }
+      maybeFollowUp()
+      return
+    }
+    if (inFlight === req) inFlight = null
+    if (!state.sheets.includes(sheet) || seq < appliedSeq) return
+    appliedSeq = seq
+    if (typeof req.targetUpdated === 'number') seenUpdated = seenUpdated == null ? req.targetUpdated : Math.max(seenUpdated, req.targetUpdated)
+    if (typeof item.comments === 'number') rvMarkSeen(item)
+    applyDetail(nextD)
+    maybeFollowUp()
+  }
+
+  sheet.onInbox = (rev) => {
+    if (!state.sheets.includes(sheet) || !isShown()) return
+    const nextIt = findInbox(rev)
+    if (!nextIt || typeof nextIt.updated !== 'number') return
+    item = { ...item, ...nextIt }
+    if (seenUpdated != null && nextIt.updated <= seenUpdated) return
+    if (inFlight) {
+      if (typeof inFlight.targetUpdated === 'number' && nextIt.updated <= inFlight.targetUpdated) return
+      queuedUpdated = queuedUpdated == null ? nextIt.updated : Math.max(queuedUpdated, nextIt.updated)
+      return
+    }
+    fetchDetail({ targetUpdated: nextIt.updated })
+  }
+
+  sheet.onShow = () => {
+    if (!state.sheets.includes(sheet) || !isShown()) return
+    const nextIt = findInbox(state.reviews)
+    if (nextIt) item = { ...item, ...nextIt }
+    const targetUpdated = typeof nextIt?.updated === 'number' ? (seenUpdated == null ? nextIt.updated : Math.max(seenUpdated, nextIt.updated)) : seenUpdated
+    queuedUpdated = null
+    fetchDetail({ targetUpdated })
+  }
+
+  await fetchDetail({ targetUpdated: seenUpdated, initial: true })
 }
 
 /* =========================================================================
@@ -8266,13 +8506,23 @@ function syncPipesVisibility() {
     if (state.tab === 'pipelines') {
       clearPipesState()
       document.querySelector('#main .view.pipes-tab')?.remove()
+    } else if (state.tab === 'reviews') {
+      reviewsShownRepo = null
+      reviewsTabMinSeq = 0
+      reviewsDrawnSig = null
+      reviewsLeftSeq = reviewsSeq
+      document.querySelector('#main .view.reviews')?.remove()
     }
     syncPipeWatch()
     return
   }
   syncPipeWatch()
-  if (wasHidden && state.tab === 'pipelines' && state.repo && state.status) {
-    renderView({ force: true })
+  if (wasHidden) {
+    for (const s of [...state.sheets]) s.onShow?.()
+    if (state.repo && state.status) {
+      if (state.tab === 'pipelines' || state.tab === 'reviews') renderView({ force: true })
+      if (state.tab !== 'reviews') prefetchReviews()
+    }
   }
 }
 
@@ -9513,31 +9763,38 @@ if (hasOrca) {
     window.orca.plugin?.on?.('reviews.changed', (msg) => {
       if (!reviewsEventMatches(msg)) return
       if (!state.repo) return
+      if (!isShown()) {
+        reviewsShownRepo = null
+        reviewsTabMinSeq = 0
+        reviewsDrawnSig = null
+        reviewsLeftSeq = reviewsSeq
+        reviewsPrefetchedRepo = null
+        lastReviewsAskAt = 0
+        document.querySelector('#main .view.reviews')?.remove()
+        return
+      }
       loadReviews(true, false)
-        .then(() => state.tab === 'reviews' && syncReviewsView())
+        .then(() => state.tab === 'reviews' && isShown() && syncReviewsView())
         .catch(() => {})
     })
     window.orca.plugin?.on?.('pipelines.changed', (msg) => {
       const repo = msg && typeof msg === 'object' ? msg.repo : null
       if (!repo || !state.repo || !sameRepoPath(repo, state.repo)) return
-      if (state.tab !== 'pipelines') {
+      if (!isShown() || state.tab !== 'pipelines') {
         clearPipesState()
+        if (!isShown()) document.querySelector('#main .view.pipes-tab')?.remove()
         return
       }
       refreshPipes(state.repo, { force: true }).catch(() => {})
     })
     window.orca.plugin?.on?.('cache.cleared', () => {
-      reviewsDrawnSeq = ++reviewsSeq
-      reviewsMoreSeq = reviewsDrawnSeq
-      reviewsMoreFloor = reviewsDrawnSeq
-      reviewsPending = null
-      state.reviews = null
-      state.rvMore = null
-      reviewsDrawnSig = null
-      reviewsPrefetchedRepo = null
+      clearReviewsState()
       clearPipesState()
       renderTabs()
-      if (!state.repo) return
+      if (!state.repo || !isShown()) {
+        if (!isShown()) document.querySelector('#main .view.reviews, #main .view.pipes-tab')?.remove()
+        return
+      }
       if (state.tab === 'reviews') {
         clear($('#main')).append(
           h(
@@ -9547,7 +9804,9 @@ if (hasOrca) {
           )
         )
         const reqRepo = state.repo
+        reviewsShownRepo = reqRepo
         const p = loadReviews(true, true)
+        reviewsTabMinSeq = p.seq || 0
         p.then(
           () => state.tab === 'reviews' && state.repo === reqRepo && (p.seq == null || p.seq >= reviewsDrawnSeq) && syncReviewsView(),
           (e) => {

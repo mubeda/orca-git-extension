@@ -133,6 +133,7 @@ try {
     window.__pipesHandled = 0
     window.__reviewsHandled = 0
     window.__moreMergedHandled = 0
+    window.__detailHandled = 0
     window.setInterval = (fn, ms, ...a) => {
       const id = nativeSI(fn, ms, ...a)
       if (typeof fn === 'function') window.__allIntervals.push({ id, fn: () => fn(...a), ms: Number(ms) || 0, cleared: false })
@@ -160,6 +161,7 @@ try {
             if (name === 'git' && input?.op === 'pipelines') nativeST(() => window.__pipesHandled++, 0)
             if (name === 'reviews.list') nativeST(() => window.__reviewsHandled++, 0)
             if (name === 'reviews.moreMerged') nativeST(() => window.__moreMergedHandled++, 0)
+            if (name === 'reviews.detail') nativeST(() => window.__detailHandled++, 0)
           }
         },
         on: (name, fn) => {
@@ -2258,8 +2260,9 @@ try {
         Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
         window.__post('reviews.changed', {})
       })
-      await until(() => rvCalls >= 2, 'reviews.list answered for hidden post')
+      await page.evaluate(() => window.__orcaRequest('__ping', null))
       await twoFrames()
+      if (rvCalls !== 1) throw new Error(`hidden reviews.changed triggered ${rvCalls - 1} reviews.list call(s)`)
       if (mr.n !== before) throw new Error(`hidden reviews.changed forced ${mr.n - before} mr.branch call(s)`)
     } finally {
       await page.evaluate(() => {
@@ -3546,6 +3549,1256 @@ try {
       pipelinesOverride = null
       pipeWatchOverride = null
       await restoreWatchIntervals()
+    }
+  })
+
+  // ---------- Whole-branch fixes (P1, P2, P3) ----------
+  const detailHandled = () => page.evaluate(() => window.__detailHandled)
+  const waitDetailHandled = async (n, label, ms = 5000) => {
+    await until(() => detailHandled().then((c) => c >= n), label, ms)
+    await syncBridge(label + ' bridge', ms)
+  }
+
+  await step('P1 detail: refreshes in place on inbox change, keeps tab, scroll and typed comment, skips unchanged, reads once on hide/show', async () => {
+    const savedDetail = handlers['reviews.detail']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseSlow = null
+    let releaseClosed = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const t1 = Math.floor(Date.now() / 1000) - 300
+      const t2 = t1 + 60
+      const t3 = t2 + 60
+      const t4 = t3 + 60
+      const t5 = t4 + 60
+      const t6 = t5 + 60
+      const t7 = t6 + 60
+      const t8 = t7 + 60
+      const itemUrl = 'https://gitlab.test/team/app/-/merge_requests/980'
+      const longBody = Array.from({ length: 40 }, (_, i) => `Description line ${i + 1}`).join('\n\n')
+      let currentUpdated = t1
+      let detailCalls = 0
+      let detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          comments: [{ author: 'alice', body: 'First comment', at: t1 }],
+          commits: [{ sha: 'aaaa111', subject: 'Initial commit', author: 'dev', at: t1 }]
+        })
+      handlers['reviews.detail'] = async (input) => {
+        detailCalls++
+        return await detailImpl(input)
+      }
+      let rvListCalls = 0
+      reviewsOverride = () => (
+        rvListCalls++,
+        rvAnswer([rvItem(980, { url: itemUrl, title: 'P1 detail MR', updated: currentUpdated, comments: 1 })])
+      )
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('P1 detail MR')).catch(() => false), 'P1 review row drawn', 3000)
+
+      const d0 = await detailHandled()
+      await page.evaluate(() => document.querySelector('.review-row')?.click())
+      await waitDetailHandled(d0 + 1, 'P1 initial detail handled')
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('First comment')).catch(() => false), 'P1 first comment drawn', 3000)
+      if (detailCalls !== 1) throw new Error(`expected 1 initial detail call, got ${detailCalls}`)
+
+      // Mark the open sheet node, scroll it, and open the Comment dialog with typed text
+      const scrolled = await page.evaluate(() => {
+        window.__p1Sheet = document.querySelector('.sheet.mr-detail')
+        const sb = window.__p1Sheet.querySelector('.sheet-body')
+        sb.scrollTop = 60
+        return sb.scrollTop
+      })
+      await page.evaluate(() => [...document.querySelectorAll('.sheet .mrd-bar button')].find((b) => b.textContent.trim() === 'Comment')?.click())
+      await until(() => page.$('.overlay .dialog textarea').then(Boolean), 'P1 comment dialog opened', 2000)
+      await page.evaluate(() => {
+        const ta = document.querySelector('.overlay .dialog textarea')
+        ta.focus()
+        ta.value = 'Draft comment text'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+
+      // 1. Inbox item updated grows + detail gains second comment -> updates in place
+      currentUpdated = t2
+      detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          comments: [
+            { author: 'alice', body: 'First comment', at: t1 },
+            { author: 'bob', body: 'Second comment', at: t2 }
+          ],
+          commits: [{ sha: 'aaaa111', subject: 'Initial commit', author: 'dev', at: t1 }]
+        })
+      const rv1 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv1 + 1, 'P1 inbox change 1 handled')
+      await waitDetailHandled(d0 + 2, 'P1 detail refreshed on inbox change', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Second comment')).catch(() => false), 'P1 second comment drawn', 3000)
+      const after1 = await page.evaluate(() => ({
+        sameSheet: document.querySelector('.sheet.mr-detail') === window.__p1Sheet,
+        tab: document.querySelector('.sheet.mr-detail .mrd-tab.on')?.textContent.trim() || '',
+        scrollTop: document.querySelector('.sheet.mr-detail .sheet-body')?.scrollTop ?? -1,
+        typed: document.querySelector('.overlay .dialog textarea')?.value ?? null
+      }))
+      if (!after1.sameSheet) throw new Error('sheet was closed and reopened instead of updated in place')
+      if (!after1.tab.startsWith('Overview')) throw new Error('expected Overview tab to stay selected, got: ' + after1.tab)
+      if (scrolled > 0 && Math.abs(after1.scrollTop - scrolled) > 2) throw new Error(`scroll position lost: before=${scrolled}, after=${after1.scrollTop}`)
+      if (after1.typed !== 'Draft comment text') throw new Error('typed comment text lost: ' + JSON.stringify(after1.typed))
+
+      // Close comment dialog, switch to Commits tab, verify tab stays selected on next update
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .dialog button')].find((b) => b.textContent.trim() === 'Cancel')?.click())
+      await until(() => page.$('.overlay').then((e) => !e), 'P1 comment dialog closed', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.sheet.mr-detail .mrd-tab')].find((b) => b.textContent.includes('Commits'))?.click())
+      await until(() => page.$eval('.sheet.mr-detail .mrd-tab.on', (b) => b.textContent.includes('Commits')).catch(() => false), 'P1 on Commits tab', 2000)
+
+      currentUpdated = t3
+      detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          comments: [
+            { author: 'alice', body: 'First comment', at: t1 },
+            { author: 'bob', body: 'Second comment', at: t2 }
+          ],
+          commits: [
+            { sha: 'aaaa111', subject: 'Initial commit', author: 'dev', at: t1 },
+            { sha: 'bbbb222', subject: 'Second commit', author: 'dev', at: t3 }
+          ]
+        })
+      const rv2 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv2 + 1, 'P1 inbox change 2 handled')
+      await waitDetailHandled(d0 + 3, 'P1 detail refreshed on Commits tab', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Second commit')).catch(() => false), 'P1 second commit drawn', 3000)
+      const commitsTab = await page.$eval('.sheet.mr-detail .mrd-tab.on', (b) => b.textContent.trim())
+      if (!commitsTab.startsWith('Commits')) throw new Error('Commits tab lost selection: ' + commitsTab)
+
+      // 2. Two unchanged inbox answers must trigger zero extra reviews.detail requests
+      const beforeUnchanged = detailCalls
+      const rv3 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv3 + 1, 'P1 unchanged inbox 1 handled')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv3 + 2, 'P1 unchanged inbox 2 handled')
+      if (detailCalls !== beforeUnchanged) throw new Error(`unchanged inbox triggered ${detailCalls - beforeUnchanged} extra detail request(s)`)
+
+      // 3. Failed refresh keeps shown content and retries on next signal
+      currentUpdated = t4
+      detailImpl = () => {
+        throw new Error('P1 transient detail failure')
+      }
+      const rv4 = await reviewsHandled()
+      const dFail = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv4 + 1, 'P1 inbox for failed detail handled')
+      await waitDetailHandled(dFail + 1, 'P1 failed detail settled')
+      if (!(await page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Second commit')))) {
+        throw new Error('failed detail refresh wiped shown content')
+      }
+      detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          comments: [{ author: 'alice', body: 'First comment', at: t1 }],
+          commits: [
+            { sha: 'aaaa111', subject: 'Initial commit', author: 'dev', at: t1 },
+            { sha: 'bbbb222', subject: 'Second commit', author: 'dev', at: t3 },
+            { sha: 'cccc333', subject: 'Recovered commit', author: 'dev', at: t4 }
+          ]
+        })
+      const rv5 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rv5 + 1, 'P1 retry inbox handled')
+      await waitDetailHandled(dFail + 2, 'P1 retry detail settled')
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Recovered commit')).catch(() => false), 'P1 recovered commit drawn', 3000)
+
+      // 4. Older answer never replaces a newer one
+      let onSlowEntered
+      const slowEntered = new Promise((r) => (onSlowEntered = r))
+      const slowGate = new Promise((r) => (releaseSlow = r))
+      let slowPhase = 0
+      currentUpdated = t5
+      detailImpl = async () => {
+        const n = ++slowPhase
+        if (n === 1) {
+          onSlowEntered()
+          await slowGate
+          return detailOf({
+            url: itemUrl,
+            title: 'P1 detail MR',
+            body: longBody,
+            commits: [{ sha: 'dead555', subject: 'Stale v5 commit', author: 'dev', at: t5 }]
+          })
+        }
+        return detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          commits: [{ sha: 'beef666', subject: 'Newer v6 commit', author: 'dev', at: t6 }]
+        })
+      }
+      const dRace = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await withDeadline(slowEntered, 'P1 slow v5 entered')
+      // Trigger an overlapping newer detail read via hide/show while v5 is still held
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P1 race hide sync')
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitDetailHandled(dRace + 1, 'P1 newer v6 handled')
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Newer v6 commit')).catch(() => false), 'P1 newer v6 drawn', 3000)
+      releaseSlow()
+      releaseSlow = null
+      await waitDetailHandled(dRace + 2, 'P1 stale v5 settled')
+      const raceText = await page.$eval('.sheet.mr-detail', (e) => e.textContent)
+      if (!raceText.includes('Newer v6 commit') || raceText.includes('Stale v5 commit')) {
+        throw new Error('older detail answer replaced newer one: ' + raceText)
+      }
+
+      // 5. Hide and show: no reviews.list or reviews.detail read while hidden, exactly one of each on show
+      detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          commits: [{ sha: 'cafe777', subject: 'After show commit', author: 'dev', at: t5 }]
+        })
+      const callsBeforeHide = detailCalls
+      const dBeforeHide = await detailHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P1 hidden bridge sync')
+      const rvBeforeHiddenPost = rvListCalls
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await syncBridge('P1 hidden reviews.changed bridge sync')
+      if (rvListCalls !== rvBeforeHiddenPost) {
+        throw new Error(`hidden panel triggered ${rvListCalls - rvBeforeHiddenPost} reviews.list request(s)`)
+      }
+      if (detailCalls !== callsBeforeHide) {
+        throw new Error(`hidden panel triggered ${detailCalls - callsBeforeHide} detail request(s)`)
+      }
+      const rvShowBefore = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(rvShowBefore + 1, 'P1 show reviews.list handled', 3000)
+      await waitDetailHandled(dBeforeHide + 1, 'P1 show detail handled', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('After show commit')).catch(() => false), 'P1 after show commit drawn', 3000)
+      if (rvListCalls !== rvBeforeHiddenPost + 1) {
+        throw new Error(`expected exactly 1 reviews.list request on show, got ${rvListCalls - rvBeforeHiddenPost}`)
+      }
+      if (detailCalls !== callsBeforeHide + 1) {
+        throw new Error(`expected exactly 1 detail request on show, got ${detailCalls - callsBeforeHide}`)
+      }
+
+      // Hide and show with unchanged inbox: still exactly one reviews.list and one reviews.detail
+      const callsBeforeHide2 = detailCalls
+      const dBeforeHide2 = await detailHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P1 second hidden bridge sync')
+      const rvBeforeHide2 = rvListCalls
+      const rvShow2Before = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(rvShow2Before + 1, 'P1 second show reviews.list handled', 3000)
+      await waitDetailHandled(dBeforeHide2 + 1, 'P1 second show detail handled', 3000)
+      if (rvListCalls !== rvBeforeHide2 + 1) {
+        throw new Error(`expected exactly 1 reviews.list on unchanged hide/show, got ${rvListCalls - rvBeforeHide2}`)
+      }
+      if (detailCalls !== callsBeforeHide2 + 1) {
+        throw new Error(`expected exactly 1 detail request on unchanged hide/show, got ${detailCalls - callsBeforeHide2}`)
+      }
+
+      // 6. Sheet closed while a refresh is in flight is not touched
+      let onClosedEntered
+      const closedEntered = new Promise((r) => (onClosedEntered = r))
+      const closedGate = new Promise((r) => (releaseClosed = r))
+      currentUpdated = t8
+      detailImpl = async () => {
+        onClosedEntered()
+        await closedGate
+        return detailOf({
+          url: itemUrl,
+          title: 'P1 detail MR',
+          body: longBody,
+          commits: [{ sha: 'face888', subject: 'After close commit', author: 'dev', at: t8 }]
+        })
+      }
+      const dClose = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await withDeadline(closedEntered, 'P1 in-flight before close entered')
+      await closeSheets()
+      await until(() => page.$('.sheet.mr-detail').then((e) => !e), 'P1 sheet closed', 2000)
+      releaseClosed()
+      releaseClosed = null
+      await waitDetailHandled(dClose + 1, 'P1 closed-sheet response settled')
+      if (await page.$('.sheet.mr-detail')) throw new Error('closed detail sheet was reopened')
+    } finally {
+      releaseSlow?.()
+      releaseClosed?.()
+      handlers['reviews.detail'] = savedDetail
+      reviewsOverride = null
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+        delete window.__p1Sheet
+      }).catch(() => {})
+      await closeSheets().catch(() => {})
+    }
+  })
+
+  await step('P2a reviews: reopen after account switch asks worker without fresh and never shows previous account rows', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseB = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      reviewsOverride = () =>
+        rvAnswer([rvItem(981, { title: 'Account A secret MR' })], {
+          cache: { at: Date.now() - 10_000, interval: 180000, failed: false, fromCache: true }
+        })
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Account A secret MR')).catch(() => false), 'P2a Account A drawn', 3000)
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'P2a back on Changes')
+
+      const calls = []
+      let onEnteredB
+      const enteredB = new Promise((r) => (onEnteredB = r))
+      const gateB = new Promise((r) => (releaseB = r))
+      reviewsOverride = async (input) => {
+        calls.push(input)
+        onEnteredB()
+        await gateB
+        return rvAnswer([rvItem(982, { title: 'Account B MR 982' })], {
+          cache: { at: Date.now(), interval: 180000, failed: false, fromCache: false }
+        })
+      }
+      await page.evaluate(() => {
+        window.__p2SawA = false
+        window.__p2SawRows = false
+        const main = document.querySelector('#main')
+        const inspect = () => {
+          if (main.textContent.includes('Account A secret MR')) window.__p2SawA = true
+          if (main.querySelector('.review-row')) window.__p2SawRows = true
+        }
+        window.__p2Obs = new MutationObserver(inspect)
+        window.__p2Obs.observe(main, { childList: true, subtree: true, characterData: true })
+      })
+      await clickTab('MR / PR')
+      await withDeadline(enteredB, 'P2a worker asked on return to MR / PR', 3000)
+      if (calls.some((c) => c?.fresh)) throw new Error('reopen read set fresh: ' + JSON.stringify(calls))
+      await until(() => page.$('#main .skeleton-list').then(Boolean), 'P2a skeleton shown while Account B held', 2000)
+      const whileHeld = await page.evaluate(() => {
+        window.__p2Obs?.disconnect()
+        return {
+          sawA: window.__p2SawA || document.querySelector('#main').textContent.includes('Account A secret MR'),
+          sawRows: window.__p2SawRows || document.querySelectorAll('#main .review-row').length > 0
+        }
+      })
+      if (whileHeld.sawA || whileHeld.sawRows) {
+        throw new Error('earlier account rows appeared while new answer was held: ' + JSON.stringify(whileHeld))
+      }
+      releaseB()
+      releaseB = null
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Account B MR 982')).catch(() => false), 'P2a Account B drawn', 3000)
+      if (await page.$eval('#main', (e) => e.textContent.includes('Account A secret MR'))) {
+        throw new Error('Account A row stayed after Account B arrived')
+      }
+
+      // Fast cached reopen: draws worker cached answer with no loading state and without fresh
+      const fastCalls = []
+      reviewsOverride = (input) => (
+        fastCalls.push(input),
+        rvAnswer([rvItem(982, { title: 'Account B MR 982' })], {
+          cache: { at: Date.now(), interval: 180000, failed: false, fromCache: true }
+        })
+      )
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'P2a on Changes before cached reopen')
+      const fast = await page.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            let sawSkeleton = false
+            const main = document.querySelector('#main')
+            const check = () => {
+              if (main.querySelector('.skeleton-list')) sawSkeleton = true
+              if (main.querySelector('.reviews') && main.textContent.includes('Account B MR 982')) {
+                obs.disconnect()
+                clearTimeout(timer)
+                resolve({ elapsed: performance.now() - t0, sawSkeleton })
+              }
+            }
+            const obs = new MutationObserver(check)
+            obs.observe(main, { childList: true, subtree: true })
+            const timer = setTimeout(() => {
+              obs.disconnect()
+              reject(new Error('timed out waiting for P2a fast cached reopen'))
+            }, 3000)
+            const t0 = performance.now()
+            ;[...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('MR / PR')).click()
+            check()
+          })
+      )
+      if (fast.sawSkeleton) throw new Error('loading state shown on cached reopen of MR / PR')
+      if (fast.elapsed > 300) throw new Error(`cached reopen took ${Math.round(fast.elapsed)}ms (> 300ms)`)
+      if (fastCalls.length !== 1) throw new Error(`expected 1 worker read on cached reopen, got ${fastCalls.length}`)
+      if (fastCalls[0]?.fresh) throw new Error('cached reopen set fresh: ' + JSON.stringify(fastCalls[0]))
+
+      // Staying on the tab reuses kept rows without asking the worker again
+      await page.evaluate(() => [...document.querySelectorAll('.rv-who button')].find((b) => b.textContent.includes('For me'))?.click())
+      await syncBridge('P2a in-tab filter bridge sync')
+      await page.evaluate(() => [...document.querySelectorAll('.rv-who button')].find((b) => b.textContent.includes('Everyone'))?.click())
+      await syncBridge('P2a in-tab filter reset bridge sync')
+      if (fastCalls.length !== 1) throw new Error(`in-tab filter triggered extra worker read(s): ${fastCalls.length}`)
+    } finally {
+      releaseB?.()
+      await page.evaluate(() => window.__p2Obs?.disconnect()).catch(() => {})
+      reviewsOverride = null
+    }
+  })
+
+  await step('P2b reviews: badge matches current machine and stays across same-machine repo switch', async () => {
+    const LOC = locator('remote-p2', repo)
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseSame = null
+    let releaseRemote = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'on Changes')
+      const localItems = [
+        rvItem(985, { roles: ['review'] }),
+        rvItem(986, { roles: ['mine'] }),
+        rvItem(987, { roles: ['repo'] })
+      ]
+      reviewsOverride = () => rvAnswer(localItems)
+      const r0 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(r0 + 1, 'P2b local inbox handled')
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '3' && b.classList.contains('hot')).catch(() => false), 'P2b local badge shows 3 hot', 2000)
+
+      // 1. Same-machine repository switch keeps the badge while the new repo loads
+      let onSameEntered
+      const sameEntered = new Promise((r) => (onSameEntered = r))
+      const sameGate = new Promise((r) => (releaseSame = r))
+      reviewsOverride = async () => {
+        onSameEntered()
+        await sameGate
+        return rvAnswer(localItems)
+      }
+      focusedRepo = repo2
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'P2b switched to repo2', 4000)
+      await withDeadline(sameEntered, 'P2b repo2 reviews.list entered', 3000)
+      const badgeSame = await page.$eval('.badge.tb-reviews', (b) => ({ text: b.textContent.trim(), hot: b.classList.contains('hot') })).catch(() => null)
+      if (!badgeSame || badgeSame.text !== '3' || !badgeSame.hot) {
+        throw new Error('same-machine switch cleared or changed the badge: ' + JSON.stringify(badgeSame))
+      }
+      releaseSame()
+      releaseSame = null
+      await syncBridge('P2b same-machine release sync')
+
+      // Switch back to repo
+      reviewsOverride = () => rvAnswer(localItems)
+      focusedRepo = repo
+      await refresh()
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'P2b back to app', 4000)
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '3').catch(() => false), 'P2b local badge 3 again', 2000)
+
+      // 2. Switch to another machine (ssh://...): badge drops while loading and stays empty if load fails
+      let onRemoteEntered
+      const remoteEntered = new Promise((r) => (onRemoteEntered = r))
+      const remoteGate = new Promise((r) => (releaseRemote = r))
+      let failRemote = true
+      reviewsOverride = async () => {
+        onRemoteEntered()
+        await remoteGate
+        if (failRemote) throw new Error('remote machine offline')
+        return rvAnswer([rvItem(988, { roles: ['mine'] })])
+      }
+      handlers['repo.resolve'] = async () => ({ focused: LOC, workspaces: [{ name: 'main', branch: 'main', path: LOC, repoName: 'app', main: true }] })
+      rewrite = { from: LOC, to: repo }
+      const rBeforeRemote = await reviewsHandled()
+      await refresh()
+      await withDeadline(remoteEntered, 'P2b remote reviews.list entered', 4000)
+      const badgeWhileRemoteLoads = await page.$eval('.badge.tb-reviews', (b) => b.textContent.trim()).catch(() => null)
+      if (badgeWhileRemoteLoads !== null) {
+        throw new Error(`earlier machine badge stayed while remote loads: ${badgeWhileRemoteLoads}`)
+      }
+      releaseRemote()
+      releaseRemote = null
+      await waitReviewsHandled(rBeforeRemote + 1, 'P2b failed remote reviews handled')
+      const badgeAfterRemoteFail = await page.$eval('.badge.tb-reviews', (b) => b.textContent.trim()).catch(() => null)
+      if (badgeAfterRemoteFail !== null) {
+        throw new Error(`earlier machine badge stayed after remote load failed: ${badgeAfterRemoteFail}`)
+      }
+
+      // When remote inbox later arrives, badge shows the remote machine's count
+      reviewsOverride = () => rvAnswer([rvItem(988, { roles: ['mine'] })])
+      await page.evaluate(() => window.__post('reviews.changed', { host: 'remote-p2' }))
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '1' && !b.classList.contains('hot')).catch(() => false), 'P2b remote badge shows 1', 2000)
+    } finally {
+      releaseSame?.()
+      releaseRemote?.()
+      rewrite = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      reviewsOverride = null
+      await page.evaluate(() => localStorage.clear()).catch(() => {})
+      await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'P2b restored local app', 5000).catch(() => {})
+    }
+  })
+
+  await step('P3 hidden panel: pipelines.changed and cache.cleared clear state without reading, then show reads once', async () => {
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const pipeCalls = []
+      const rvCalls = []
+      pipelinesOverride = (input) => (
+        pipeCalls.push(input?.args),
+        pipeAnswer([pipeItem(991, { title: 'P3 pipe initial' })])
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null })
+      reviewsOverride = (input) => (
+        rvCalls.push(input),
+        rvAnswer([rvItem(991, { title: 'P3 review initial' })])
+      )
+
+      // 1. Pipelines tab hidden: pipelines.changed sends nothing; show reads once
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('P3 pipe initial')).catch(() => false), 'P3 initial pipe drawn', 3000)
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P3 hide 1 bridge sync')
+      pipeCalls.length = 0
+      rvCalls.length = 0
+      pipelinesOverride = (input) => (
+        pipeCalls.push(input?.args),
+        pipeAnswer([pipeItem(992, { title: 'P3 pipe after changed' })])
+      )
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await syncBridge('P3 hidden pipelines.changed sync')
+      if (pipeCalls.length !== 0) throw new Error(`hidden pipelines.changed sent ${pipeCalls.length} pipelines request(s)`)
+      const p0 = await pipesHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitPipesHandled(p0 + 1, 'P3 show after pipelines.changed handled', 3000)
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('P3 pipe after changed')).catch(() => false), 'P3 pipe after changed drawn', 3000)
+      if (pipeCalls.length !== 1) throw new Error(`expected 1 pipelines request on show after pipelines.changed, got ${pipeCalls.length}`)
+
+      // 2. Pipelines tab hidden: cache.cleared sends nothing; show reads once
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P3 hide 2 bridge sync')
+      pipeCalls.length = 0
+      rvCalls.length = 0
+      pipelinesOverride = (input) => (
+        pipeCalls.push(input?.args),
+        pipeAnswer([pipeItem(993, { title: 'P3 pipe after clear' })])
+      )
+      reviewsOverride = (input) => (
+        rvCalls.push(input),
+        rvAnswer([rvItem(993, { title: 'P3 review after clear' })])
+      )
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await syncBridge('P3 hidden cache.cleared on Pipelines sync')
+      if (pipeCalls.length !== 0 || rvCalls.length !== 0) {
+        throw new Error(`hidden cache.cleared on Pipelines sent requests: pipes=${pipeCalls.length}, reviews=${rvCalls.length}`)
+      }
+      const p1 = await pipesHandled()
+      const r1 = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitPipesHandled(p1 + 1, 'P3 show pipes after clear handled', 3000)
+      await waitReviewsHandled(r1 + 1, 'P3 show badge after clear handled', 3000)
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('P3 pipe after clear')).catch(() => false), 'P3 pipe after clear drawn', 3000)
+      if (pipeCalls.length !== 1) throw new Error(`expected 1 pipelines request on show after cache.cleared, got ${pipeCalls.length}`)
+      if (rvCalls.length !== 1) throw new Error(`expected 1 reviews request on show after cache.cleared on Pipelines, got ${rvCalls.length}`)
+
+      // 3. MR / PR tab hidden: cache.cleared sends nothing; show reads once
+      await clickTab('MR / PR')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('P3 review after clear')).catch(() => false), 'P3 review drawn', 3000)
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P3 hide 3 bridge sync')
+      pipeCalls.length = 0
+      rvCalls.length = 0
+      reviewsOverride = (input) => (
+        rvCalls.push(input),
+        rvAnswer([rvItem(994, { title: 'P3 review after MR clear' })])
+      )
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await syncBridge('P3 hidden cache.cleared on MR / PR sync')
+      if (rvCalls.length !== 0 || pipeCalls.length !== 0) {
+        throw new Error(`hidden cache.cleared on MR / PR sent requests: reviews=${rvCalls.length}, pipes=${pipeCalls.length}`)
+      }
+      const r2 = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(r2 + 1, 'P3 show MR / PR after clear handled', 3000)
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('P3 review after MR clear')).catch(() => false), 'P3 MR review after clear drawn', 3000)
+      if (rvCalls.length !== 1) throw new Error(`expected 1 reviews request on show after cache.cleared on MR / PR, got ${rvCalls.length}`)
+
+      // 4. Changes tab hidden: cache.cleared sends nothing; show reads badge once
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'P3 on Changes')
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('P3 hide 4 bridge sync')
+      rvCalls.length = 0
+      pipeCalls.length = 0
+      reviewsOverride = (input) => (
+        rvCalls.push(input),
+        rvAnswer([rvItem(995), rvItem(996)])
+      )
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await syncBridge('P3 hidden cache.cleared on Changes sync')
+      if (rvCalls.length !== 0 || pipeCalls.length !== 0) {
+        throw new Error(`hidden cache.cleared on Changes sent requests: reviews=${rvCalls.length}, pipes=${pipeCalls.length}`)
+      }
+      const r3 = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(r3 + 1, 'P3 show Changes after clear handled', 3000)
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '2').catch(() => false), 'P3 badge reloaded to 2 on show', 2000)
+      if (rvCalls.length !== 1) throw new Error(`expected 1 reviews request on show after cache.cleared on Changes, got ${rvCalls.length}`)
+    } finally {
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      reviewsOverride = null
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }).catch(() => {})
+    }
+  })
+
+  // ---------- Whole-branch review fixes (Q5, Q1, Q3, Q8, Q4) ----------
+  await step('Q5 detail: inbox update arriving during an in-flight detail read triggers one follow-up read after it settles', async () => {
+    const savedDetail = handlers['reviews.detail']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseT1 = null
+    let releaseT2 = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const t0 = Math.floor(Date.now() / 1000) - 300
+      const t1 = t0 + 60
+      const t2 = t1 + 60
+      const t3 = t2 + 60
+      const t4 = t3 + 60
+      const itemUrl = 'https://gitlab.test/team/app/-/merge_requests/985'
+      let currentUpdated = t1
+      let detailCalls = 0
+      let detailImpl = () =>
+        detailOf({
+          url: itemUrl,
+          title: 'Q5 detail MR',
+          comments: [{ author: 'alice', body: 'Initial comment', at: t1 }]
+        })
+      handlers['reviews.detail'] = async (input) => {
+        detailCalls++
+        return await detailImpl(input)
+      }
+      reviewsOverride = () => rvAnswer([rvItem(985, { url: itemUrl, title: 'Q5 detail MR', updated: currentUpdated })])
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q5 detail MR')).catch(() => false), 'Q5 row drawn', 3000)
+
+      const d0 = await detailHandled()
+      await page.evaluate(() => document.querySelector('.review-row')?.click())
+      await waitDetailHandled(d0 + 1, 'Q5 initial detail handled')
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Initial comment')).catch(() => false), 'Q5 initial comment drawn', 3000)
+
+      // Hold a show-triggered detail answer (started for T1) while inbox advances to T2
+      let onT1Entered
+      const t1Entered = new Promise((r) => (onT1Entered = r))
+      const t1Gate = new Promise((r) => (releaseT1 = r))
+      let phase = 0
+      detailImpl = async () => {
+        const n = ++phase
+        if (n === 1) {
+          onT1Entered()
+          await t1Gate
+          return detailOf({
+            url: itemUrl,
+            title: 'Q5 detail MR',
+            comments: [{ author: 'alice', body: 'Comment at T1', at: t1 }]
+          })
+        }
+        return detailOf({
+          url: itemUrl,
+          title: 'Q5 detail MR',
+          comments: [
+            { author: 'alice', body: 'Comment at T1', at: t1 },
+            { author: 'bob', body: 'Comment at T2', at: t2 }
+          ]
+        })
+      }
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('Q5 hide sync')
+      detailCalls = 0
+      const dShow = await detailHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await withDeadline(t1Entered, 'Q5 held T1 detail entered', 3000)
+      currentUpdated = t2
+      const rvT2 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rvT2 + 1, 'Q5 T2 inbox handled while T1 in flight')
+      if (detailCalls !== 1) throw new Error(`expected 1 in-flight detail before T1 settles, got ${detailCalls}`)
+      releaseT1()
+      releaseT1 = null
+      await waitDetailHandled(dShow + 2, 'Q5 follow-up detail for T2 handled after T1 settled', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Comment at T2')).catch(() => false), 'Q5 second comment drawn', 3000)
+      if (detailCalls !== 2) throw new Error(`expected exactly 2 detail calls (T1 + one follow-up for T2), got ${detailCalls}`)
+
+      // Two inbox updates (T3 and T4) during an in-flight read coalesce into one follow-up after it settles
+      let onT2Entered
+      const t2Entered = new Promise((r) => (onT2Entered = r))
+      const t2Gate = new Promise((r) => (releaseT2 = r))
+      let phase2 = 0
+      detailCalls = 0
+      detailImpl = async () => {
+        const n = ++phase2
+        if (n === 1) {
+          onT2Entered()
+          await t2Gate
+          return detailOf({
+            url: itemUrl,
+            title: 'Q5 detail MR',
+            comments: [{ author: 'alice', body: 'Comment at T3', at: t3 }]
+          })
+        }
+        return detailOf({
+          url: itemUrl,
+          title: 'Q5 detail MR',
+          comments: [
+            { author: 'alice', body: 'Comment at T3', at: t3 },
+            { author: 'carol', body: 'Comment at T4', at: t4 }
+          ]
+        })
+      }
+      const dCoal = await detailHandled()
+      currentUpdated = t3
+      const rvT3 = await reviewsHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rvT3 + 1, 'Q5 T3 inbox handled')
+      await withDeadline(t2Entered, 'Q5 T3 detail entered', 3000)
+      currentUpdated = t4
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitReviewsHandled(rvT3 + 2, 'Q5 T4 inbox handled while T3 in flight')
+      if (detailCalls !== 1) throw new Error(`expected T4 follow-up to wait for T3 to settle, got ${detailCalls} calls`)
+      releaseT2()
+      releaseT2 = null
+      await waitDetailHandled(dCoal + 2, 'Q5 coalesced follow-up for T4 settled', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Comment at T4')).catch(() => false), 'Q5 T4 comment drawn', 3000)
+      if (detailCalls !== 2) throw new Error(`expected 2 detail calls total (T3 + one follow-up for T4), got ${detailCalls}`)
+    } finally {
+      releaseT1?.()
+      releaseT2?.()
+      handlers['reviews.detail'] = savedDetail
+      reviewsOverride = null
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }).catch(() => {})
+      await closeSheets().catch(() => {})
+    }
+  })
+
+  await step('Q1a detail: merge confirmation holds redraws and aborts with notice when head commit or target changes', async () => {
+    const savedDetail = handlers['reviews.detail']
+    const savedAct = handlers['reviews.act']
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const t1 = Math.floor(Date.now() / 1000) - 240
+      const t2 = t1 + 60
+      const t3 = t2 + 60
+      const itemUrl = 'https://gitlab.test/team/app/-/merge_requests/986'
+      let currentUpdated = t1
+      let actCalls = 0
+      let detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1a confirm MR',
+        headSha: 'aaa1111dead',
+        target: 'main',
+        comments: [{ author: 'alice', body: 'Before confirm', at: t1 }],
+        merge: { ready: true, canAuto: false, ci: 'passed' }
+      })
+      handlers['reviews.detail'] = async () => detailState
+      handlers['reviews.act'] = async () => (actCalls++, { state: 'merged' })
+      reviewsOverride = () => rvAnswer([rvItem(986, { url: itemUrl, title: 'Q1a confirm MR', updated: currentUpdated })])
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q1a confirm MR')).catch(() => false), 'Q1a row drawn', 3000)
+
+      const d0 = await detailHandled()
+      await page.evaluate(() => document.querySelector('.review-row')?.click())
+      await waitDetailHandled(d0 + 1, 'Q1a initial detail handled')
+      await until(() => page.$('.sheet.mr-detail .mrw-merge-btn').then(Boolean), 'Q1a merge button shown', 3000)
+
+      // Open merge confirmation, then deliver a detail update changing headSha
+      await page.evaluate(() => document.querySelector('.sheet.mr-detail .mrw-merge-btn')?.click())
+      await until(() => page.$('.overlay .dialog button[type="submit"]').then(Boolean), 'Q1a merge confirm opened', 2000)
+
+      currentUpdated = t2
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1a confirm MR',
+        headSha: 'bbb2222beef',
+        target: 'main',
+        comments: [
+          { author: 'alice', body: 'Before confirm', at: t1 },
+          { author: 'bob', body: 'Head changed comment', at: t2 }
+        ],
+        merge: { ready: true, canAuto: false, ci: 'passed' }
+      })
+      const d1 = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(d1 + 1, 'Q1a detail arrived during confirmation', 3000)
+      if (await page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Head changed comment'))) {
+        throw new Error('detail redrew while merge confirmation was open')
+      }
+
+      // Accept confirmation: must NOT call reviews.act, must tell the user, and must apply the held detail
+      await page.evaluate(() => document.querySelector('.overlay .dialog button[type="submit"]')?.click())
+      await until(() => page.$('.overlay').then((e) => !e), 'Q1a confirm closed', 2000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Head changed comment')).catch(() => false), 'Q1a held detail applied after confirm', 3000)
+      await until(() => page.$eval('#toasts', (e) => /changed/i.test(e.textContent)).catch(() => false), 'Q1a changed notice shown', 2000)
+      await syncBridge('Q1a post-confirm headSha sync')
+      if (actCalls !== 0) throw new Error(`merge was submitted after headSha changed: actCalls=${actCalls}`)
+
+      // Also when target branch changes while confirmation is open
+      await page.evaluate(() => document.querySelector('#toasts')?.replaceChildren())
+      await page.evaluate(() => document.querySelector('.sheet.mr-detail .mrw-merge-btn')?.click())
+      await until(() => page.$('.overlay .dialog button[type="submit"]').then(Boolean), 'Q1a second confirm opened', 2000)
+
+      currentUpdated = t3
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1a confirm MR',
+        headSha: 'bbb2222beef',
+        target: 'release',
+        comments: [
+          { author: 'alice', body: 'Before confirm', at: t1 },
+          { author: 'bob', body: 'Target changed comment', at: t3 }
+        ],
+        merge: { ready: true, canAuto: false, ci: 'passed' }
+      })
+      const d2 = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(d2 + 1, 'Q1a target-change detail arrived', 3000)
+      await page.evaluate(() => document.querySelector('.overlay .dialog button[type="submit"]')?.click())
+      await until(() => page.$('.overlay').then((e) => !e), 'Q1a second confirm closed', 2000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Target changed comment') && e.textContent.includes('release')).catch(() => false), 'Q1a target update applied', 3000)
+      await until(() => page.$eval('#toasts', (e) => /changed/i.test(e.textContent)).catch(() => false), 'Q1a target changed notice shown', 2000)
+      await syncBridge('Q1a post-confirm target sync')
+      if (actCalls !== 0) throw new Error(`merge was submitted after target changed: actCalls=${actCalls}`)
+    } finally {
+      handlers['reviews.detail'] = savedDetail
+      handlers['reviews.act'] = savedAct
+      reviewsOverride = null
+      await closeSheets().catch(() => {})
+    }
+  })
+
+  await step('Q1b detail: submitting action holds redraws, blocks duplicate submit, and refreshes original sheet without closing sub-sheet', async () => {
+    const savedDetail = handlers['reviews.detail']
+    const savedAct = handlers['reviews.act']
+    const savedDiff = handlers['reviews.diff']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseAct = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const t1 = Math.floor(Date.now() / 1000) - 240
+      const t2 = t1 + 60
+      const itemUrl = 'https://gitlab.test/team/app/-/merge_requests/987'
+      let currentUpdated = t1
+      let actCalls = 0
+      let onActEntered
+      const actEntered = new Promise((r) => (onActEntered = r))
+      const actGate = new Promise((r) => (releaseAct = r))
+      let detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1b action MR',
+        canApprove: true,
+        myApproved: false,
+        canUnapprove: false,
+        comments: [{ author: 'alice', body: 'Before approve', at: t1 }],
+        merge: { ready: false, canAuto: false, ci: 'passed', reason: 'Needs approval' }
+      })
+      handlers['reviews.detail'] = async () => detailState
+      handlers['reviews.diff'] = async () => ({ diff: 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n' })
+      handlers['reviews.act'] = async () => {
+        actCalls++
+        onActEntered()
+        await actGate
+        return { state: 'open' }
+      }
+      reviewsOverride = () => rvAnswer([rvItem(987, { url: itemUrl, title: 'Q1b action MR', updated: currentUpdated })])
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q1b action MR')).catch(() => false), 'Q1b row drawn', 3000)
+
+      const d0 = await detailHandled()
+      await page.evaluate(() => document.querySelector('.review-row')?.click())
+      await waitDetailHandled(d0 + 1, 'Q1b initial detail handled')
+      await until(() => page.$('.sheet.mr-detail .mrw-approve').then(Boolean), 'Q1b approve button shown', 3000)
+
+      // Start submitting Approve
+      await page.evaluate(() => document.querySelector('.sheet.mr-detail .mrw-approve')?.click())
+      await withDeadline(actEntered, 'Q1b approve submitted', 3000)
+
+      // While action is submitting, deliver an inbox change -> redraw must be held back so button stays disabled
+      currentUpdated = t2
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1b action MR',
+        canApprove: true,
+        myApproved: false,
+        canUnapprove: false,
+        comments: [
+          { author: 'alice', body: 'Before approve', at: t1 },
+          { author: 'bob', body: 'Mid-submit comment', at: t2 }
+        ],
+        merge: { ready: false, canAuto: false, ci: 'passed', reason: 'Needs approval' }
+      })
+      const dMid = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(dMid + 1, 'Q1b mid-submit detail settled', 3000)
+      const midState = await page.evaluate(() => ({
+        disabled: Boolean(document.querySelector('.sheet.mr-detail .mrw-approve')?.disabled),
+        redrew: document.querySelector('.sheet.mr-detail')?.textContent.includes('Mid-submit comment') || false
+      }))
+      if (!midState.disabled || midState.redrew) {
+        throw new Error('detail redrew or re-enabled Approve button during submit: ' + JSON.stringify(midState))
+      }
+      await page.evaluate(() => document.querySelector('.sheet.mr-detail .mrw-approve')?.click())
+      await syncBridge('Q1b duplicate click check')
+      if (actCalls !== 1) throw new Error(`duplicate click sent action twice: actCalls=${actCalls}`)
+
+      // Open Changes sub-sheet on top of the detail sheet while Approve is still submitting
+      await page.evaluate(() => [...document.querySelectorAll('.sheet.mr-detail .mrd-tab')].find((b) => b.textContent.includes('Changes'))?.click())
+      await until(() => page.$('.sheet .sheet-back').then(Boolean), 'Q1b Changes sub-sheet opened on top', 3000)
+
+      // Prepare post-approve detail and release the action
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q1b action MR',
+        canApprove: false,
+        myApproved: true,
+        canUnapprove: true,
+        comments: [
+          { author: 'alice', body: 'Before approve', at: t1 },
+          { author: 'bob', body: 'After approve comment', at: t2 }
+        ],
+        merge: { ready: true, canAuto: false, ci: 'passed' }
+      })
+      const dAfter = await detailHandled()
+      releaseAct()
+      releaseAct = null
+      await waitDetailHandled(dAfter + 1, 'Q1b post-action detail refresh settled', 4000)
+      // Sub-sheet on top must STILL be open (not closed by closeSheet())
+      const subStillOpen = await page.$('.sheet .sheet-back').then(Boolean)
+      if (!subStillOpen) throw new Error('action completion closed the Changes sub-sheet opened on top')
+
+      // Going Back reveals the original sheet already refreshed with Revoke and the new comment
+      await page.evaluate(() => document.querySelector('.sheet .sheet-back')?.click())
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('After approve comment') && !!e.querySelector('.mrw-revoke')).catch(() => false), 'Q1b original sheet refreshed in place', 3000)
+    } finally {
+      releaseAct?.()
+      handlers['reviews.detail'] = savedDetail
+      handlers['reviews.act'] = savedAct
+      handlers['reviews.diff'] = savedDiff
+      reviewsOverride = null
+      await closeSheets().catch(() => {})
+    }
+  })
+
+  await step('Q3 hidden panel: reviews.changed does not draw view or read reviews.list while hidden, and show enters tab once', async () => {
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const rvCalls = []
+      reviewsOverride = (input) => (rvCalls.push(input), rvAnswer([rvItem(988, { title: 'Q3 initial MR' })]))
+      await clickTab('MR / PR')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q3 initial MR')).catch(() => false), 'Q3 initial MR drawn', 3000)
+
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('Q3 hide sync')
+      rvCalls.length = 0
+      reviewsOverride = (input) => (rvCalls.push(input), rvAnswer([rvItem(989, { title: 'Q3 after show MR' })]))
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await syncBridge('Q3 hidden reviews.changed sync')
+      const hiddenDom = await page.$('#main .view.reviews').then(Boolean)
+      if (rvCalls.length !== 0 || hiddenDom) {
+        throw new Error(`hidden reviews.changed read or drew view: rvCalls=${rvCalls.length}, dom=${hiddenDom}`)
+      }
+
+      const r0 = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(r0 + 1, 'Q3 show reviews.list handled', 3000)
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q3 after show MR')).catch(() => false), 'Q3 after show MR drawn', 3000)
+      if (rvCalls.length !== 1) throw new Error(`expected 1 reviews.list request on show, got ${rvCalls.length}`)
+      if (rvCalls[0]?.fresh) throw new Error('show read unexpectedly set fresh: ' + JSON.stringify(rvCalls[0]))
+
+      // Also when hidden on Changes tab: reviews.changed sends no list read; show updates badge once
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'Q3 on Changes')
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('Q3 hide on Changes sync')
+      rvCalls.length = 0
+      reviewsOverride = (input) => (rvCalls.push(input), rvAnswer([rvItem(990), rvItem(991)]))
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await syncBridge('Q3 hidden reviews.changed on Changes sync')
+      if (rvCalls.length !== 0) throw new Error(`hidden reviews.changed on Changes sent ${rvCalls.length} list request(s)`)
+      const r1 = await reviewsHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(r1 + 1, 'Q3 show on Changes badge read handled', 3000)
+      await until(() => page.$eval('.badge.tb-reviews', (b) => b.textContent.trim() === '2').catch(() => false), 'Q3 badge updated to 2 on show', 2000)
+      if (rvCalls.length !== 1) throw new Error(`expected 1 badge list read on show on Changes, got ${rvCalls.length}`)
+    } finally {
+      reviewsOverride = null
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }).catch(() => {})
+    }
+  })
+
+  await step('Q8 detail: redraw restores keyboard focus to corresponding control without scrolling or stealing dialog focus', async () => {
+    const savedDetail = handlers['reviews.detail']
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      const t1 = Math.floor(Date.now() / 1000) - 240
+      const t2 = t1 + 60
+      const t3 = t2 + 60
+      const t4 = t3 + 60
+      const itemUrl = 'https://gitlab.test/team/app/-/merge_requests/992'
+      const tallBody = Array.from({ length: 45 }, (_, i) => `Long paragraph ${i + 1} to guarantee scrolling inside the detail sheet body.`).join('\n\n')
+      let currentUpdated = t1
+      let detailState = detailOf({
+        url: itemUrl,
+        title: 'Q8 focus MR',
+        body: tallBody,
+        comments: [{ author: 'alice', body: 'Q8 comment 1', at: t1 }],
+        merge: { ready: true, canAuto: false, ci: 'passed', squash: false, removeSource: false }
+      })
+      handlers['reviews.detail'] = async () => detailState
+      reviewsOverride = () => rvAnswer([rvItem(992, { url: itemUrl, title: 'Q8 focus MR', updated: currentUpdated })])
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q8 focus MR')).catch(() => false), 'Q8 row drawn', 3000)
+
+      const d0 = await detailHandled()
+      await page.evaluate(() => document.querySelector('.review-row')?.click())
+      await waitDetailHandled(d0 + 1, 'Q8 initial detail handled')
+      await until(() => page.$('.sheet.mr-detail .mrw-opts input[type="checkbox"]').then(Boolean), 'Q8 merge options drawn', 3000)
+
+      // Focus "Squash commits" checkbox, toggle it with Space, and scroll .sheet-body to a nonzero offset
+      await page.evaluate(() => {
+        const lbl = [...document.querySelectorAll('.sheet.mr-detail .mrw-opts label')].find((l) => l.textContent.includes('Squash commits'))
+        lbl.querySelector('input').focus()
+      })
+      await page.keyboard.press('Space')
+      const before = await page.evaluate(() => {
+        const sb = document.querySelector('.sheet.mr-detail .sheet-body')
+        sb.scrollTop = 90
+        const lbl = [...document.querySelectorAll('.sheet.mr-detail .mrw-opts label')].find((l) => l.textContent.includes('Squash commits'))
+        const cb = lbl.querySelector('input')
+        return { scrollTop: sb.scrollTop, checked: cb.checked, focused: document.activeElement === cb }
+      })
+      if (!(before.scrollTop > 0)) throw new Error('detail sheet body did not scroll to a nonzero position: ' + before.scrollTop)
+      if (!before.checked || !before.focused) throw new Error('Squash commits not toggled and focused before redraw: ' + JSON.stringify(before))
+
+      // Deliver a newer detail -> Squash commits keeps value and focus, scroll stays nonzero and unchanged
+      currentUpdated = t2
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q8 focus MR',
+        body: tallBody,
+        comments: [
+          { author: 'alice', body: 'Q8 comment 1', at: t1 },
+          { author: 'bob', body: 'Q8 comment 2', at: t2 }
+        ],
+        merge: { ready: true, canAuto: false, ci: 'passed', squash: false, removeSource: false }
+      })
+      const d1 = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(d1 + 1, 'Q8 redraw detail settled', 3000)
+      await until(() => page.$eval('.sheet.mr-detail', (e) => e.textContent.includes('Q8 comment 2')).catch(() => false), 'Q8 comment 2 drawn', 3000)
+      const after = await page.evaluate(() => {
+        const sb = document.querySelector('.sheet.mr-detail .sheet-body')
+        const lbl = [...document.querySelectorAll('.sheet.mr-detail .mrw-opts label')].find((l) => l.textContent.includes('Squash commits'))
+        const cb = lbl?.querySelector('input')
+        return { scrollTop: sb.scrollTop, checked: cb?.checked, focused: document.activeElement === cb }
+      })
+      if (!after.checked) throw new Error('Squash commits lost its toggled value after redraw')
+      if (!after.focused) throw new Error('Squash commits lost keyboard focus after redraw')
+      if (!(after.scrollTop > 0) || Math.abs(after.scrollTop - before.scrollTop) > 2) {
+        throw new Error(`scroll moved across redraw: before=${before.scrollTop}, after=${after.scrollTop}`)
+      }
+
+      // Focus on a tab stays on that tab across redraw
+      await page.evaluate(() => [...document.querySelectorAll('.sheet.mr-detail .mrd-tab')].find((b) => b.textContent.includes('Commits'))?.focus({ preventScroll: true }))
+      currentUpdated = t3
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q8 focus MR',
+        body: tallBody,
+        comments: [{ author: 'alice', body: 'Q8 comment 3', at: t3 }],
+        merge: { ready: true, canAuto: false, ci: 'passed', squash: false, removeSource: false }
+      })
+      const d2 = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(d2 + 1, 'Q8 tab focus detail settled', 3000)
+      const tabFocused = await page.evaluate(() => document.activeElement?.classList.contains('mrd-tab') && document.activeElement?.textContent.includes('Commits'))
+      if (!tabFocused) throw new Error('Commits tab lost keyboard focus after redraw')
+
+      // Dialog focus is never stolen by a detail redraw
+      await page.evaluate(() => [...document.querySelectorAll('.sheet.mr-detail .mrd-bar button')].find((b) => b.textContent.trim() === 'Comment')?.click())
+      await until(() => page.$('.overlay .dialog textarea').then(Boolean), 'Q8 comment dialog opened', 2000)
+      await page.evaluate(() => document.querySelector('.overlay .dialog textarea').focus())
+      currentUpdated = t4
+      detailState = detailOf({
+        url: itemUrl,
+        title: 'Q8 focus MR',
+        body: tallBody,
+        comments: [{ author: 'alice', body: 'Q8 comment 4', at: t4 }],
+        merge: { ready: true, canAuto: false, ci: 'passed', squash: false, removeSource: false }
+      })
+      const d3 = await detailHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitDetailHandled(d3 + 1, 'Q8 dialog focus detail settled', 3000)
+      const dialogStillFocused = await page.evaluate(() => document.activeElement === document.querySelector('.overlay .dialog textarea'))
+      if (!dialogStillFocused) throw new Error('detail redraw stole focus from open Comment dialog')
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .dialog button')].find((b) => b.textContent.trim() === 'Cancel')?.click())
+      await until(() => page.$('.overlay').then((e) => !e), 'Q8 comment dialog closed', 2000)
+    } finally {
+      handlers['reviews.detail'] = savedDetail
+      reviewsOverride = null
+      await closeSheets().catch(() => {})
+    }
+  })
+
+  await step('Q4 reviews: pending list request from before leaving MR / PR is not adopted on later entry', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let release1 = null
+    let release2 = null
+    try {
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'app loaded', 5000)
+      await clickTab('MR / PR')
+      // Hold request 1 (Account A) after cache.cleared leaves state.reviews null
+      let req = 0
+      let onReq1
+      const req1Entered = new Promise((r) => (onReq1 = r))
+      const gate1 = new Promise((r) => (release1 = r))
+      let onReq2
+      const req2Entered = new Promise((r) => (onReq2 = r))
+      const gate2 = new Promise((r) => (release2 = r))
+      reviewsOverride = async () => {
+        const n = ++req
+        if (n === 1) {
+          onReq1()
+          await gate1
+          return rvAnswer([rvItem(995, { title: 'Q4 Account A stale MR' })])
+        }
+        onReq2()
+        await gate2
+        return rvAnswer([rvItem(996, { title: 'Q4 Account B fresh MR' })])
+      }
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await withDeadline(req1Entered, 'Q4 req 1 entered', 3000)
+
+      // Leave MR / PR while req 1 is still pending (state.reviews is still null)
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'Q4 on Changes')
+
+      // Return to MR / PR: must start req 2 instead of adopting req 1
+      await clickTab('MR / PR')
+      await withDeadline(req2Entered, 'Q4 new request started instead of adopting pre-leave pending request', 3000)
+      // Release req 1 first: Account A must NOT become the first paint
+      const r0 = await reviewsHandled()
+      release1()
+      release1 = null
+      await waitReviewsHandled(r0 + 1, 'Q4 stale req 1 settled')
+      if (await page.$eval('#main', (e) => e.textContent.includes('Q4 Account A stale MR'))) {
+        throw new Error('pre-leave request painted Account A rows after re-entering MR / PR')
+      }
+      release2()
+      release2 = null
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Q4 Account B fresh MR')).catch(() => false), 'Q4 Account B fresh MR drawn', 3000)
+    } finally {
+      release1?.()
+      release2?.()
+      reviewsOverride = null
     }
   })
 
