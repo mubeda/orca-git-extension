@@ -10030,8 +10030,9 @@ function hideTip(restore = true) {
   }
 }
 document.addEventListener(
-  'mouseover',
+  'pointerover',
   (e) => {
+    if (e.pointerType === 'touch' || e.buttons) return hideTip()
     let t = e.target.closest?.('[title], [data-tip]')
     let auto = false
     if (!t) {
@@ -10046,7 +10047,7 @@ document.addEventListener(
     }
     if (t === tip.target) return
     hideTip()
-    if (!t || matchMedia('(hover: none)').matches) return
+    if (!t) return
     const text = auto ? t.textContent.trim() : t.getAttribute('title') ?? t.dataset.tip
     if (!text || !text.trim()) return
     t.dataset.tip = text
@@ -10062,9 +10063,9 @@ document.addEventListener(
   },
   true
 )
-document.addEventListener('mouseout', (e) => tip.target && !tip.target.contains(e.relatedTarget) && hideTip(), true)
+document.addEventListener('pointerout', (e) => tip.target && !tip.target.contains(e.relatedTarget) && hideTip(), true)
 // a press, a key, a scroll or the window losing focus: the tooltip gets out of the way
-for (const ev of ['mousedown', 'keydown', 'wheel', 'blur']) window.addEventListener(ev, () => hideTip(), true)
+for (const ev of ['pointerdown', 'mousedown', 'keydown', 'wheel', 'blur']) window.addEventListener(ev, () => hideTip(), true)
 document.addEventListener('scroll', () => tip.el?.classList.contains('on') && hideTip(), true)
 
 /* =========================================================================

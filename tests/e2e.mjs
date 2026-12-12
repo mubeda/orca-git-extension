@@ -449,6 +449,49 @@ await step('menus: no trailing "…", and no tooltip on text that is shown in fu
   await until(() => page.$('.menu').then((x) => !x), 'menu closed')
 })
 
+await step('pressing a resize grip hides and cancels its tooltip', async () => {
+  const p = await page.$eval('.graph-head .col-author .col-grip', (e) => { const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 } })
+  await page.mouse.move(p.x, p.y)
+  await page.mouse.down()
+  try {
+    await sleep(700) // bounded wait past the 450ms tooltip delay to verify no tooltip appears
+    if (await page.$('.tip.on')) throw new Error('tooltip showed while holding a resize grip')
+  } finally {
+    await page.mouse.up()
+    await page.mouse.move(5, 400)
+  }
+  await page.mouse.move(p.x, p.y)
+  await until(() => page.$('.tip.on').then(Boolean), 'grip tooltip shows on hover')
+  await page.mouse.down()
+  try {
+    await until(() => page.$('.tip.on').then((x) => !x), 'pressing grip hides shown tooltip')
+  } finally {
+    await page.mouse.up()
+    await page.mouse.move(5, 400)
+  }
+})
+
+await step('tooltip hides when the hovered control is redrawn under a still pointer', async () => {
+  write('tip-redraw.tmp', 'x\n')
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await tab('Commit')
+    await until(() => page.$('.view [title="Stage"]').then(Boolean), 'Stage button visible')
+    await page.hover('.view [title="Stage"]')
+    await until(() => page.$eval('.tip.on', (t) => t.textContent.trim() === 'Stage').catch(() => false), 'Stage tooltip shows')
+    const btn = await page.$('.view [data-tip="Stage"]')
+    rmSync(path.join(repo, 'tip-redraw.tmp'), { force: true })
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await until(() => btn.evaluate((b) => !b.isConnected), 'Stage control removed by redraw')
+    await until(() => page.$('.tip.on').then((x) => !x), 'tooltip hides after target is redrawn', 2000)
+  } finally {
+    rmSync(path.join(repo, 'tip-redraw.tmp'), { force: true })
+    await page.mouse.move(5, 400)
+    await tab('Graph')
+    await until(() => page.$('.commit-row').then(Boolean), 'graph back')
+  }
+})
+
 await step('search finds everything as you type (message, file, author, hash) and highlights it', async () => {
   // set the text in one go (as a paste would): typing key by key races the debounced redraw on a busy machine
   const typeSearch = (text) =>
@@ -608,7 +651,8 @@ await step('checkout with Reset discards changes (and untracked files) then swit
   await page.evaluate(() => document.querySelector('.co-clean input').click())
   await shot('11-checkout-reset')
   await submitDialog()
-  await until(() => g('branch', '--show-current') === 'main', 'on main')
+  await until(() => page.$$eval('.toast', (t) => t.some((x) => x.textContent.trim() === 'Switched to main')), 'checkout with Reset finished')
+  if (g('branch', '--show-current') !== 'main') throw new Error('expected main, got ' + g('branch', '--show-current'))
   if (g('status', '--porcelain')) throw new Error('changes left after Reset: ' + g('status', '--porcelain'))
 })
 

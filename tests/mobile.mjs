@@ -157,12 +157,43 @@ await step('long-press on a commit opens its menu, on screen', async () => {
   await page.evaluate(() => document.querySelectorAll('.menu').forEach((m) => m.remove()))
 })
 
+await step('touch on a titled control shows no tooltip and keeps its title', async () => {
+  await page.evaluate(() => {
+    const el = document.querySelector('#sideToggle')
+    window.__h3TitleDropped = false
+    window.__h3Obs = new MutationObserver(() => {
+      if (el.getAttribute('title') !== 'Branches') window.__h3TitleDropped = true
+    })
+    window.__h3Obs.observe(el, { attributes: true, attributeFilter: ['title'] })
+  })
+  try {
+    await page.tap('#sideToggle')
+    await until(() => page.evaluate(() => document.body.classList.contains('side-open')), 'drawer open')
+    await settled('#side')
+    await sleep(700) // bounded wait: 450ms tooltip delay + 250ms margin
+    const afterTap = await page.evaluate(() => ({ tip: !!document.querySelector('.tip.on'), title: document.querySelector('#sideToggle')?.getAttribute('title'), dropped: window.__h3TitleDropped }))
+    if (afterTap.tip) throw new Error('tooltip showed after tap')
+    if (afterTap.title !== 'Branches' || afterTap.dropped) throw new Error(`title changed on tap: ${JSON.stringify(afterTap)}`)
+    await page.touchscreen.tap(380, 400)
+    await until(() => page.evaluate(() => !document.body.classList.contains('side-open')), 'drawer closed')
+    await settled('#side')
+    // Also exercise touch pointerover without buttons/pointerdown so the e.pointerType === 'touch' rule is checked directly.
+    await page.evaluate(() => document.querySelector('#sideToggle').dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'touch' })))
+    await sleep(700) // bounded wait: 450ms tooltip delay + 250ms margin
+    const afterTouchOver = await page.evaluate(() => ({ tip: !!document.querySelector('.tip.on'), title: document.querySelector('#sideToggle')?.getAttribute('title'), dropped: window.__h3TitleDropped }))
+    if (afterTouchOver.tip) throw new Error('tooltip showed after touch pointerover')
+    if (afterTouchOver.title !== 'Branches' || afterTouchOver.dropped) throw new Error(`title changed on touch pointerover: ${JSON.stringify(afterTouchOver)}`)
+  } finally {
+    await page.evaluate(() => (window.__h3Obs?.disconnect(), delete window.__h3Obs, delete window.__h3TitleDropped))
+  }
+})
+
 await step('stage and commit a change from the phone', async () => {
   await page.evaluate(() => [...document.querySelectorAll('.tab')].find((t) => t.textContent.includes('Commit')).click())
   await until(() => page.$('.commit-box textarea'), 'commit view')
   await until(() => page.evaluate(() => !!document.querySelector('.view [title="Stage"]')), 'stage button visible')
   await page.evaluate(() => document.querySelector('.view [title="Stage"]').click())
-  await until(() => page.evaluate(() => document.body.textContent.includes('Staged')), 'staged')
+  await until(() => page.evaluate(() => [...document.querySelectorAll('#main .fold-head')].some((x) => x.textContent.includes('Staged'))), 'staged')
   await page.$eval('.commit-box textarea', (t) => {
     t.value = 'Commit from phone'
     t.dispatchEvent(new Event('input', { bubbles: true }))
