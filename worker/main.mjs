@@ -704,6 +704,29 @@ async function commonDir(repo) {
   return commonDirs.get(k)
 }
 const refusalCtx = new AsyncLocalStorage()
+const mutationDeadlineCtx = new AsyncLocalStorage()
+const isMutatingMethod = (method) => {
+  const m = String(method || 'GET').toUpperCase()
+  return m !== 'GET' && m !== 'HEAD'
+}
+function isMutatingCli(args) {
+  if (!Array.isArray(args) || !args.length) return false
+  if (args[0] === 'api') {
+    let hasBody = false
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if ((a === '-X' || a === '--method') && i + 1 < args.length) return isMutatingMethod(args[i + 1])
+      if (/^--method=/i.test(a)) return isMutatingMethod(a.slice(9))
+      if (a === '-f' || a === '-F' || a === '--field' || a === '--raw-field' || a === '--input') hasBody = true
+    }
+    return hasBody
+  }
+  return (args[0] === 'pr' || args[0] === 'mr') && ['review', 'merge', 'create', 'comment', 'approve'].includes(args[1])
+}
+function checkMutationDeadline() {
+  const check = mutationDeadlineCtx.getStore()
+  if (check) check()
+}
 function markRefused() {
   for (let cur = refusalCtx.getStore(); cur; cur = cur.parent) cur.refused = true
 }
@@ -1628,6 +1651,8 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   const hasClearGen = startClearGen !== undefined
   const clearGen = hasClearGen ? startClearGen : cacheClearGen
   if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
+  const mutates = isMutatingMethod(method)
+  if (mutates) checkMutationDeadline()
   const host = serviceHost(where.host)
   const scope = where.kind === 'github' && /^\/?search(?:\/|\?|$)/i.test(apiPath) ? 'search' : 'host'
   const hold = budget.activeHold(host, scope)
@@ -1658,6 +1683,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
         host,
         async () => {
           if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
+          if (mutates) checkMutationDeadline()
           if (where.kind === 'bitbucket') {
             const bk = `${execKey()}|${host}`
             bbReqCount.set(bk, (bbReqCount.get(bk) || 0) + 1)
@@ -2045,7 +2071,7 @@ const projectPath = (p) => encodeURIComponent(p) // GitLab: group/sub/project â†
 
 const CLI_HTTP_401 = /\bHTTP\s+401\b|\b401\s+Unauthorized\b/i
 /** Run gh or glab behind the per-host budget gate, classifying limit answers before releasing the slot. */
-function forgeCli(host, name, args, opts = {}) {
+async function forgeCli(host, name, args, opts = {}) {
   const h = serviceHost(host)
   const kind = name === 'gh' ? 'github' : 'gitlab'
   const isSearch = name === 'gh' && args[0] === 'search'
@@ -2053,11 +2079,14 @@ function forgeCli(host, name, args, opts = {}) {
   const reqEpoch = blockEpoch
   const startBlockCount = opts.ctx?.who ? loginBlockCounter(opts.ctx) : 0
   const isDataCall = args[0] !== 'auth' && args[0] !== 'config' && args[0] !== '--version'
+  const mutates = isMutatingCli(args)
+  if (mutates) checkMutationDeadline()
   return budget
     .run(
       h,
       async () => {
         if (opts.startClearGen !== undefined && cacheClearGen !== opts.startClearGen) throw clearedError()
+        if (mutates) checkMutationDeadline()
         const r = await runProc(name, args, opts)
         if (r.code === 0) {
           budget.noteOk(h, scope)
@@ -6223,6 +6252,9 @@ async function runMergeJob(job) {
   const set = (state, note) => Object.assign(job, { state, note, at: Date.now() })
   const it = job.it
   const deadline = now() + 60 * 60_000
+  const checkExpired = () => {
+    if (now() >= deadline) throw Object.assign(new GitError('Waited an hour and it still cannot be merged'), { queueDeadline: true })
+  }
   const holdTimeout = (host, until) => {
     const h = host || it.host || 'Service'
     const msg =
@@ -6256,7 +6288,7 @@ async function runMergeJob(job) {
   const waitHold = async (fn, { bounded = true } = {}) => {
     for (;;) {
       try {
-        return await fn()
+        return await (bounded ? mutationDeadlineCtx.run(checkExpired, fn) : fn())
       } catch (e) {
         const until = e instanceof HoldError ? e.until : e?.resetAt && (e.status === 429 || e.status === 403) ? e.resetAt : 0
         if (!until || stopped) throw e
@@ -6276,7 +6308,7 @@ async function runMergeJob(job) {
       await waitHold(async () => {
         set('approving', 'Approving')
         await reviewAct({ ...it, action: 'approve' }, { _skipRefresh: true }).catch((e) => {
-          if (!/already|approved/i.test(e.message)) throw e
+          if (e?.queueDeadline || !/already|approved/i.test(e.message)) throw e
         })
       })
       if (!cacheOff()) {
@@ -6306,6 +6338,7 @@ async function runMergeJob(job) {
         if (d.state !== 'open') throw new GitError(`It is ${d.state}`)
         const m = d.merge || {}
         if (m.autoSet) autoSet = true
+        if (now() >= deadline) break
         const st = d.mergeable || ''
         if (m.ready) {
           set('merging', 'Merging')
