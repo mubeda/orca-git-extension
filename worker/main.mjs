@@ -2117,6 +2117,7 @@ const PIPE_MAX_AGE = 4000
 const PIPE_RECENT_TTL = 10 * 60_000
 const PIPE_WATCH_TTL = 25_000
 const CLI_HTTP_403 = /\bHTTP\s+403\b|\b403\s+Forbidden\b/i
+const CLI_HTTP_404 = /\bHTTP\s+404\b|\b404\s+Not\s+Found\b/i
 const isPipeRunning = (state) => state === 'running' || state === 'pending'
 const pipeWatchInterval = (kind) => Number(process.env.GITX_PIPE_WATCH) || (kind === 'bitbucket' ? 60_000 : 15_000)
 const pipeWatches = new Map() // exec|repo -> watch state
@@ -2188,6 +2189,17 @@ function clearPipeRunningForCacheKey(cacheKeyToMatch) {
       w.hasRunning = false
       stopWatchTimer(w)
     }
+  }
+}
+
+function clearPipeRunningForWatchKey(watchKey) {
+  if (!watchKey) return
+  const pm = pipeRepoMeta.get(watchKey)
+  if (pm && !pm.cacheKey) pm.hasRunning = false
+  const w = pipeWatches.get(watchKey)
+  if (w && !w.cacheKey) {
+    w.hasRunning = false
+    stopWatchTimer(w)
   }
 }
 
@@ -2336,6 +2348,7 @@ async function runWatchTick(watch) {
         watch.hasRunning = false
         stopWatchTimer(watch)
         if (watch.cacheKey) clearPipeRunningForCacheKey(watch.cacheKey)
+        else clearPipeRunningForWatchKey(watch.key)
       }
     } else {
       if (ownsWatch(watch)) watch.nextAt = attemptStart + pipeWatchIntervalFor(watch)
@@ -3035,6 +3048,10 @@ async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = fal
   if (cacheClearGen !== startClearGen) throw clearedError()
   const repoLocator = toLocator(repo)
   const watchKey = `${execKey()}|${repo}`
+  if (!_fromWatch && !cacheOnly && !light && w.kind === 'github' && ctx?.via === 'cli' && ctx.who) {
+    const prevWho = pipeRepoMeta.get(watchKey)?.who ?? null
+    if (prevWho !== ctx.who) toolMemo.delete(hostKey(`watch-gh-user|${serviceHost(w.host)}`))
+  }
   recordPipeRepo(w.host, repoLocator, ctx?.who || null)
   if (ctx?.exec && ctx?.host && ctx?.who && cacheClearGen === startClearGen) recordLoginExec(ctx, startClearGen)
   const base = pipeShell(w, null)
@@ -3055,7 +3072,16 @@ async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = fal
             return _watch.surfaces.size === 0
           }
         : null
-    const rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: !light, ctx, shouldStop, startClearGen })
+    let rows
+    try {
+      rows = await fetchPipelinesRows(w, via, repo, { b: null, sha: null, n: 50, details: !light, ctx, shouldStop, startClearGen })
+    } catch (e) {
+      normalizePipeCliErr(via, e)
+      if (e?.status === 401 || (e?.status === 403 && !isLimitError(e))) {
+        clearPipeRunningForWatchKey(watchKey)
+      }
+      throw e
+    }
     if (cacheClearGen !== startClearGen) throw clearedError()
     if (shouldStop?.()) throw Object.assign(new Error('watch cancelled'), { watchCancelled: true })
     const tNow = now()
@@ -4551,34 +4577,45 @@ async function bitbucketAct(w, action, text) {
 }
 
 /** Merge a Bitbucket pull request: a merge commit or squash, closing the source branch when asked. */
-async function bitbucketMerge(w, it) {
+async function bitbucketMerge(w, it, wait = (fn) => fn()) {
   const o = it.options || {}
   const base = bbPr(w.path, w.number)
-  const before = await forgeApi(w, 'GET', base).catch(() => null)
+  const softWait = (fn, opts) =>
+    wait(fn, opts).catch((e) => {
+      if (e?.queueDeadline || stopped) throw e
+      return null
+    })
+  const before = await softWait(() => forgeApi(w, 'GET', base))
   if (before?.state === 'MERGED') return { ok: true, state: 'merged' }
   if (before && before.state !== 'OPEN') throw new GitError(`It is ${bbState(before.state)}`)
   // the strategies the target branch allows (a repository can allow only squash or fast-forward, say)
   const target = before?.destination?.branch?.name
-  const br = target ? await forgeApi(w, 'GET', `/repositories/${w.path}/refs/branches/${encodeURIComponent(target)}`).catch(() => null) : null
+  const br = target ? await softWait(() => forgeApi(w, 'GET', `/repositories/${w.path}/refs/branches/${encodeURIComponent(target)}`)) : null
   const allowed = Array.isArray(br?.merge_strategies) && br.merge_strategies.length ? br.merge_strategies : null
   const want = o.squash ? ['squash', 'squash_fast_forward'] : ['merge_commit']
   const strategy = allowed ? want.find((s) => allowed.includes(s)) : want[0]
   if (o.squash && !strategy) throw new GitError(`${target} does not allow a squash merge on Bitbucket (it allows ${allowed.join(', ')})`)
   // "type" is required by Bitbucket's schema; with no strategy the branch's own default is used
   const body = { type: 'pullrequest_merge_parameters', ...(strategy ? { merge_strategy: strategy } : {}), ...(o.removeSource !== undefined ? { close_source_branch: !!o.removeSource } : {}) }
-  let r = await forgeApi(w, 'POST', `${base}/merge`, { body })
+  let r = await wait(() => forgeApi(w, 'POST', `${base}/merge`, { body }))
   // a long merge (over about 30 s) goes on in the background (HTTP 202) with a task to follow: it
   // answers until the merge is done, or with why it failed (a conflict, a branch that moved)
   const task = r?.state !== 'MERGED' && /\/merge\/task-status\//.test(r?.links?.self?.href || '') ? bbNext(r.links.self.href) : null
   const poll = +process.env.GITX_QUEUE_POLL || 2000
   for (let i = 0; task && i < 90 && r?.state !== 'MERGED'; i++) {
     await sleep(poll)
-    const s = await forgeApi(w, 'GET', task)
+    let s
+    try {
+      s = await wait(() => forgeApi(w, 'GET', task), { bounded: false })
+    } catch (e) {
+      if (e?.status === 404) break
+      throw e
+    }
     if (s?.task_status === 'SUCCESS') r = s.merge_result || { state: 'MERGED' }
   }
   for (let i = 0; r?.state !== 'MERGED' && i < 6; i++) {
     await sleep(poll)
-    r = (await forgeApi(w, 'GET', base).catch(() => null)) || r
+    r = (await softWait(() => forgeApi(w, 'GET', base), { bounded: false })) || r
   }
   if (r?.state !== 'MERGED') throw new GitError('Bitbucket has not merged it yet: look on its page')
   return { ok: true, state: 'merged' }
@@ -5856,34 +5893,39 @@ async function reviewAct(it, { _skipRefresh = false } = {}) {
  * Merge a pull/merge request. GitLab: squash, delete the source branch, or auto-merge once the
  * pipeline passes. GitHub: merge or squash, then delete the head branch when asked.
  */
-async function reviewMerge(w, via, it) {
+async function reviewMerge(w, via, it, wait = (fn) => fn()) {
   const o = it.options || {}
-  if (w.kind === 'bitbucket') return bitbucketMerge(w, it)
+  if (w.kind === 'bitbucket') return bitbucketMerge(w, it, wait)
   if (w.kind === 'github') {
-    const pr = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}`)
-    const r = await forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/merge`, { merge_method: o.squash ? 'squash' : 'merge', sha: pr?.head?.sha })
+    const pr = await wait(() => forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}`))
+    const r = await wait(() => forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/merge`, { merge_method: o.squash ? 'squash' : 'merge', sha: pr?.head?.sha }))
     if (r && r.merged === false) throw new GitError(r.message || 'GitHub did not merge it')
     if (o.removeSource && pr?.head?.ref && pr.head.repo?.full_name === pr.base?.repo?.full_name)
       await forgeCall(w, via, 'DELETE', `/repos/${w.path}/git/refs/heads/${pr.head.ref.split('/').map(encodeURIComponent).join('/')}`).catch(() => null)
     return { ok: true, state: 'merged' }
   }
+  const softWait = (fn, opts) =>
+    wait(fn, opts).catch((e) => {
+      if (e?.queueDeadline || stopped) throw e
+      return null
+    })
   const body = { squash: !!o.squash, should_remove_source_branch: !!o.removeSource }
   if (o.auto) body.merge_when_pipeline_succeeds = true
-  let before = await forgeCall(w, via, 'GET', `/${w.mr}`).catch(() => null)
+  let before = await softWait(() => forgeCall(w, via, 'GET', `/${w.mr}`))
   // The merge request keeps its own "delete source branch" and "squash" (set when it was opened), and
   // GitLab follows those over the merge call's, above all when it merges later, once the pipeline
   // passes: make them say what was chosen here first.
   const fix = {}
   if (before && o.removeSource !== undefined && !!before.force_remove_source_branch !== !!o.removeSource) fix.remove_source_branch = !!o.removeSource
   if (before && o.squash !== undefined && !!before.squash !== !!o.squash) fix.squash = !!o.squash
-  if (Object.keys(fix).length) before = (await forgeCall(w, via, 'PUT', `/${w.mr}`, fix).catch(() => null)) || before
+  if (Object.keys(fix).length) before = (await softWait(() => forgeCall(w, via, 'PUT', `/${w.mr}`, fix))) || before
   if (!o.auto && (before?.has_conflicts || before?.detailed_merge_status === 'conflict' || before?.detailed_merge_status === 'broken_status'))
     throw new GitError('It has merge conflicts: resolve them first (on GitLab, or merge the target branch into it and push)')
-  let r = await forgeCall(w, via, 'PUT', `/${w.mr}/merge`, body)
+  let r = await wait(() => forgeCall(w, via, 'PUT', `/${w.mr}/merge`, body))
   // GitLab can answer before the merge is done, or not merge at all: only "merged" counts
   if (!o.auto && r?.state !== 'merged') {
-    await new Promise((res) => setTimeout(res, 1500))
-    r = (await forgeCall(w, via, 'GET', `/${w.mr}`).catch(() => null)) || r
+    await sleep(process.env.GITX_QUEUE_POLL ? Math.min(1500, +process.env.GITX_QUEUE_POLL) : 1500)
+    r = (await softWait(() => forgeCall(w, via, 'GET', `/${w.mr}`), { bounded: false })) || r
     if (r?.state !== 'merged') throw new GitError(`GitLab did not merge it${r?.merge_error ? `: ${r.merge_error}` : r?.detailed_merge_status ? ` (${String(r.detailed_merge_status).replace(/_/g, ' ')})` : ''}`)
   }
   // "Delete source branch" was asked for and the branch is still there after the merge: delete it
@@ -5958,6 +6000,15 @@ async function runLane(lane) {
 async function runMergeJob(job) {
   const set = (state, note) => Object.assign(job, { state, note, at: Date.now() })
   const it = job.it
+  const deadline = now() + 60 * 60_000
+  const holdTimeout = (host, until) => {
+    const h = host || it.host || 'Service'
+    const msg =
+      until && now() < deadline
+        ? `${h} asked to wait until ${new Date(until).toLocaleTimeString()}, which is past this job's hour`
+        : `${h} kept asking to wait`
+    return Object.assign(new GitError(msg), { queueDeadline: true })
+  }
   let targetHost = null
   let targetVia = null
   let refreshedAtEnd = false
@@ -5980,16 +6031,21 @@ async function runMergeJob(job) {
       }
       tick()
     })
-  const waitHold = async (fn) => {
+  const waitHold = async (fn, { bounded = true } = {}) => {
     for (;;) {
       try {
         return await fn()
       } catch (e) {
         const until = e instanceof HoldError ? e.until : e?.resetAt && (e.status === 429 || e.status === 403) ? e.resetAt : 0
         if (!until || stopped) throw e
+        if (bounded && now() >= deadline) throw holdTimeout(e.host)
+        if (bounded && until >= deadline) throw holdTimeout(e.host, until)
+        const prev = { state: job.state, note: job.note }
         set('waiting', `${e.host || it.host || 'Service'} asked to wait until ${new Date(until).toLocaleTimeString()}`)
-        await waitUntil(until)
+        await waitUntil(bounded ? Math.min(until, deadline) : until)
         if (stopped) throw e
+        if (bounded && now() >= deadline) throw holdTimeout(e.host)
+        if (prev.state !== 'queued') set(prev.state, prev.note)
       }
     }
   }
@@ -6013,56 +6069,63 @@ async function runMergeJob(job) {
     const { w, via } = await waitHold(() => itemTarget(it))
     targetHost = w
     targetVia = via
-    const started = now()
     let rebased = false
     let autoSet = false
     // GitLab and GitHub need a moment after each change (merge, rebase, approval) to say what is possible
-    while (!stopped && now() - started < 60 * 60_000) {
-      const d = await waitHold(() => reviewDetail(it))
-      if (d.state === 'merged') {
-        set('merged', 'Merged')
-        refreshedAtEnd = true
-        if (!cacheOff()) scheduleRefreshHost(w, it, via)
-        return
-      }
-      if (d.state !== 'open') throw new GitError(`It is ${d.state}`)
-      const m = d.merge || {}
-      const st = d.mergeable || ''
-      if (m.ready) {
-        const r = await waitHold(() => {
-          set('merging', 'Merging')
-          return reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource } })
-        })
-        if (r.state === 'merged') {
+    try {
+      while (!stopped && now() < deadline) {
+        const d = await waitHold(() => reviewDetail(it))
+        if (d.state === 'merged') {
           set('merged', 'Merged')
           refreshedAtEnd = true
           if (!cacheOff()) scheduleRefreshHost(w, it, via)
           return
         }
-      } else if (d.provider === 'bitbucket' && st === 'ci_still_running') {
-        set('pipeline', 'Merges when the pipeline passes')
-      } else if (['checking', 'unchecked', 'unknown', 'preparing'].includes(st)) {
-        set('waiting', 'Waiting for ' + forgeName(d.provider) + ' to check it')
-      } else if ((st === 'need_rebase' || st === 'behind') && !rebased) {
-        // the target moved on (often: the one merged just before): bring the branch up to date
-        await waitHold(() => {
-          set('rebasing', d.provider === 'github' ? 'Updating the branch' : 'Rebasing onto the target')
-          return w.kind === 'github'
-            ? forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/update-branch`, {})
-            : forgeCall(w, via, 'PUT', `/${w.mr}/rebase`, {})
-        })
-        rebased = true
-      } else if (m.canAuto || m.autoSet || (rebased && ['ci_still_running', 'ci_must_pass'].includes(st))) {
-        // only the pipeline is in the way: GitLab merges it when it passes; the next one waits for that
-        if (!m.autoSet && !autoSet) {
-          await waitHold(() => reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource, auto: true } })).catch(() => null)
-          autoSet = true
-        }
-        set('pipeline', 'Merges when the pipeline passes')
-      } else if (st === 'need_rebase' && rebased) {
-        set('rebasing', 'Waiting for the rebase')
-      } else throw new GitError(m.reason || 'It cannot be merged')
-      await sleep(+process.env.GITX_QUEUE_POLL || (job.state === 'pipeline' ? 15_000 : 4_000))
+        if (d.state !== 'open') throw new GitError(`It is ${d.state}`)
+        const m = d.merge || {}
+        if (m.autoSet) autoSet = true
+        const st = d.mergeable || ''
+        if (m.ready) {
+          set('merging', 'Merging')
+          const r = await reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource } }, waitHold)
+          if (r.state === 'merged') {
+            set('merged', 'Merged')
+            refreshedAtEnd = true
+            if (!cacheOff()) scheduleRefreshHost(w, it, via)
+            return
+          }
+        } else if (d.provider === 'bitbucket' && st === 'ci_still_running') {
+          set('pipeline', 'Merges when the pipeline passes')
+        } else if (['checking', 'unchecked', 'unknown', 'preparing'].includes(st)) {
+          set('waiting', 'Waiting for ' + forgeName(d.provider) + ' to check it')
+        } else if ((st === 'need_rebase' || st === 'behind') && !rebased) {
+          // the target moved on (often: the one merged just before): bring the branch up to date
+          await waitHold(() => {
+            set('rebasing', d.provider === 'github' ? 'Updating the branch' : 'Rebasing onto the target')
+            return w.kind === 'github'
+              ? forgeCall(w, via, 'PUT', `/repos/${w.path}/pulls/${w.number}/update-branch`, {})
+              : forgeCall(w, via, 'PUT', `/${w.mr}/rebase`, {})
+          })
+          rebased = true
+        } else if (m.canAuto || m.autoSet || (rebased && ['ci_still_running', 'ci_must_pass'].includes(st))) {
+          // only the pipeline is in the way: GitLab merges it when it passes; the next one waits for that
+          if (!m.autoSet && !autoSet) {
+            await reviewMerge(w, via, { ...it, options: { squash: job.options?.squash ?? m.squash, removeSource: job.options?.removeSource ?? m.removeSource, auto: true } }, waitHold).catch((e) => {
+              if (e?.queueDeadline || stopped) throw e
+              return null
+            })
+            autoSet = true
+          }
+          set('pipeline', 'Merges when the pipeline passes')
+        } else if (st === 'need_rebase' && rebased) {
+          set('rebasing', 'Waiting for the rebase')
+        } else throw new GitError(m.reason || 'It cannot be merged')
+        if (now() >= deadline) break
+        await sleep(+process.env.GITX_QUEUE_POLL || (job.state === 'pipeline' ? 15_000 : 4_000))
+      }
+    } catch (e) {
+      if (e?.queueDeadline && autoSet) return set('auto', 'Merges when the pipeline passes')
+      throw e
     }
     // an hour on: it is set to merge by itself, let the next one go
     if (autoSet) return set('auto', 'Merges when the pipeline passes')
@@ -6519,7 +6582,7 @@ const maxFinishMs = (vals) => {
 }
 const isFinishedCi = (ci) => ci != null && ci !== 'running' && ci !== 'pending'
 
-/** GitHub check runs + commit statuses of one commit, returning { ci, ciFinishedAt } or undefined when neither answers. */
+/** GitHub check runs + commit statuses of one commit, returning { ci, ciFinishedAt } or undefined when the outcome is not known. */
 async function githubCommitCiDetail(w, via, sha, cwd, ctx, startClearGen) {
   if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   const base = `repos/${w.path}/commits/${sha}`
@@ -6528,18 +6591,37 @@ async function githubCommitCiDetail(w, via, sha, cwd, ctx, startClearGen) {
       forgeCli(w.host, 'gh', ['api', '--hostname', w.host, `${base}/check-runs`, '--jq', '[.check_runs[] | (.conclusion // .status)]'], { timeout: 30_000, ctx }),
       forgeCli(w.host, 'gh', ['api', '--hostname', w.host, `${base}/status`, '--jq', '[.statuses[].state]'], { timeout: 30_000, ctx })
     ])
-    if (runs.code !== 0 && st.code !== 0) return undefined
-    const ci = rollup([...(jsonOf(runs) || []), ...(jsonOf(st) || [])])
+    const cliHalf = (r) => {
+      if (r.code === 0) {
+        const list = jsonOf(r)
+        return Array.isArray(list) ? { status: 'ok', list } : { status: 'failed', list: [] }
+      }
+      const text = `${r.stderr || ''}\n${r.stdout || ''}`
+      const denied = (CLI_HTTP_403.test(text) || CLI_HTTP_404.test(text)) && !RATE_LIMIT.test(text) && !classifyCli({ kind: 'github', text })
+      return { status: denied ? 'denied' : 'failed', list: [] }
+    }
+    const rHalf = cliHalf(runs)
+    const sHalf = cliHalf(st)
+    if (rHalf.status !== 'ok' && sHalf.status !== 'ok') return undefined
+    const ci = rollup([...rHalf.list, ...sHalf.list])
+    if ((rHalf.status === 'failed' || sHalf.status === 'failed') && ci !== 'failed') return undefined
     return { ci, ciFinishedAt: null }
   }
-  const [runs, st] = await Promise.all([
-    forgeApi(w, 'GET', `/${base}/check-runs`, { cwd, ctx, startClearGen, ...(ctx ? { etagKey: `github:check-runs:${w.path}@${sha}` } : {}) }).catch(() => null),
-    forgeApi(w, 'GET', `/${base}/status`, { cwd, ctx, startClearGen }).catch(() => null)
+  const isPermRefusal = (e) => Boolean(e && !isLimitError(e) && (e.status === 403 || e.status === 404))
+  const readHalf = (p, field) =>
+    p.then(
+      (v) => (v && Array.isArray(v[field]) ? { status: 'ok', list: v[field] } : { status: 'failed', list: [] }),
+      (e) => ({ status: isPermRefusal(e) ? 'denied' : 'failed', list: [] })
+    )
+  const [rHalf, sHalf] = await Promise.all([
+    readHalf(forgeApi(w, 'GET', `/${base}/check-runs`, { cwd, ctx, startClearGen, ...(ctx ? { etagKey: `github:check-runs:${w.path}@${sha}` } : {}) }), 'check_runs'),
+    readHalf(forgeApi(w, 'GET', `/${base}/status`, { cwd, ctx, startClearGen }), 'statuses')
   ])
-  if (!runs && !st) return undefined
-  const checkRuns = runs?.check_runs || []
-  const statuses = st?.statuses || []
+  if (rHalf.status !== 'ok' && sHalf.status !== 'ok') return undefined
+  const checkRuns = rHalf.list
+  const statuses = sHalf.list
   const ci = rollup([...checkRuns.map((c) => c.conclusion || c.status), ...statuses.map((s) => s.state)])
+  if ((rHalf.status === 'failed' || sHalf.status === 'failed') && ci !== 'failed') return undefined
   const ciFinishedAt = isFinishedCi(ci) ? maxFinishMs([...checkRuns.map((c) => c.completed_at), ...statuses.map((s) => s.updated_at)]) : null
   return { ci, ciFinishedAt }
 }
@@ -7486,6 +7568,7 @@ async function cliIdentityStillMatches(ctx) {
 
 const knownLoginExecs = new Map() // host|who -> Set<exec>
 const blockedHostLogins = new Map() // host|who -> { epoch, blockCount, notifGen, at, message }
+const notifiedBlockedInbox = new Map() // exec|host|who -> notifGen
 const loginBlockCount = new Map() // host|who -> monotonic count incremented on every blockHost
 let blockNotifGen = 0
 
@@ -7569,6 +7652,12 @@ function blockHost(ctx, reason) {
   for (const rec of pipeRecentRepos.values()) if (rec.host === sh) execs.add(rec.exec)
   for (const watch of pipeWatches.values()) if (watch.host === sh) execs.add(watch.exec)
 
+  const maybeNotifyInbox = (ex) => {
+    const nk = `${ex}|${sh}|${ctx.who}`
+    if (notifiedBlockedInbox.get(nk) === notifGen) return
+    notifiedBlockedInbox.set(nk, notifGen)
+    inboxChanged({ exec: ex, host: sh, who: ctx.who }, { forcePaint: true })
+  }
   for (const ex of execs) {
     const p = loginPrefix({ exec: ex, host: sh, who: ctx.who })
     blockedLogins.set(p, blk)
@@ -7577,10 +7666,10 @@ function blockHost(ctx, reason) {
     for (const k of listColdErrors.keys()) if (k.startsWith(p)) listColdErrors.delete(k)
     for (const k of listAttemptStartedAt.keys()) if (k.startsWith(p)) listAttemptStartedAt.delete(k)
     if (ex !== ctx.exec && seenExecs.has(ex)) {
-      inboxChanged({ exec: ex, host: sh, who: ctx.who }, { forcePaint: true })
+      maybeNotifyInbox(ex)
     }
   }
-  inboxChanged(ctx, { forcePaint: true })
+  maybeNotifyInbox(ctx.exec)
   pipesBlockedChanged(ctx, notifGen)
 }
 
@@ -8049,6 +8138,7 @@ export default function activate(orca) {
   viaRefreshInFlight.clear()
   blockedLogins.clear()
   blockedHostLogins.clear()
+  notifiedBlockedInbox.clear()
   loginBlockCount.clear()
   blockEpoch = 0
   blockNotifGen = 0

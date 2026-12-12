@@ -3142,6 +3142,47 @@ await check('B2 watch stops sending requests on panel pings after 401 and 403 (g
   }
 })
 
+// W3(b): B2 403 case repeated with cache off: after the denied refresh, three more pings cause no list request
+await check('W3(b) watch stops sending requests on panel pings after 403 with cache off (gitlab)', async () => {
+  let t = T0
+  const srv = createPipesServer('gitlab', { count: 3, runningCount: 1 })
+  await srv.listen()
+  const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const repo = makeRepo('w3b-gl-403-off', remoteUrl, 'gitlab')
+  writeCreds([{ origin, token: 'TOK_W3B_403' }])
+  const w = await startWorker({
+    cacheOff: true,
+    clock: () => t,
+    pipeWatch: null,
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+  })
+  try {
+    await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-w3b' })
+
+    // Server starts answering 403 -> watch tick receives the non-limit 403
+    srv.state.listStatus = 403
+    t += 15_000
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-w3b' })
+    await w.mod._test.tickWatch()
+
+    // Three more pings + ticks after the denied refresh must cause 0 list requests and leave no timer armed
+    srv.resetCounts()
+    for (let i = 0; i < 3; i++) {
+      t += 15_000
+      await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-w3b' })
+      await w.mod._test.tickWatch()
+    }
+    const ws = w.mod._test.pipeWatchState(repo)
+    assert(srv.listRequests === 0, `expected 0 list requests across 3 pings after 403 with cache off, got ${srv.listRequests}`)
+    assert(!ws?.timerArmed && !ws?.hasRunning, `watch must not re-arm after 403 with cache off, got ${JSON.stringify(ws)}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
 // B3: silent panel expires at 25s even on 60s Bitbucket watch, and in-flight tick sends no further detail requests once panel hides or expires
 await check('B3 timer wakes at panel expiry and in-flight tick stops on hide or expiry', async () => {
   // Part 1: Bitbucket 60s watch wakes at 25s panel expiry instead of waiting 60s
@@ -4431,6 +4472,7 @@ await check('X6 visible watch caches gh config get user for 30 seconds and list 
     storage,
     cacheDir,
     clock: () => t,
+    pipeWatch: null,
     env: {
       GIT_CONTROL_GH_BIN: FAKE_CLI,
       FAKE_FORGE_KIND: 'github',
@@ -4476,16 +4518,53 @@ await check('X6 visible watch caches gh config get user for 30 seconds and list 
     // List read keeps its own fresh lookup even within 30 seconds of a watch lookup
     const rB = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
     assert(rB.items.every((x) => x.title.startsWith('Bob')), 'loaded Bob rows')
+    // Ping caches Bob for 30 seconds in the watch lookup
+    t = T0 + 31_000
+    const waBob = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(waBob?.ok === true && waBob.at === rB.cache.at, `expected watch to keep Bob at ${rB.cache.at}, got ${JSON.stringify(waBob)}`)
     fs.writeFileSync(userFile, 'carol')
     for (let i = 0; i < srv.state.pipes.length; i++) {
       srv.state.pipes[i].id = 701 + i
       srv.state.pipes[i].commitTitle = `Carol pipeline ${i + 1}`
     }
+    srv.state.pipes[0].state = 'running'
     t = T0 + 35_000
     const beforeList = countConfigUser()
     const rC = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
     assert(countConfigUser() > beforeList, 'list read must run a fresh config get user lookup')
     assert(rC.items.every((x) => x.title.startsWith('Carol')), `expected Carol rows from fresh lookup, got ${JSON.stringify(rC.items.map((x) => x.title))}`)
+    // X7: next watch ping within 30 seconds of Bob's watch lookup must not contradict Carol and drop Carol's stored state
+    t = T0 + 36_000
+    const waCarol = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(waCarol?.ok === true && waCarol.at === rC.cache.at, `X7 expected watch ping to keep Carol at ${rC.cache.at}, got ${JSON.stringify(waCarol)}`)
+    const afterCarolPing = countConfigUser()
+    t = T0 + 40_000
+    const waCarol2 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(waCarol2?.ok === true && waCarol2.at === rC.cache.at, `X7 expected second watch ping to keep Carol at ${rC.cache.at}, got ${JSON.stringify(waCarol2)}`)
+    assert(countConfigUser() === afterCarolPing, `X7 expected second ping within 30s to reuse Carol lookup, got ${countConfigUser()} vs ${afterCarolPing}`)
+
+    // F4: a watch tick, cacheOnly read, or same-account read between two pings within 30s must not drop the watch's gh user memo
+    t = T0 + 51_000
+    await w.mod._test.tickWatch()
+    const afterTick = countConfigUser()
+    t = T0 + 52_000
+    const waAfterTick = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(waAfterTick?.ok === true && waAfterTick.at !== null, `F4 expected ping after watch tick to keep Carol state, got ${JSON.stringify(waAfterTick)}`)
+    assert(countConfigUser() === afterTick, `F4 expected ping after watch tick within 30s to start 0 gh config get user calls, got ${countConfigUser() - afterTick}`)
+
+    t = T0 + 53_000
+    await w.handlers.git({ op: 'pipelines', repo, args: { all: true, cacheOnly: true } })
+    const afterCacheOnly = countConfigUser()
+    t = T0 + 54_000
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(countConfigUser() === afterCacheOnly, `F4 expected ping after cacheOnly read within 30s to start 0 gh config get user calls, got ${countConfigUser() - afterCacheOnly}`)
+
+    t = T0 + 55_000
+    await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    const afterSameRead = countConfigUser()
+    t = T0 + 56_000
+    await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(countConfigUser() === afterSameRead, `F4 expected ping after same-account list read within 30s to start 0 gh config get user calls, got ${countConfigUser() - afterSameRead}`)
   } finally {
     await w.mod._test.stop()
     w.restoreEnv()

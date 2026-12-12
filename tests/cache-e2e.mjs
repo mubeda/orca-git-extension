@@ -65,6 +65,7 @@ async function startWorker({
   cacheOff = false,
   clock = () => Date.now(),
   inboxInterval = 60_000,
+  onPost = null,
   env = {}
 } = {}) {
   const prev = {}
@@ -91,7 +92,10 @@ async function startWorker({
   const orca = {
     panels: {
       handle: (n, f) => (handlers[n] = f),
-      post: (name, data) => posts.push({ name, data })
+      post: (name, data) => {
+        posts.push({ name, data })
+        onPost?.(name, data)
+      }
     },
     host: {
       has: (n) => {
@@ -1561,6 +1565,106 @@ process.exit(1)
     } finally {
       await w.stop()
       await srv.close()
+    }
+  })
+
+  // W3(a): cache off, 401 login, stand-in panel answering every reviews.changed post with a list read stays bounded over 10 rounds
+  await check('W3(a) cache off 401 raises reviews.changed once per login without looping', async () => {
+    let statusCode = 401
+    let httpListReqs = 0
+    const srv = http.createServer((rq, rs) => {
+      httpListReqs++
+      rs.writeHead(statusCode, { 'Content-Type': 'application/json' })
+      if (statusCode === 401) return rs.end(JSON.stringify({ message: '401 Unauthorized' }))
+      if (rq.url.endsWith('/user')) return rs.end(JSON.stringify({ username: 'me' }))
+      rs.end(JSON.stringify([]))
+    })
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+    const origin = `http://127.0.0.1:${srv.address().port}`
+    const repo = makeRepo('w3a-401', `${origin}/team/app.git`, 'gitlab')
+    writeCreds([{ origin, user: 'me', token: 'TOK_W3A_1' }])
+
+    const MAX_ROUNDS = 10
+    const BOUND = 2 // 1 initial list read + at most 1 follow-up list read from the single reviews.changed post
+    let postCount = 0
+    let listReads = 0
+    let pendingList = Promise.resolve()
+    let waitNextPost = null
+    let w = null
+    const triggerPanelRead = () => {
+      listReads++
+      pendingList = pendingList.then(() => w.handlers['reviews.list']({ repo }).catch(() => {}))
+    }
+    w = await startWorker({
+      cacheOff: true,
+      onPost: (name) => {
+        if (name !== 'reviews.changed') return
+        postCount++
+        if (waitNextPost) {
+          const r = waitNextPost
+          waitNextPost = null
+          r()
+        }
+        if (postCount <= MAX_ROUNDS) triggerPanelRead()
+      },
+      env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: `${origin}/api/v4` }
+    })
+    const awaitPost = (target, deadlineMs = 1500) =>
+      new Promise((resolve) => {
+        if (postCount >= target) return resolve(true)
+        const timer = setTimeout(() => {
+          if (waitNextPost === onHit) waitNextPost = null
+          resolve(false)
+        }, deadlineMs)
+        const onHit = () => {
+          if (postCount >= target) {
+            clearTimeout(timer)
+            resolve(true)
+          } else {
+            waitNextPost = onHit
+          }
+        }
+        waitNextPost = onHit
+      })
+    try {
+      // Initial list read gets 401 -> raises reviews.changed once -> stand-in panel answers with 1 list read
+      listReads++
+      await w.handlers['reviews.list']({ repo })
+      assert(await awaitPost(1, 2000), 'expected first reviews.changed post on initial 401')
+      await pendingList
+
+      // Over 10 rounds, let any further reviews.changed posts trigger panel list reads (debounce is 100ms)
+      for (let round = 2; round <= MAX_ROUNDS; round++) {
+        const got = await awaitPost(round, 350)
+        if (!got) break
+        await pendingList
+      }
+      assert(
+        listReads <= BOUND && postCount === 1,
+        `expected at most ${BOUND} list reads and 1 post over ${MAX_ROUNDS} rounds, got listReads=${listReads}, postCount=${postCount}, httpReqs=${httpListReqs}`
+      )
+
+      // Same login succeeds -> clears block -> later 401 raises reviews.changed once again
+      statusCode = 200
+      await w.handlers['reviews.list']({ repo })
+      statusCode = 401
+      const postsBeforeRecover401 = postCount
+      await w.handlers['reviews.list']({ repo })
+      assert(await awaitPost(postsBeforeRecover401 + 1, 2000), 'expected reviews.changed once again after a request succeeded and later got 401')
+      await pendingList
+      assert(!(await awaitPost(postsBeforeRecover401 + 2, 300)), `expected no second post after re-block, got ${postCount}`)
+
+      // Changing login to a different failing token raises reviews.changed once for the new login
+      writeCreds([{ origin, user: 'me', token: 'TOK_W3A_2' }])
+      const postsBeforeNewLogin = postCount
+      await w.handlers['reviews.list']({ repo })
+      assert(await awaitPost(postsBeforeNewLogin + 1, 2000), 'expected reviews.changed once for a changed failing login')
+      await pendingList
+      assert(!(await awaitPost(postsBeforeNewLogin + 2, 300)), `expected no second post for changed login, got ${postCount}`)
+    } finally {
+      await w.stop()
+      srv.closeAllConnections?.()
+      await new Promise((r) => srv.close(r))
     }
   })
 } finally {

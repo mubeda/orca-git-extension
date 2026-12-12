@@ -73,6 +73,7 @@ async function startWorker({
   clock = () => Date.now(),
   workspaces = [],
   withStatusBar = false,
+  withNotifications = false,
   cacheDir,
   cacheOff = false,
   inboxInterval = 200,
@@ -99,6 +100,7 @@ async function startWorker({
   const commands = {}
   const posts = []
   const barUpdates = []
+  const notifications = []
   const logs = []
   const orca = {
     panels: {
@@ -109,6 +111,7 @@ async function startWorker({
       has: (n) => {
         if (n === 'storage.get' || n === 'storage.set') return hasStorage
         if (withStatusBar && (n === 'statusBar.update' || n === 'workspace.list')) return true
+        if (withNotifications && (n === 'notifications.show' || n === 'settings.get')) return true
         if (n === 'workspace.list' && workspaces.length > 0) return true
         return false
       },
@@ -123,7 +126,11 @@ async function startWorker({
           barUpdates.push(a)
           return {}
         }
-        if (n === 'settings.get') return { settings: { notifyPullRequests: 'off' } }
+        if (n === 'notifications.show') {
+          notifications.push(a)
+          return {}
+        }
+        if (n === 'settings.get') return { settings: { notifyPullRequests: withNotifications ? 'all' : 'off' } }
         return {}
       }
     },
@@ -145,6 +152,7 @@ async function startWorker({
       orca,
       posts,
       barUpdates,
+      notifications,
       logs,
       restoreEnv: () => {
         for (const [k, v] of Object.entries(prevEnv)) {
@@ -4999,6 +5007,244 @@ await check('X4 detail fetch with ctx never falls back to saved Git login when C
     await w.mod._test.stop()
     w.restoreEnv()
     await srv.close()
+  }
+})
+
+// W2: half-failed GitHub CI read (check-runs 500, status success) keeps running state, raises no notification, stays due
+await check('W2 half-failed GitHub CI keeps running state, raises no notification, and retries next interval', async () => {
+  let t = T0
+  let checkRunsMode = 'running' // 'running' | '500'
+  let statusState = 'success'
+  const srv = await startServer((rq, rs, u, send) => {
+    const p = u.pathname
+    if (p === '/user') return send(200, { login: 'me' })
+    if (p === '/search/issues') {
+      if (/is:merged/i.test(u.searchParams.get('q') || '')) return send(200, { items: [] })
+      return send(200, {
+        items: [
+          {
+            html_url: 'https://github.com/o/r/pull/1',
+            number: 1,
+            title: 'PR with running CI',
+            repository_url: 'https://api.github.com/repos/o/r',
+            user: { login: 'me' },
+            updated_at: '2026-12-01T10:00:00Z',
+            state: 'open',
+            draft: false,
+            labels: [],
+            comments: 0,
+            assignees: []
+          }
+        ]
+      })
+    }
+    if (p === '/repos/o/r/pulls/1') return send(200, { number: 1, head: { sha: 'sha1' } })
+    if (p === '/repos/o/r/pulls/1/reviews') return send(200, [])
+    if (p === '/repos/o/r') return send(200, { permissions: { push: true } })
+    if (p === '/repos/o/r/commits/sha1/check-runs') {
+      if (checkRunsMode === '500') return send(500, { message: 'boom' })
+      return send(200, { check_runs: [{ status: 'in_progress', conclusion: null }] })
+    }
+    if (p === '/repos/o/r/commits/sha1/status') {
+      return send(200, { statuses: [{ state: statusState, updated_at: new Date(t).toISOString() }] })
+    }
+    send(200, [])
+  })
+  const repo = makeRepo('w2', 'https://github.com/o/r.git', 'github')
+  writeCreds([{ origin: 'https://github.com', user: 'me', token: 'TOK_W2' }])
+  const cacheDir = newCacheDir('w2')
+  const storage = new Map()
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    workspaces: [{ path: repo }],
+    withStatusBar: true,
+    withNotifications: true,
+    env: { GITX_API_BASE: `http://127.0.0.1:${srv.port}` }
+  })
+  try {
+    // Initial poll learns PR #1 with running CI
+    await w.mod._test.tick()
+    const r1 = await w.handlers['reviews.list']({ repo })
+    const it1 = r1.items.find((x) => x.number === 1)
+    assert(it1?.ci === 'running', `expected initial ci=running, got ${JSON.stringify(it1?.ci)}`)
+    assert(w.notifications.length === 0, `expected 0 initial notifications, got ${JSON.stringify(w.notifications)}`)
+
+    // Next refresh: check-runs returns 500, status returns success -> must NOT turn into passed
+    checkRunsMode = '500'
+    t += 180_000
+    srv.log.length = 0
+    await w.mod._test.tick()
+    const r2 = await w.handlers['reviews.list']({ repo })
+    const it2 = r2.items.find((x) => x.number === 1)
+    assert(it2?.ci === 'running', `half-failed CI must keep ci=running, got ${JSON.stringify(it2?.ci)}`)
+    assert(w.notifications.length === 0, `half-failed CI must not raise a notification, got ${JSON.stringify(w.notifications)}`)
+
+    // Next interval (< 15 min): detail must still be due and asked again
+    t += 180_000
+    srv.log.length = 0
+    await w.mod._test.tick()
+    const retriedChecks = srv.log.filter((x) => x.path === '/repos/o/r/commits/sha1/check-runs')
+    assert(retriedChecks.length >= 1, `expected check-runs to be retried on next interval, got ${retriedChecks.length}`)
+
+    // Answering half decides failure on its own -> may be used even when the other half fails
+    statusState = 'failure'
+    t += 180_000
+    srv.log.length = 0
+    await w.mod._test.tick()
+    const r4 = await w.handlers['reviews.list']({ repo })
+    const it4 = r4.items.find((x) => x.number === 1)
+    assert(it4?.ci === 'failed', `failing status alone must decide ci=failed, got ${JSON.stringify(it4?.ci)}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// F3: permanent 403 (non-limit) or 404 lets the answering half decide on HTTP and gh CLI paths; transient 500 stays unknown
+await check('F3 GitHub CI permanent 403/404 lets answering half decide while 500 stays unknown (HTTP and gh)', async () => {
+  // Part 1: HTTP path (reviews.list / reviewCi)
+  {
+    let t = T0
+    let checkRunsMode = 'running' // 'running' | '500' | '403' | '404'
+    const srv = await startServer((rq, rs, u, send) => {
+      const p = u.pathname
+      if (p === '/user') return send(200, { login: 'me' })
+      if (p === '/search/issues') {
+        if (/is:merged/i.test(u.searchParams.get('q') || '')) return send(200, { items: [] })
+        return send(200, {
+          items: [
+            {
+              html_url: 'https://github.com/o/r/pull/1',
+              number: 1,
+              title: 'PR with restricted token',
+              repository_url: 'https://api.github.com/repos/o/r',
+              user: { login: 'me' },
+              updated_at: '2026-12-01T10:00:00Z',
+              state: 'open',
+              draft: false,
+              labels: [],
+              comments: 0,
+              assignees: []
+            }
+          ]
+        })
+      }
+      if (p === '/repos/o/r/pulls/1') return send(200, { number: 1, head: { sha: 'sha1' } })
+      if (p === '/repos/o/r/pulls/1/reviews') return send(200, [])
+      if (p === '/repos/o/r') return send(200, { permissions: { push: true } })
+      if (p === '/repos/o/r/commits/sha1/check-runs') {
+        if (checkRunsMode === '500') return send(500, { message: 'internal error' })
+        if (checkRunsMode === '403') return send(403, { message: 'Resource not accessible by integration' })
+        if (checkRunsMode === '404') return send(404, { message: 'Not Found' })
+        return send(200, { check_runs: [{ status: 'in_progress', conclusion: null }] })
+      }
+      if (p === '/repos/o/r/commits/sha1/status') {
+        return send(200, { statuses: [{ state: 'success', updated_at: new Date(t).toISOString() }] })
+      }
+      send(200, [])
+    })
+    const repo = makeRepo('f3-http', 'https://github.com/o/r.git', 'github')
+    writeCreds([{ origin: 'https://github.com', user: 'me', token: 'TOK_F3_HTTP' }])
+    const w = await startWorker({
+      cacheDir: newCacheDir('f3-http'),
+      clock: () => t,
+      inboxInterval: 180_000,
+      workspaces: [{ path: repo }],
+      withStatusBar: true,
+      env: { GITX_API_BASE: `http://127.0.0.1:${srv.port}` }
+    })
+    try {
+      await w.mod._test.tick()
+      const r1 = await w.handlers['reviews.list']({ repo })
+      assert(r1.items.find((x) => x.number === 1)?.ci === 'running', 'F3 HTTP: starts running')
+
+      // 500 stays unknown (keeps running)
+      checkRunsMode = '500'
+      t += 180_000
+      await w.mod._test.tick()
+      const r500 = await w.handlers['reviews.list']({ repo })
+      assert(r500.items.find((x) => x.number === 1)?.ci === 'running', `F3 HTTP: 500 must keep running, got ${r500.items.find((x) => x.number === 1)?.ci}`)
+
+      // Permanent 403 (not rate limit) lets statuses=success decide -> passed, and does not keep re-asking every interval
+      checkRunsMode = '403'
+      t += 180_000
+      await w.mod._test.tick()
+      const r403 = await w.handlers['reviews.list']({ repo })
+      assert(r403.items.find((x) => x.number === 1)?.ci === 'passed', `F3 HTTP: permanent 403 must show passed, got ${r403.items.find((x) => x.number === 1)?.ci}`)
+
+      t += 180_000
+      srv.log.length = 0
+      await w.mod._test.tick()
+      assert(
+        srv.log.filter((x) => x.path === '/repos/o/r/commits/sha1/check-runs').length === 0,
+        'F3 HTTP: finished CI decided after 403 must not re-ask before 15m'
+      )
+
+      // Permanent 404 after 15m recheck also lets statuses=success decide -> passed
+      checkRunsMode = '404'
+      t += 15 * 60_000
+      await w.mod._test.tick()
+      const r404 = await w.handlers['reviews.list']({ repo })
+      assert(r404.items.find((x) => x.number === 1)?.ci === 'passed', `F3 HTTP: permanent 404 must show passed, got ${r404.items.find((x) => x.number === 1)?.ci}`)
+    } finally {
+      await w.mod._test.stop()
+      w.restoreEnv()
+      await srv.close()
+    }
+  }
+
+  // Part 2: gh CLI branch via ciStatus with fake CLI
+  {
+    let t = T0
+    let checkRunsStatus = 500
+    let statusBody = ['success']
+    const srv = await startServer((rq, rs, u, send) => {
+      if (u.pathname.endsWith('/check-runs')) {
+        if (checkRunsStatus === 500) return send(500, { message: 'boom' })
+        if (checkRunsStatus === 403) return send(403, { message: 'Resource not accessible by integration' })
+        return send(200, [])
+      }
+      if (u.pathname.endsWith('/status')) return send(200, statusBody)
+      send(200, [])
+    })
+    const repo = makeRepo('f3-gh', 'https://github.com/o/r.git', 'github')
+    writeCreds()
+    const w = await startWorker({
+      cacheOff: true,
+      clock: () => t,
+      env: {
+        GIT_CONTROL_GH_BIN: FAKE_CLI,
+        FAKE_FORGE_KIND: 'github',
+        FAKE_FORGE_URL: `http://127.0.0.1:${srv.port}`,
+        FAKE_FORGE_CLI_USER: 'me'
+      }
+    })
+    try {
+      // 500 on check-runs + success on status -> unknown (state: null, reason: 'gh')
+      const c500 = await w.handlers.git({ op: 'ciStatus', repo })
+      assert(c500.state === null && c500.reason === 'gh', `F3 gh: 500 + success must be unknown, got ${JSON.stringify(c500)}`)
+
+      // Permanent 403 on check-runs + success on status -> passed
+      t += 50_000
+      checkRunsStatus = 403
+      const c403 = await w.handlers.git({ op: 'ciStatus', repo })
+      assert(c403.state === 'passed', `F3 gh: 403 + success must be passed, got ${JSON.stringify(c403)}`)
+
+      // 500 on check-runs + failure on status -> failed (answering half decides failure)
+      t += 50_000
+      checkRunsStatus = 500
+      statusBody = ['failure']
+      const cFail = await w.handlers.git({ op: 'ciStatus', repo })
+      assert(cFail.state === 'failed', `F3 gh: 500 + failure must be failed, got ${JSON.stringify(cFail)}`)
+    } finally {
+      await w.mod._test.stop()
+      w.restoreEnv()
+      await srv.close()
+    }
   }
 })
 
