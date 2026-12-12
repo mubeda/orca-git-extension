@@ -4588,7 +4588,7 @@ await check('X3 watch reports known false after restart with cache off or no ide
       env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
     })
     try {
-      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-x3' } })
       assert(r1.items[0].state === 'running' && r1.cache?.stored === false, 'worker 1 loaded running uncached list')
       const wa1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
       assert(wa1?.ok === true && wa1.at === null && wa1.known === true, `expected known: true on worker 1, got ${JSON.stringify(wa1)}`)
@@ -4608,7 +4608,7 @@ await check('X3 watch reports known false after restart with cache off or no ide
       assert(waBefore?.ok === true && waBefore.at === null && waBefore.known === false, `expected known: false after restart, got ${JSON.stringify(waBefore)}`)
 
       // Panel catches up with one read -> worker now knows the running list and watches it to completion
-      const r2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      const r2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-x3' } })
       assert(r2.items[0].state === 'running', 'worker 2 loaded running list')
       const waAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3' })
       assert(waAfter?.ok === true && waAfter.at === null && waAfter.known === true, `expected known: true after read, got ${JSON.stringify(waAfter)}`)
@@ -4644,7 +4644,7 @@ await check('X3 watch reports known false after restart with cache off or no ide
     }
     const w1 = await startWorker({ cacheDir, clock: () => t, env })
     try {
-      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      const r1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-x3-gh' } })
       assert(r1.items[0].state === 'running' && r1.cache?.stored === false, 'worker 1 unstored with GH_TOKEN')
       const wa1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
       assert(wa1?.ok === true && wa1.at === null && wa1.known === true, `expected known: true on worker 1 (no id), got ${JSON.stringify(wa1)}`)
@@ -4658,7 +4658,7 @@ await check('X3 watch reports known false after restart with cache off or no ide
       const waBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
       assert(waBefore?.ok === true && waBefore.at === null && waBefore.known === false, `expected known: false after restart (no id), got ${JSON.stringify(waBefore)}`)
 
-      await w2.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+      await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-x3-gh' } })
       const waAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x3-gh' })
       assert(waAfter?.ok === true && waAfter.at === null && waAfter.known === true, `expected known: true after read (no id), got ${JSON.stringify(waAfter)}`)
     } finally {
@@ -4666,6 +4666,153 @@ await check('X3 watch reports known false after restart with cache off or no ide
       w2.restoreEnv()
       await srv.close()
     }
+  }
+})
+
+// U1: watch known is per surface after restart without cache
+await check('U1 watch known stays false for a second surface after first surface recovers', async () => {
+  // Part 1: GITX_CACHE=off
+  {
+    let t = T0
+    const srv = createPipesServer('gitlab', { count: 2, runningCount: 1 })
+    await srv.listen()
+    const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+    const repo = makeRepo('u1-off', remoteUrl, 'gitlab')
+    writeCreds([{ origin, token: 'TOK_U1_OFF' }])
+    const w1 = await startWorker({
+      cacheOff: true,
+      clock: () => t,
+      env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+    })
+    try {
+      const ra1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-a' } })
+      const rb1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-b' } })
+      assert(ra1.items[0].state === 'running' && rb1.items[0].state === 'running', 'both surfaces loaded running pipeline on worker 1')
+      const wa1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-a' })
+      const wb1 = await w1.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-b' })
+      assert(wa1?.known === true && wb1?.known === true, `expected both surfaces known on worker 1, got ${JSON.stringify({ wa1, wb1 })}`)
+    } finally {
+      await w1.mod._test.stop()
+      w1.restoreEnv()
+    }
+
+    // Pipeline finishes while worker restarts with cache off
+    srv.state.pipes[0].state = 'passed'
+    const w2 = await startWorker({
+      cacheOff: true,
+      clock: () => t,
+      env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+    })
+    try {
+      const waBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-a' })
+      assert(waBefore?.ok === true && waBefore.at === null && waBefore.known === false, `expected surface A known: false after restart, got ${JSON.stringify(waBefore)}`)
+
+      const ra2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-a' } })
+      assert(ra2.items[0].state === 'passed', 'surface A recovery read saw finished pipeline')
+      const waAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-a' })
+      assert(waAfter?.ok === true && waAfter.at === null && waAfter.known === true, `expected surface A known: true after read, got ${JSON.stringify(waAfter)}`)
+
+      // Surface B has not read from this worker run yet: its ping must still answer known: false
+      const wbBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-b' })
+      assert(wbBefore?.ok === true && wbBefore.at === null && wbBefore.known === false, `expected surface B known: false before its own read, got ${JSON.stringify(wbBefore)}`)
+
+      const rb2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-b' } })
+      assert(rb2.items[0].state === 'passed', 'surface B recovery read saw finished pipeline')
+      const wbAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-b' })
+      assert(wbAfter?.ok === true && wbAfter.at === null && wbAfter.known === true, `expected surface B known: true after its own read, got ${JSON.stringify(wbAfter)}`)
+    } finally {
+      await w2.mod._test.stop()
+      w2.restoreEnv()
+      await srv.close()
+    }
+  }
+
+  // Part 2: cache on, no cache identity (GH_TOKEN set)
+  {
+    let t = T0
+    const srv = createPipesServer('github', { count: 2, runningCount: 1 })
+    await srv.listen()
+    const { apiBase } = providerEnv('github', srv)
+    const repo = makeRepo('u1-noid', 'https://github.com/o/r.git', 'github')
+    writeCreds()
+    const cacheDir = newCacheDir('u1-noid')
+    const env = {
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: apiBase,
+      FAKE_FORGE_CLI_USER: 'ana',
+      GH_TOKEN: 'tok-u1-noid'
+    }
+    const w1 = await startWorker({ cacheDir, clock: () => t, env })
+    try {
+      const ra1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-gh-a' } })
+      const rb1 = await w1.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-gh-b' } })
+      assert(ra1.cache?.stored === false && rb1.cache?.stored === false, 'both unstored with GH_TOKEN')
+    } finally {
+      await w1.mod._test.stop()
+      w1.restoreEnv()
+    }
+
+    srv.state.pipes[0].state = 'passed'
+    const w2 = await startWorker({ cacheDir, clock: () => t, env })
+    try {
+      const ra2 = await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-gh-a' } })
+      assert(ra2.items[0].state === 'passed', 'surface A saw finished pipeline (no id)')
+      const wbBefore = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-gh-b' })
+      assert(wbBefore?.ok === true && wbBefore.at === null && wbBefore.known === false, `expected surface B known: false (no id), got ${JSON.stringify(wbBefore)}`)
+      await w2.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-u1-gh-b' } })
+      const wbAfter = await w2.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-u1-gh-b' })
+      assert(wbAfter?.ok === true && wbAfter.at === null && wbAfter.known === true, `expected surface B known: true after read (no id), got ${JSON.stringify(wbAfter)}`)
+    } finally {
+      await w2.mod._test.stop()
+      w2.restoreEnv()
+      await srv.close()
+    }
+  }
+})
+
+// M3: expired watch surfaces are dropped from knownSurfaces without needing visible: false
+await check('M3 watch prunes expired surfaces from knownSurfaces after 25s TTL', async () => {
+  let t = T0
+  const srv = createPipesServer('gitlab', { count: 2, runningCount: 1 })
+  await srv.listen()
+  const { origin, apiBase, remoteUrl } = providerEnv('gitlab', srv)
+  const repo = makeRepo('m3-prune', remoteUrl, 'gitlab')
+  writeCreds([{ origin, token: 'TOK_M3' }])
+  const w = await startWorker({
+    cacheOff: true,
+    clock: () => t,
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: apiBase }
+  })
+  try {
+    await w.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-m3-a' } })
+    await w.handlers.git({ op: 'pipelines', repo, args: { all: true, surfaceId: 'tab-m3-b' } })
+    const wa0 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-a' })
+    const wb0 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-b' })
+    assert(wa0?.known === true && wb0?.known === true, `expected both surfaces known initially, got ${JSON.stringify({ wa0, wb0 })}`)
+
+    // Surface A disappears without visible: false; surface B keeps pinging past the 25s TTL
+    t += 15_000
+    const wb1 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-b' })
+    assert(wb1?.known === true, `expected active surface B still known at 15s, got ${JSON.stringify(wb1)}`)
+
+    t += 15_000
+    const wb2 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-b' })
+    assert(wb2?.known === true, `expected active surface B still known at 30s, got ${JSON.stringify(wb2)}`)
+
+    // Surface A was pruned from watch.surfaces after 25s -> must no longer be known
+    const waExpired = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-a' })
+    assert(waExpired?.ok === true && waExpired.at === null && waExpired.known === false, `expected expired surface A known: false after TTL prune, got ${JSON.stringify(waExpired)}`)
+
+    // Single remaining surface expiring on its own late ping is also pruned before re-registering
+    await w.handlers['pipelines.watch']({ repo, visible: false, id: 'tab-m3-a' })
+    t += 30_000
+    const wbExpired = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-m3-b' })
+    assert(wbExpired?.ok === true && wbExpired.at === null && wbExpired.known === false, `expected single expired surface B known: false after 30s silence, got ${JSON.stringify(wbExpired)}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
   }
 })
 

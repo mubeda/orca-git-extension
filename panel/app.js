@@ -6876,6 +6876,10 @@ function clearReviewsState() {
   scheduleHoldExpire()
 }
 const reviewsSig = (d) => (d ? JSON.stringify({ repo: d.repo, items: d.items || [], errors: d.errors || [], providers: d.providers || [] }) : null)
+const reviewsAccountsSig = (d) =>
+  d ? JSON.stringify((d.providers || []).map((p) => [p.provider || '', p.host || '', p.signedIn ? 1 : 0, p.account ?? null])) : null
+const hasUnknownAccount = (d) => Boolean(d?.providers?.some((p) => p.signedIn && p.account === null))
+const rvMoreMatches = (m, repo, d = state.reviews) => Boolean(m && m.repo === repo && m.accounts === reviewsAccountsSig(d))
 function reviewInterval() {
   const n = state.reviews?.cache?.interval
   return typeof n === 'number' && n > 0 ? Math.max(1000, n) : 180000
@@ -6892,7 +6896,7 @@ function updateReviewsStatus(now = Date.now()) {
 function syncReviewsView() {
   if (state.tab !== 'reviews' || !isShown()) return
   const drawn = document.querySelector('#main .view.reviews .rv-list')
-  const needMore = state.reviewFilter === 'all' && state.rvMore?.repo !== state.repo && !mergedLoading
+  const needMore = state.reviewFilter === 'all' && !rvMoreMatches(state.rvMore, state.repo) && !mergedLoading
   if (drawn && state.reviews && state.reviews.repo === state.repo && (state.reviews.seq || 0) >= reviewsTabMinSeq && reviewsSig(state.reviews) === reviewsDrawnSig && !needMore) {
     updateReviewsStatus()
     return
@@ -6987,11 +6991,15 @@ function loadReviews(force = false, fresh = false, { background = false } = {}) 
       if (seq < reviewsDrawnSeq || repo !== state.repo) return state.reviews
       reviewsDrawnSeq = seq
       const next = { ...r, repo, at: r.cache?.at ?? Date.now(), seq }
+      const nextAccounts = reviewsAccountsSig(next)
+      const accountChanged = Boolean(state.reviews && reviewsAccountsSig(state.reviews) !== nextAccounts)
       const changed = !state.reviews || state.reviews.repo !== repo || reviewsSig(next) !== reviewsSig(state.reviews)
       const retryHeld = force && state.rvMore?.repo === repo && state.rvMore.held
       if (changed || retryHeld || (fresh && mergedLoading)) {
         reviewsMoreBackground = !!background
-        if (force && state.rvMore?.repo === repo && !mergedLoading) state.rvMore = null
+        if (state.rvMore && (accountChanged || state.rvMore.accounts !== nextAccounts || (force && state.rvMore.repo === repo && !mergedLoading))) {
+          state.rvMore = null
+        }
         reviewsMoreFloor = seq
         reviewsMoreSeq = Math.max(reviewsMoreSeq, seq)
       }
@@ -7024,7 +7032,13 @@ async function viewReviews() {
   let p = null
   if (entering) {
     reviewsMoreBackground = false
-    if (state.rvMore?.repo === reqRepo && state.rvMore.held && !mergedLoading) state.rvMore = null
+    if (state.rvMore && (!state.reviews || hasUnknownAccount(state.reviews))) {
+      state.rvMore = null
+      reviewsMoreFloor = Math.max(reviewsMoreFloor, ++reviewsSeq)
+      reviewsMoreSeq = Math.max(reviewsMoreSeq, reviewsMoreFloor)
+    } else if (state.rvMore?.repo === reqRepo && state.rvMore.held && !mergedLoading) {
+      state.rvMore = null
+    }
     document.querySelector('#main .view.reviews')?.remove()
     reviewsDrawnSig = null
     reviewsShownRepo = reqRepo
@@ -7082,7 +7096,7 @@ async function viewReviews() {
   const allRepos = true // MR / PR always shows every repository; the project list narrows to one
   const q = (state.rvQ ||= { text: '', repo: '', label: '' })
   // older merged ones loaded with Show more stay through refreshes (until the project changes)
-  const extra = state.rvMore?.repo === state.repo ? state.rvMore : null
+  const extra = rvMoreMatches(state.rvMore, state.repo, data) ? state.rvMore : null
   const seen = new Set(data.items.map((it) => it.url))
   const allItems = extra ? data.items.concat(extra.items.filter((it) => !seen.has(it.url))) : data.items
   const inScope = allItems.filter((it) => allRepos || inThisRepo(it, data))
@@ -7534,44 +7548,45 @@ let mergedLoading = null
 /** One page of merged ones into state.rvMore; the list redraws when it lands. */
 function loadMerged(page, { background = false } = {}) {
   const repo = state.repo
+  const accounts = reviewsAccountsSig(state.reviews)
   const seq = ++reviewsSeq
   const isBg = !!background
   let dropped = false
   const input = isBg ? { repo, page, background: true } : { repo, page }
   const p = request('reviews.moreMerged', input, 60000)
     .then((r) => {
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+      if (!isShown() || seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo || reviewsAccountsSig(state.reviews) !== accounts) {
         dropped = true
         return
       }
       reviewsMoreSeq = seq
-      const prev = page > 1 && state.rvMore?.repo === repo ? state.rvMore.items : []
+      const prev = page > 1 && rvMoreMatches(state.rvMore, repo) ? state.rvMore.items : []
       const got = r.items || []
       const refused = (r.refusedHosts || []).length > 0 || (r.holds || []).some((x) => x && x.host && (x.until == null || x.until > Date.now()))
       if (page === 1 && refused) {
-        state.rvMore = { repo, page: 1, more: false, items: got, held: true }
+        state.rvMore = { repo, accounts, page: 1, more: false, items: got, held: true }
       } else {
-        state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+        state.rvMore = { repo, accounts, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
       }
       if (page > 1 && !got.length) toast(t('No older merged merge requests'))
     })
     .catch((e) => {
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+      if (!isShown() || seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo || reviewsAccountsSig(state.reviews) !== accounts) {
         dropped = true
         return
       }
-      if (page === 1) state.rvMore = { repo, page: 1, more: false, items: [], error: e.message }
+      if (page === 1) state.rvMore = { repo, accounts, page: 1, more: false, items: [], error: e.message }
       else toast(e.message, 'error')
     })
     .finally(() => {
       if (mergedLoading === p) mergedLoading = null
-      if (state.tab !== 'reviews') return
-      if (!dropped && state.repo === repo && seq >= reviewsMoreFloor) {
+      if (state.tab !== 'reviews' || !isShown()) return
+      if (!dropped && state.repo === repo && seq >= reviewsMoreFloor && reviewsAccountsSig(state.reviews) === accounts) {
         renderView({ force: true })
         return
       }
       if (dropped) {
-        if (page === 1 && state.reviewFilter === 'all' && state.repo && state.reviews?.repo === state.repo && !mergedLoading && state.rvMore?.repo !== state.repo) {
+        if (page === 1 && state.reviewFilter === 'all' && state.repo && state.reviews?.repo === state.repo && !mergedLoading && !rvMoreMatches(state.rvMore, state.repo)) {
           loadMerged(1, { background: isBg && reviewsMoreBackground })
         } else {
           renderView({ force: true })
@@ -7611,25 +7626,26 @@ function moreMergedFooter(data, extra, filtering) {
     btn.disabled = true
     clear(btn).append(h('span', { class: 'spinner sm' }), t('Loading older merged…'))
     const repo = state.repo
+    const accounts = reviewsAccountsSig(state.reviews)
     const page = (extra?.page || 1) + 1
     const seq = ++reviewsSeq
     try {
       const r = await request('reviews.moreMerged', { repo, page }, 60000)
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+      if (!isShown() || seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo || reviewsAccountsSig(state.reviews) !== accounts) {
         resetBtn()
         return
       }
       reviewsMoreSeq = seq
-      const prev = state.rvMore?.repo === repo ? state.rvMore.items : []
+      const prev = rvMoreMatches(state.rvMore, repo) ? state.rvMore.items : []
       const got = r.items || []
       const refused = (r.refusedHosts || []).length > 0 || (r.holds || []).some((x) => x && x.host && (x.until == null || x.until > Date.now()))
       state.rvMore = refused
-        ? { repo, page, more: false, items: prev.concat(got), held: true }
-        : { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
+        ? { repo, accounts, page, more: false, items: prev.concat(got), held: true }
+        : { repo, accounts, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
       renderView({ force: true })
       if (!refused && !got.length) toast(t('No older merged merge requests'))
     } catch (e) {
-      if (seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo) {
+      if (!isShown() || seq < reviewsMoreFloor || seq < reviewsMoreSeq || repo !== state.repo || reviewsAccountsSig(state.reviews) !== accounts) {
         resetBtn()
         return
       }
@@ -8427,8 +8443,16 @@ const pipeSurfaceId =
 let pipeWatchRepo = null
 let pipeWatchTimer = null
 let pipeWatchAt = { repo: null, at: null, nullReloaded: false }
+let pipeWatchRetry = null // { repo, after, interval }
+let pipeWatchInterval = { repo: null, ms: 10000 }
 let pipeWatchGen = 0
 let pipesVisible = isShown()
+
+function isPipeAuthRefusal(e) {
+  const msg = String(e?.message || e || '')
+  if (/rate limit|secondary rate|abuse detection|too many requests|asked Git Control to wait|asked Git Control to pause/i.test(msg)) return false
+  return /\b401\b|\b403\b|not signed in|sign in to .+ first/i.test(msg)
+}
 
 function clearPipesState() {
   pipesDrawnSeq = ++pipesSeq
@@ -8439,6 +8463,8 @@ function clearPipesState() {
   pipesDrawnRepo = null
   pipesShownRepo = null
   pipeWatchAt = { repo: null, at: null, nullReloaded: false }
+  pipeWatchRetry = null
+  pipeWatchInterval = { repo: null, ms: 10000 }
   scheduleHoldExpire()
 }
 
@@ -8502,7 +8528,8 @@ function sendPipeWatch(repo, visible) {
       const shownAt = shown?.cache?.at ?? null
       if (nextAt == null) {
         const unknownRunning = r.known === false && Boolean(shown?.items?.some((p) => p.state === 'running' || p.state === 'pending'))
-        if (shownAt != null && !prevNullReloaded && (prevAt != null || (unknownRunning && pipesLoading?.repo !== repo))) {
+        const retryDue = pipeWatchRetry?.repo === repo && Date.now() >= pipeWatchRetry.after && pipesLoading?.repo !== repo
+        if (retryDue || (shownAt != null && !prevNullReloaded && (prevAt != null || (unknownRunning && pipesLoading?.repo !== repo)))) {
           pipeWatchAt = { repo, at: null, nullReloaded: true }
           pipesDrawnSeq = ++pipesSeq
           refreshPipes(repo, { force: true }).catch(() => {})
@@ -8512,7 +8539,7 @@ function sendPipeWatch(repo, visible) {
         return
       }
       pipeWatchAt = { repo, at: nextAt, nullReloaded: false }
-      if (shownAt != null && nextAt > shownAt && pipesLoading?.repo !== repo) {
+      if (((shownAt != null && nextAt > shownAt) || (pipeWatchRetry?.repo === repo && Date.now() >= pipeWatchRetry.after)) && pipesLoading?.repo !== repo) {
         refreshPipes(repo, { force: true, cacheOnly: true }).catch(() => {})
       }
     })
@@ -8578,7 +8605,7 @@ function refreshPipes(repo, { force = false, fresh = false, cacheOnly = false, s
   if (!repo) return Promise.resolve()
   if (!force && !fresh && pipesLoading?.repo === repo) return pipesLoading.p
   const seq = ++pipesSeq
-  const args = fresh ? { all: true, fresh: true } : cacheOnly ? { all: true, cacheOnly: true } : { all: true }
+  const args = fresh ? { all: true, fresh: true, surfaceId: pipeSurfaceId } : cacheOnly ? { all: true, cacheOnly: true, surfaceId: pipeSurfaceId } : { all: true, surfaceId: pipeSurfaceId }
   const p = request('git', { op: 'pipelines', repo, args }, 120000)
     .then((data) => {
       if (pipesLoading?.seq === seq) pipesLoading = null
@@ -8589,17 +8616,21 @@ function refreshPipes(repo, { force = false, fresh = false, cacheOnly = false, s
       const sig = pipesSig(data)
       pipesCache.clear()
       pipesCache.set(repo, { at: data.cache?.at ?? Date.now(), data, sig })
+      pipeWatchInterval = { repo, ms: typeof data.cache?.interval === 'number' && data.cache.interval > 0 ? data.cache.interval : 10000 }
+      if (pipeWatchRetry?.repo === repo) pipeWatchRetry = null
       notePipeWatchAt(repo, data.cache)
       if (sync) syncPipesView(repo)
     })
     .catch((e) => {
       if (pipesLoading?.seq === seq) pipesLoading = null
       if (seq < pipesDrawnSeq || repo !== state.repo || state.tab !== 'pipelines') return
+      const interval = pipeWatchInterval.repo === repo && pipeWatchInterval.ms > 0 ? pipeWatchInterval.ms : 10000
       pipesDrawnSeq = seq
       pipeWatchGen++
       pipesCache.clear()
       pipesCache.set(repo, { at: Date.now(), error: e.message })
       if (pipeWatchAt.repo === repo) pipeWatchAt = { repo, at: null, nullReloaded: false }
+      pipeWatchRetry = isPipeAuthRefusal(e) ? null : { repo, after: Date.now() + interval, interval }
       if (pipesDrawnRepo === repo) pipesDrawnSig = null
       if (sync) syncPipesView(repo)
     })
@@ -8622,6 +8653,8 @@ async function viewPipelinesTab() {
     pipesDrawnSig = null
     pipesDrawnRepo = null
     pipesShownRepo = repo
+    pipeWatchRetry = null
+    if (pipeWatchInterval.repo !== repo) pipeWatchInterval = { repo: null, ms: 10000 }
     pending = refreshPipes(repo, { force: true, sync: false })
   } else if (!pipesCache.get(repo)?.data && !pipesCache.get(repo)?.error) {
     pending = pipesLoading?.repo === repo ? pipesLoading.p : refreshPipes(repo, { sync: false })

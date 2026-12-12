@@ -5872,6 +5872,158 @@ await check('T3 background recomposition does not mix accounts when route change
   }
 })
 
+// U3: reviews.list provider account number differs across accounts and stays equal for same account
+await check('U3 reviews.list provider account number differs across accounts and equals for same account', async () => {
+  let t = T0
+  const srv = await startServer((rq, rs, u, send) => {
+    const auth = rq.headers.authorization || rq.headers['private-token'] || ''
+    const user = auth.includes('TOK_U3_B') ? 'bob' : 'alice'
+    if (u.pathname === '/api/v4/user') return send(200, { id: user === 'bob' ? 2 : 1, username: user, name: user })
+    if (u.pathname.endsWith('/merge_requests')) return send(200, [])
+    return send(200, [])
+  })
+  const host = `127.0.0.1:${srv.port}`
+  const origin = `http://${host}`
+  const repo = makeRepo('u3-acct', `${origin}/o/r.git`, 'gitlab')
+  const cacheDir = newCacheDir('u3-acct')
+  const storage = new Map()
+  writeCreds([{ origin, token: 'TOK_U3_A', user: 'alice' }])
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    env: { GITX_API_KIND: 'gitlab', GITX_API_BASE: `${origin}/api/v4` }
+  })
+  try {
+    const h = { kind: 'gitlab', host, hostname: '127.0.0.1', protocol: 'http', path: 'o/r' }
+    const whoA = await w.mod._test.whoFor(h, 'git', repo)
+    assert(whoA, 'expected who for account A')
+    const r1 = await w.handlers['reviews.list']({ repo })
+    const p1 = r1.providers.find((x) => x.host === host)
+    assert(p1 && typeof p1.account === 'string' && p1.account.length > 0, `expected non-empty string provider.account for A, got ${JSON.stringify(p1)}`)
+    const json1 = JSON.stringify(r1)
+    assert(!json1.includes(whoA) && !json1.includes('TOK_U3_A'), 'reviews.list must never leak who or token')
+
+    // Same account returns the same account value
+    const r2 = await w.handlers['reviews.list']({ repo })
+    const p2 = r2.providers.find((x) => x.host === host)
+    assert(p2?.account === p1.account, `expected equal provider.account for same account, got ${p1.account} vs ${p2?.account}`)
+
+    // Switch to account B on the same host (expire 10-minute credCache memo)
+    writeCreds([{ origin, token: 'TOK_U3_B', user: 'bob' }])
+    t += 11 * 60_000
+    const whoB = await w.mod._test.whoFor(h, 'git', repo)
+    assert(whoB && whoB !== whoA, 'expected different who for account B')
+    const r3 = await w.handlers['reviews.list']({ repo })
+    const p3 = r3.providers.find((x) => x.host === host)
+    assert(p3 && typeof p3.account === 'string' && p3.account.length > 0, `expected non-empty string provider.account for B, got ${JSON.stringify(p3)}`)
+    assert(p3.account !== p1.account, `expected different provider.account for B vs A, got ${p1.account} vs ${p3.account}`)
+    const json3 = JSON.stringify(r3)
+    assert(!json3.includes(whoB) && !json3.includes('TOK_U3_B'), 'reviews.list must never leak who or token for B')
+
+    // Same account B again returns the same value
+    const r4 = await w.handlers['reviews.list']({ repo })
+    const p4 = r4.providers.find((x) => x.host === host)
+    assert(p4?.account === p3.account, `expected equal provider.account for B, got ${p3.account} vs ${p4?.account}`)
+
+    // Switch back to account A within the same worker run -> original value
+    writeCreds([{ origin, token: 'TOK_U3_A', user: 'alice' }])
+    t += 11 * 60_000
+    const r5 = await w.handlers['reviews.list']({ repo })
+    const p5 = r5.providers.find((x) => x.host === host)
+    assert(p5?.account === p1.account, `expected original provider.account for A after switch back, got ${p1.account} vs ${p5?.account}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
+// M1: provider account value works with cache off and does not repeat after worker restart (activate)
+await check('M1 reviews.list provider account works with cache off and changes across worker restart', async () => {
+  let t = T0
+  const srv = await startServer((rq, rs, u, send) => {
+    const auth = rq.headers.authorization || rq.headers['private-token'] || ''
+    const user = auth.includes('TOK_M1_B') ? 'bob' : 'alice'
+    if (u.pathname === '/api/v4/user') return send(200, { id: user === 'bob' ? 2 : 1, username: user, name: user })
+    if (u.pathname.endsWith('/merge_requests')) return send(200, [])
+    return send(200, [])
+  })
+  const host = `127.0.0.1:${srv.port}`
+  const origin = `http://${host}`
+  const repo = makeRepo('m1-acct', `${origin}/o/r.git`, 'gitlab')
+  const h = { kind: 'gitlab', host, hostname: '127.0.0.1', protocol: 'http', path: 'o/r' }
+  const env = { GITX_API_KIND: 'gitlab', GITX_API_BASE: `${origin}/api/v4` }
+  let run1A
+  let run1B
+
+  // Part 1: cache off -> two accounts on the same host give distinct non-empty values
+  writeCreds([{ origin, token: 'TOK_M1_A', user: 'alice' }])
+  const w1 = await startWorker({ cacheOff: true, clock: () => t, inboxInterval: 180_000, env })
+  try {
+    const whoA = await w1.mod._test.whoFor(h, 'git', repo)
+    const rA1 = await w1.handlers['reviews.list']({ repo })
+    const pA1 = rA1.providers.find((x) => x.host === host)
+    assert(pA1 && typeof pA1.account === 'string' && pA1.account.length > 0, `expected cache-off account value for A, got ${JSON.stringify(pA1)}`)
+    assert(!JSON.stringify(rA1).includes(whoA) && !JSON.stringify(rA1).includes('TOK_M1_A'), 'cache-off reviews.list must not leak who or token for A')
+    const rA2 = await w1.handlers['reviews.list']({ repo })
+    assert(rA2.providers.find((x) => x.host === host)?.account === pA1.account, 'cache-off same account must stay equal')
+    run1A = pA1.account
+
+    writeCreds([{ origin, token: 'TOK_M1_B', user: 'bob' }])
+    t += 11 * 60_000
+    const whoB = await w1.mod._test.whoFor(h, 'git', repo)
+    const rB = await w1.handlers['reviews.list']({ repo })
+    const pB = rB.providers.find((x) => x.host === host)
+    assert(pB && typeof pB.account === 'string' && pB.account.length > 0, `expected cache-off account value for B, got ${JSON.stringify(pB)}`)
+    assert(pB.account !== run1A, `expected different cache-off account values for A vs B, got ${run1A} vs ${pB.account}`)
+    assert(!JSON.stringify(rB).includes(whoB) && !JSON.stringify(rB).includes('TOK_M1_B'), 'cache-off reviews.list must not leak who or token for B')
+    run1B = pB.account
+  } finally {
+    await w1.mod._test.stop()
+    w1.restoreEnv()
+  }
+
+  // Part 2: activate again (same cacheDir/storage and cache off) -> same account gets a value different from every earlier run value
+  writeCreds([{ origin, token: 'TOK_M1_A', user: 'alice' }])
+  const w2 = await startWorker({ cacheOff: true, clock: () => t, inboxInterval: 180_000, env })
+  try {
+    const rA2 = await w2.handlers['reviews.list']({ repo })
+    const pA2 = rA2.providers.find((x) => x.host === host)
+    assert(pA2 && typeof pA2.account === 'string' && pA2.account.length > 0, `expected account value after restart, got ${JSON.stringify(pA2)}`)
+    assert(pA2.account !== run1A && pA2.account !== run1B, `account value repeated across activate: run2=${pA2.account} vs run1=${run1A},${run1B}`)
+  } finally {
+    await w2.mod._test.stop()
+    w2.restoreEnv()
+  }
+
+  // Part 3: cache on -> restart also gives a value distinct from the previous run
+  const cacheDir = newCacheDir('m1-restart')
+  const storage = new Map()
+  let cachedRun1
+  const w3 = await startWorker({ storage, cacheDir, clock: () => t, inboxInterval: 180_000, env })
+  try {
+    const r1 = await w3.handlers['reviews.list']({ repo })
+    cachedRun1 = r1.providers.find((x) => x.host === host)?.account
+    assert(typeof cachedRun1 === 'string' && cachedRun1.length > 0, `expected cached run1 account value, got ${JSON.stringify(cachedRun1)}`)
+  } finally {
+    await w3.mod._test.stop()
+    w3.restoreEnv()
+  }
+  const w4 = await startWorker({ storage, cacheDir, clock: () => t, inboxInterval: 180_000, env })
+  try {
+    const r2 = await w4.handlers['reviews.list']({ repo })
+    const cachedRun2 = r2.providers.find((x) => x.host === host)?.account
+    assert(typeof cachedRun2 === 'string' && cachedRun2.length > 0, `expected cached run2 account value, got ${JSON.stringify(cachedRun2)}`)
+    assert(cachedRun2 !== cachedRun1 && cachedRun2 !== run1A && cachedRun2 !== run1B, `cached account value repeated across restart: ${cachedRun2} vs ${cachedRun1}`)
+  } finally {
+    await w4.mod._test.stop()
+    w4.restoreEnv()
+    await srv.close()
+  }
+})
+
 console.log(`inbox-cache: ${fails ? `${fails} failed` : 'all passed'}`)
 try {
   fs.rmSync(W, { recursive: true, force: true })

@@ -2246,8 +2246,17 @@ function pipeWatchSig(rows, prevSig = null) {
 
 function pruneWatchSurfaces(watch) {
   const t = now()
+  const ks = pipeRepoMeta.get(watch.key)?.knownSurfaces
   for (const [sid, seenAt] of watch.surfaces) {
-    if (t - seenAt >= PIPE_WATCH_TTL) watch.surfaces.delete(sid)
+    if (t - seenAt >= PIPE_WATCH_TTL) {
+      watch.surfaces.delete(sid)
+      ks?.delete(sid)
+    }
+  }
+  if (ks instanceof Map && ks.size > 0) {
+    for (const [sid, entry] of ks) {
+      if (!watch.surfaces.has(sid) && t - entry.at >= PIPE_WATCH_TTL) ks.delete(sid)
+    }
   }
 }
 
@@ -2363,9 +2372,18 @@ function armWatchTimer(watch) {
 
 function syncPipeWatchState(watchKey, meta) {
   const prev = pipeRepoMeta.get(watchKey) || {}
-  const merged = { ...prev, ...meta, exec: meta.exec || prev.exec || execKey(), perCycle: meta.perCycle > 0 ? meta.perCycle : prev.perCycle || 2 }
-  pipeRepoMeta.set(watchKey, merged)
+  const knownSurfaces = prev.knownSurfaces instanceof Map ? prev.knownSurfaces : new Map()
+  if (meta.sig && meta.knownSurface) knownSurfaces.set(meta.knownSurface, { sig: meta.sig.text, at: now() })
   const watch = pipeWatches.get(watchKey)
+  if (!watch && knownSurfaces.size > 0) {
+    const t = now()
+    for (const [sid, entry] of knownSurfaces) {
+      if (t - entry.at >= PIPE_WATCH_TTL) knownSurfaces.delete(sid)
+    }
+  }
+  const merged = { ...prev, ...meta, knownSurfaces, exec: meta.exec || prev.exec || execKey(), perCycle: meta.perCycle > 0 ? meta.perCycle : prev.perCycle || 2 }
+  delete merged.knownSurface
+  pipeRepoMeta.set(watchKey, merged)
   if (!watch) return
   if (merged.kind) watch.kind = merged.kind
   if (merged.host) watch.host = merged.host
@@ -2609,7 +2627,10 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
       }
     }
     pruneWatchSurfaces(watch)
-    watch.surfaces.set(surfaceId, now())
+    const seenNow = now()
+    watch.surfaces.set(surfaceId, seenNow)
+    const ksEntry = meta?.knownSurfaces?.get(surfaceId)
+    if (ksEntry) ksEntry.at = seenNow
     if (watch.host) recordPipeRepo(watch.host, locator, watch.who)
     if (watch.hasRunning) {
       if (watch.lastAttemptAt === 0) {
@@ -2623,19 +2644,23 @@ async function pipelinesWatch(repo, { visible, id } = {}) {
     } else {
       stopWatchTimer(watch)
     }
-  } else if (watch) {
-    watch.surfaces.delete(surfaceId)
-    pruneWatchSurfaces(watch)
-    if (watch.surfaces.size === 0) {
-      dropWatch(watch)
-    } else if (watch.hasRunning && !watch.inFlight) {
-      const nextWake = computeWatchWakeAt(watch)
-      if (!watch.timer || watch.wakeAt !== nextWake) armWatchTimer(watch)
+  } else {
+    meta?.knownSurfaces?.delete(surfaceId)
+    if (watch) {
+      watch.surfaces.delete(surfaceId)
+      pruneWatchSurfaces(watch)
+      if (watch.surfaces.size === 0) {
+        dropWatch(watch)
+      } else if (watch.hasRunning && !watch.inFlight) {
+        const nextWake = computeWatchWakeAt(watch)
+        if (!watch.timer || watch.wakeAt !== nextWake) armWatchTimer(watch)
+      }
     }
   }
   const ck = watch?.cacheKey || meta?.cacheKey || null
   const at = !cacheOff() && ck && cache ? (cache.get(ck)?.at ?? null) : null
-  const known = at !== null || Boolean(watch?.lastSig || meta?.sig)
+  const curSig = watch?.lastSig || meta?.sig || null
+  const known = at !== null || Boolean(curSig && meta?.knownSurfaces?.get(surfaceId)?.sig === curSig.text)
   return { ok: true, at, known }
 }
 const pipeHoldsFor = (host) => {
@@ -3141,7 +3166,7 @@ async function fetchPipelinesRows(w, via, repo, { b, sha, n, details, ctx, stats
     .map((it) => ({ ...it, by: it.by || '', duration: it.duration ?? null }))
 }
 
-async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = false, _afterActionSeq = 0, _fromWatch = false, _watch = null } = {}) {
+async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = false, surfaceId = null, _afterActionSeq = 0, _fromWatch = false, _watch = null } = {}) {
   const startClearGen = cacheClearGen
   if (!all || sha) {
     const { w, via } = await pipeTarget(repo)
@@ -3207,6 +3232,7 @@ async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = fal
     const prevSig = activeWatch?.lastSig ?? pipeRepoMeta.get(watchKey)?.sig ?? null
     const hasWatchers = Boolean(activeWatch && ownsWatch(activeWatch) && (pruneWatchSurfaces(activeWatch), activeWatch.surfaces.size > 0))
     const sig = !light ? pipeWatchSig(rows, prevSig) : null
+    const knownSurface = !light && !_fromWatch && surfaceId ? String(surfaceId) : null
     syncPipeWatchState(watchKey, {
       exec: execKey(),
       kind: w.kind,
@@ -3219,7 +3245,8 @@ async function pipelines(repo, { branch, sha, all, light, fresh, cacheOnly = fal
       who: ctx?.who || null,
       hasRunning: runCnt > 0,
       at: null,
-      ...(sig !== null ? { sig } : {})
+      ...(sig !== null ? { sig } : {}),
+      ...(knownSurface ? { knownSurface } : {})
     })
     if (!light && !stopped && hasWatchers && (prevSig !== null ? sig.text !== prevSig.text : _fromWatch)) {
       ORCA?.panels?.post?.('pipelines.changed', { repo: repoLocator })
@@ -5772,6 +5799,13 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
           ctxByHost.set(sh, ctx)
           track.ctxByHost.set(sh, ctx)
         }
+        if (!mergedOnly) {
+          let who = ctx?.who || null
+          if (!who && cacheOff() && (via === 'git' || (!p._holdErr && !(budget.holdUntil(sh, 'host') > now())))) {
+            who = await whoFor(p._h, via, repo).catch(() => null)
+          }
+          p.account = who ? accountIdFor(ctx?.exec || exec, ctx?.host || sh, who) : null
+        }
         if (p.provider === 'bitbucket' && ctx && !_composeOnly) {
           const bk = `${ctx.exec}|${ctx.host}`
           bbBefore.set(bk, bbReqCount.get(bk) || 0)
@@ -5823,7 +5857,10 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
             }
             // Bitbucket: the saved login cannot read pull requests: not signed in for this, so the
             // page shows how to replace the login instead of an error
-            if (p.provider === 'bitbucket' && e.data?.kind === 'git-login-denied') return Object.assign(p, { signedIn: false, via: null, problem: e.message })
+            if (p.provider === 'bitbucket' && e.data?.kind === 'git-login-denied') {
+              p.account = null
+              return Object.assign(p, { signedIn: false, via: null, problem: e.message })
+            }
             errors.push(`${p.host}: ${e.message}`)
           }
         )
@@ -5952,6 +5989,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
       for (let i = items.length - 1; i >= 0; i--) {
         if (serviceHost(items[i].host) === sh) items.splice(i, 1)
       }
+      for (const p of providers) if (serviceHost(p.host) === sh) p.account = null
       track.failedHosts.add(sh)
     }
   }
@@ -7591,7 +7629,7 @@ async function getSalt() {
   if (cacheSalt) return cacheSalt
   if (saltP) return saltP
   saltP = (async () => {
-    if (ORCA?.host?.has('storage.get') && ORCA?.host?.has('storage.set')) {
+    if (!cacheOff() && ORCA?.host?.has('storage.get') && ORCA?.host?.has('storage.set')) {
       const stored = await storageGet('cache.salt')
       if (typeof stored === 'string' && stored.length >= 32) {
         cacheSalt = stored
@@ -7789,6 +7827,20 @@ async function cliIdentityStillMatches(ctx) {
 }
 
 const knownLoginExecs = new Map() // host|who -> Set<exec>
+const accountIds = new Map() // exec|host|who -> small integer per worker run
+let accountRunId = newSalt().slice(0, 16)
+let nextAccountId = 0
+
+function accountIdFor(exec, host, who) {
+  if (!who) return null
+  const k = `${exec}|${host}|${who}`
+  let id = accountIds.get(k)
+  if (id == null) {
+    id = ++nextAccountId
+    accountIds.set(k, id)
+  }
+  return `${accountRunId}:${id}`
+}
 const blockedHostLogins = new Map() // host|who -> { epoch, blockCount, notifGen, at, message }
 const notifiedBlockedInbox = new Map() // exec|host|who -> notifGen
 const loginBlockCount = new Map() // host|who -> monotonic count incremented on every blockHost
@@ -8374,6 +8426,9 @@ export default function activate(orca) {
   blockEpoch = 0
   blockNotifGen = 0
   knownLoginExecs.clear()
+  accountIds.clear()
+  accountRunId = newSalt().slice(0, 16)
+  nextAccountId = 0
   listDeniedErrors.clear()
   listColdErrors.clear()
   coldRefreshInFlight.clear()
@@ -9073,7 +9128,10 @@ Click to open Git Control`
     permInFlight.clear()
     commitTitleInFlight.clear()
     knownLoginExecs.clear()
-    for (const pm of pipeRepoMeta.values()) pm.at = null
+    for (const pm of pipeRepoMeta.values()) {
+      pm.at = null
+      pm.knownSurfaces?.clear()
+    }
     orca.panels.post?.('cache.cleared', {})
     if (orca.host.has('statusBar.update')) {
       const heldHosts = new Set(budget.holds().filter((h) => h.scope === 'host').map((h) => h.host))

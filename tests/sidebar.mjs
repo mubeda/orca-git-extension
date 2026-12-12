@@ -5071,6 +5071,624 @@ try {
     }
   })
 
+  await step('U2 pipelines: failed recovery read retries on later watch ping at watch interval, not on 401 or 403', async () => {
+    const t1 = 1_700_000_250_000
+    const calls = []
+    await captureWatchIntervals()
+    await page.evaluate(() => {
+      window.__savedDateNow = Date.now
+      window.__u2Offset = 0
+      Date.now = () => window.__savedDateNow() + window.__u2Offset
+    })
+    const advanceNow = (ms) => page.evaluate((d) => (window.__u2Offset += d), ms)
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'U2 on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(996, { state: 'running', title: 'U2 running initial' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null, known: true })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('U2 running initial')).catch(() => false), 'U2 initial running row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'U2 initial list handled')
+      await waitWatchHandled(w0 + 1, 'U2 initial watch handled')
+      if (calls.length !== 1) throw new Error(`expected 1 initial read, got ${calls.length}`)
+
+      // Restart: first recovery read fails with HTTP 500
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('gitlab.test: HTTP 500')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      if (!(await fireWatchHeartbeat())) throw new Error('U2 no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'U2 500 watch ping handled')
+      await waitPipesHandled(p0 + 2, 'U2 500 recovery read handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 500')).catch(() => false), 'U2 500 error drawn', 3000)
+      if (calls.length !== 2) throw new Error(`expected 1 failed recovery read, got ${calls.length - 1}`)
+
+      // Service recovers; ping before the 15s watch interval must not retry yet
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(996, { state: 'running', title: 'U2 recovered row' })], {
+          cache: { at: t1 + 20_000, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      await advanceNow(5_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'U2 early ping handled')
+      await syncBridge('U2 early ping bridge')
+      if (calls.length !== 2) throw new Error(`recovery read retried before watch interval: calls=${calls.length}`)
+
+      // Later ping after the 15s watch interval retries once and restores the rows
+      await advanceNow(15_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 4, 'U2 due retry ping handled')
+      await waitPipesHandled(p0 + 3, 'U2 retry read handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('U2 recovered row')).catch(() => false), 'U2 recovered row drawn', 3000)
+      if (calls.length !== 3) throw new Error(`expected 1 retry read after interval, got calls=${calls.length}`)
+
+      // Reset unknown state via known: true, then restart with 401 -> no retry on later pings
+      pipeWatchOverride = () => ({ ok: true, at: null, known: true })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 5, 'U2 known true before 401 handled')
+
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('Sign-in error for gitlab.test (HTTP 401)')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 6, 'U2 401 watch ping handled')
+      await waitPipesHandled(p0 + 4, 'U2 401 recovery read handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 401')).catch(() => false), 'U2 401 error drawn', 3000)
+      if (calls.length !== 4) throw new Error(`expected 4 calls after 401, got ${calls.length}`)
+
+      await advanceNow(30_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 7, 'U2 post-401 ping handled')
+      await syncBridge('U2 post-401 ping bridge')
+      if (calls.length !== 4) throw new Error(`401 recovery read must not retry on later ping: calls=${calls.length}`)
+
+      // Refused 403 is also not retried on later pings
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'U2 on Changes before 403')
+      const w403 = await watchHandled()
+      const p403 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(997, { state: 'running', title: 'U2 running before 403' })], {
+          cache: { at: t1 + 60_000, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: null, known: true })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('U2 running before 403')).catch(() => false), 'U2 before 403 drawn', 3000)
+      await waitPipesHandled(p403 + 1, 'U2 before 403 list handled')
+      await waitWatchHandled(w403 + 1, 'U2 before 403 watch handled')
+
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('The saved Git login for gitlab.test is not allowed to do this (HTTP 403: Forbidden)')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w403 + 2, 'U2 403 watch ping handled')
+      await waitPipesHandled(p403 + 2, 'U2 403 recovery read handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 403')).catch(() => false), 'U2 403 error drawn', 3000)
+      const countAt403 = calls.length
+      await advanceNow(30_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w403 + 3, 'U2 post-403 ping handled')
+      await syncBridge('U2 post-403 ping bridge')
+      if (calls.length !== countAt403) throw new Error(`403 recovery read must not retry on later ping: calls=${calls.length} vs ${countAt403}`)
+    } finally {
+      await page.evaluate(() => {
+        if (window.__savedDateNow) {
+          Date.now = window.__savedDateNow
+          delete window.__savedDateNow
+          delete window.__u2Offset
+        }
+      }).catch(() => {})
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('U3 reviews: account switch with identical empty open inboxes drops earlier merged rows and asks for second', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const moreCalls = []
+    let releaseHeld = null
+    try {
+      let currentAccount = 1
+      let moreReply = () => ({
+        items: [rvItem(9931, { provider: 'gitlab', host: 'gitlab.test', state: 'merged', title: 'U3 account A merged' })],
+        moreMerged: true,
+        errors: [],
+        holds: []
+      })
+      reviewsOverride = () =>
+        rvAnswer([], {
+          providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true, via: 'git', account: currentAccount }]
+        })
+      handlers['reviews.moreMerged'] = async (input = {}) => {
+        moreCalls.push({ page: input.page, account: currentAccount })
+        return moreReply(input)
+      }
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('All')).catch(() => false), 'U3 MR/PR tab drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'U3 on Open tab', 2000)
+      moreCalls.length = 0
+
+      // Account A opens All with an empty open inbox and gets Account A's merged row
+      const mm0 = await moreMergedHandled()
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await waitMoreMergedHandled(mm0 + 1, 'U3 account A moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('U3 account A merged')).catch(() => false), 'U3 account A merged drawn', 3000)
+      if (moreCalls.length !== 1) throw new Error(`expected 1 moreMerged call for account A, got ${moreCalls.length}`)
+
+      // Switch to Account B with identical empty open inbox and a different merged row
+      currentAccount = 2
+      moreReply = () => ({
+        items: [rvItem(9932, { provider: 'gitlab', host: 'gitlab.test', state: 'merged', title: 'U3 account B merged' })],
+        moreMerged: true,
+        errors: [],
+        holds: []
+      })
+      const mm1 = await moreMergedHandled()
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await waitMoreMergedHandled(mm1 + 1, 'U3 account B moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('U3 account B merged') && !e.textContent.includes('U3 account A merged')).catch(() => false), 'U3 account B merged replaces account A', 3000)
+      if (moreCalls.length !== 2 || moreCalls[1].account !== 2) {
+        throw new Error(`expected second moreMerged for account B, got ${JSON.stringify(moreCalls)}`)
+      }
+
+      // Pending merged page-1 request started under account B while account C's list is in flight must be dropped when account C lands
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'U3 back on Open tab', 2000)
+
+      let onListCEntered
+      const listCEntered = new Promise((r) => (onListCEntered = r))
+      let releaseListC = null
+      const listCGate = new Promise((r) => (releaseListC = r))
+      let onHeldEntered
+      const heldEntered = new Promise((r) => (onHeldEntered = r))
+      const heldGate = new Promise((r) => (releaseHeld = r))
+      let onCEntered
+      const cEntered = new Promise((r) => (onCEntered = r))
+      let holdListC = true
+      let pendingCalls = 0
+      reviewsOverride = async () => {
+        if (holdListC && currentAccount === 3) {
+          holdListC = false
+          onListCEntered()
+          await listCGate
+        }
+        return rvAnswer([], {
+          providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true, via: 'git', account: currentAccount }]
+        })
+      }
+      moreReply = async () => {
+        const n = ++pendingCalls
+        if (n === 1) {
+          onHeldEntered()
+          await heldGate
+          return { items: [rvItem(9933, { provider: 'gitlab', host: 'gitlab.test', state: 'merged', title: 'U3 stale B pending' })], moreMerged: false, errors: [], holds: [] }
+        }
+        onCEntered()
+        return { items: [rvItem(9934, { provider: 'gitlab', host: 'gitlab.test', state: 'merged', title: 'U3 account C merged' })], moreMerged: false, errors: [], holds: [] }
+      }
+      try {
+        // Account B's rvMore is still cached from earlier; invalidate via Switch to C whose list is held,
+        // while still showing account B open inbox and clicking All (with rvMore cleared via Retry or switch):
+        // Better: start C's list (held), click All under B -> starts loadMerged(1) with seq > C's list seq!
+        // First clear rvMore by switching to Changes and back, or clicking All after a fresh B list:
+        currentAccount = 2
+        reviewsOverride = async () => {
+          if (holdListC && currentAccount === 3) {
+            holdListC = false
+            onListCEntered()
+            await listCGate
+          }
+          return rvAnswer([], {
+            providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true, via: 'git', account: currentAccount }]
+          })
+        }
+        // Account B has no merged rows loaded yet after switching to a fresh account 20 -> Open tab
+        currentAccount = 20
+        const rvBefore20 = await reviewsHandled()
+        await page.evaluate(() => window.__post('reviews.changed', {}))
+        await waitReviewsHandled(rvBefore20 + 1, 'U3 account 20 inbox handled')
+
+        // Now start Account C (account 3) list and hold it; while held, click All under account 20
+        currentAccount = 3
+        await page.evaluate(() => window.__post('reviews.changed', {}))
+        await withDeadline(listCEntered, 'U3 account C list entered')
+        await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+        await withDeadline(heldEntered, 'U3 held account 20 moreMerged entered')
+
+        // Account C list resolves BEFORE account 20's moreMerged settles
+        const rvBeforeC = await reviewsHandled()
+        releaseListC()
+        releaseListC = null
+        await waitReviewsHandled(rvBeforeC + 1, 'U3 account C list handled')
+
+        // Release account 20's pending moreMerged: it must be dropped and replaced by account C's merged rows
+        releaseHeld()
+        releaseHeld = null
+        await withDeadline(cEntered, 'U3 account C replacement moreMerged entered')
+        await until(() => page.$eval('.reviews', (e) => e.textContent.includes('U3 account C merged') && !e.textContent.includes('U3 stale B pending')).catch(() => false), 'U3 account C merged drawn without stale pending row', 3000)
+      } finally {
+        releaseListC?.()
+      }
+    } finally {
+      releaseHeld?.()
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('U4 reviews: held moreMerged settling after clear cache while hidden sends no request until shown', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let releaseFirst = null
+    let listCalls = 0
+    let moreCalls = 0
+    try {
+      let base = rvAnswer([rvItem(9940, { title: 'U4 open initial' })])
+      reviewsOverride = () => {
+        listCalls++
+        return base
+      }
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('U4 open initial')).catch(() => false), 'U4 open initial drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'U4 on Open tab', 2000)
+
+      let onFirstEntered
+      const firstEntered = new Promise((r) => (onFirstEntered = r))
+      const firstGate = new Promise((r) => (releaseFirst = r))
+      handlers['reviews.moreMerged'] = async () => {
+        const n = ++moreCalls
+        if (n === 1) {
+          onFirstEntered()
+          await firstGate
+          return { items: [rvItem(9941, { state: 'merged', title: 'U4 stale merged 1' })], moreMerged: false, errors: [], holds: [] }
+        }
+        return { items: [rvItem(9942, { state: 'merged', title: 'U4 fresh merged after show' })], moreMerged: false, errors: [], holds: [] }
+      }
+
+      // Open All and hold the first reviews.moreMerged answer
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await withDeadline(firstEntered, 'U4 first moreMerged entered')
+
+      // Hide the panel, then post cache.cleared
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await syncBridge('U4 hide bridge sync')
+      listCalls = 0
+      await page.evaluate(() => window.__post('cache.cleared', {}))
+      await syncBridge('U4 clear cache while hidden bridge sync')
+      if (listCalls !== 0) throw new Error(`cache.cleared while hidden triggered ${listCalls} list call(s)`)
+
+      // Release the held moreMerged answer while still hidden: must not trigger reviews.list or retry moreMerged
+      const mmBeforeRelease = await moreMergedHandled()
+      releaseFirst()
+      releaseFirst = null
+      await waitMoreMergedHandled(mmBeforeRelease + 1, 'U4 held moreMerged settled while hidden')
+      await syncBridge('U4 post-release hidden bridge sync')
+      if (listCalls !== 0) throw new Error(`held moreMerged settling while hidden triggered ${listCalls} reviews.list call(s)`)
+      if (moreCalls !== 1) throw new Error(`held moreMerged settling while hidden triggered extra moreMerged: total=${moreCalls}`)
+
+      // Show the panel: exactly one reviews.list request, then fresh merged row drawn
+      base = rvAnswer([rvItem(9943, { title: 'U4 open after show' })])
+      const rvBeforeShow = await reviewsHandled()
+      const mmBeforeShow = await moreMergedHandled()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await waitReviewsHandled(rvBeforeShow + 1, 'U4 show reviews.list handled')
+      await waitMoreMergedHandled(mmBeforeShow + 1, 'U4 show moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('U4 open after show') && e.textContent.includes('U4 fresh merged after show')).catch(() => false), 'U4 fresh rows drawn after show', 3000)
+      await syncBridge('U4 post-show bridge sync')
+      if (listCalls !== 1) throw new Error(`expected exactly 1 reviews.list call on show, got ${listCalls}`)
+    } finally {
+      releaseFirst?.()
+      await page.evaluate(() => {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }).catch(() => {})
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('M1 reviews: unresolved account drops merged pages on tab entry rather than keeping earlier ones', async () => {
+    const savedMore = handlers['reviews.moreMerged']
+    const moreCalls = []
+    try {
+      let mergedTitle = 'M1 unresolved account A merged'
+      reviewsOverride = () =>
+        rvAnswer([], {
+          providers: [{ provider: 'gitlab', host: 'gitlab.test', signedIn: true, via: 'cli', account: null }]
+        })
+      handlers['reviews.moreMerged'] = async (input = {}) => {
+        moreCalls.push(input.page)
+        return {
+          items: [rvItem(9951, { provider: 'gitlab', host: 'gitlab.test', state: 'merged', title: mergedTitle })],
+          moreMerged: false,
+          errors: [],
+          holds: []
+        }
+      }
+
+      await clickTab('MR / PR')
+      await page.evaluate(() => window.__post('reviews.changed', {}))
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('All')).catch(() => false), 'M1 MR/PR tab drawn', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click())
+      await until(() => page.$eval('.rv-tabs button.on', (b) => b.textContent.includes('Open')).catch(() => false), 'M1 on Open tab', 2000)
+      moreCalls.length = 0
+
+      const mm0 = await moreMergedHandled()
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('All'))?.click())
+      await waitMoreMergedHandled(mm0 + 1, 'M1 first moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('M1 unresolved account A merged')).catch(() => false), 'M1 account A merged drawn', 3000)
+
+      // Leave MR / PR and re-enter while account is unresolved (account: null): old merged page must be dropped and reloaded
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M1 on Changes', 2000)
+      mergedTitle = 'M1 unresolved account B merged'
+      const mm1 = await moreMergedHandled()
+      await clickTab('MR / PR')
+      await waitMoreMergedHandled(mm1 + 1, 'M1 re-entry moreMerged handled')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('M1 unresolved account B merged') && !e.textContent.includes('M1 unresolved account A merged')).catch(() => false), 'M1 account B merged replaces A on re-entry', 3000)
+      if (moreCalls.length !== 2) throw new Error(`expected 2 moreMerged calls across unresolved re-entry, got ${moreCalls.length}`)
+    } finally {
+      handlers['reviews.moreMerged'] = savedMore
+      reviewsOverride = null
+      await page.evaluate(() => [...document.querySelectorAll('.rv-tabs button')].find((b) => b.textContent.includes('Open'))?.click()).catch(() => {})
+    }
+  })
+
+  await step('M2 pipelines: failed reload from null watch on finished list, Try again, and tab re-entry all retry at watch interval', async () => {
+    const t1 = 1_700_000_300_000
+    const calls = []
+    await captureWatchIntervals()
+    await page.evaluate(() => {
+      window.__savedDateNow = Date.now
+      window.__m2Offset = 0
+      Date.now = () => window.__savedDateNow() + window.__m2Offset
+    })
+    const advanceNow = (ms) => page.evaluate((d) => (window.__m2Offset += d), ms)
+    try {
+      // Path (a): finished list (no running row) gets watch time t1 -> null, reload fails with 500, later ping retries
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M2a on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(9961, { state: 'passed', title: 'M2a finished initial' })], {
+          cache: { at: t1, interval: null, failed: false, fromCache: true, stored: true }
+        })
+      )
+      pipeWatchOverride = () => ({ ok: true, at: t1, known: true })
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('M2a finished initial')).catch(() => false), 'M2a finished initial drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'M2a initial list handled')
+      await waitWatchHandled(w0 + 1, 'M2a initial watch handled')
+
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('gitlab.test: HTTP 500')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      if (!(await fireWatchHeartbeat())) throw new Error('M2a no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'M2a null watch ping handled')
+      await waitPipesHandled(p0 + 2, 'M2a failed reload handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 500')).catch(() => false), 'M2a 500 error drawn', 3000)
+
+      // Service recovers; ping before 10s interval does not retry; ping after 10s interval retries and restores rows
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(9961, { state: 'passed', title: 'M2a recovered row' })], {
+          cache: { at: t1 + 20_000, interval: null, failed: false, fromCache: false, stored: false }
+        })
+      )
+      const beforeEarlyA = calls.length
+      await advanceNow(3_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 3, 'M2a early ping handled')
+      await syncBridge('M2a early ping bridge')
+      if (calls.length !== beforeEarlyA) throw new Error(`M2a retried before watch interval: ${calls.length} vs ${beforeEarlyA}`)
+
+      await advanceNow(10_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w0 + 4, 'M2a due retry ping handled')
+      await waitPipesHandled(p0 + 3, 'M2a retry read handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('M2a recovered row')).catch(() => false), 'M2a recovered row drawn', 3000)
+
+      // Path (b1): Try again fails with 500 -> later ping still retries and restores rows
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M2b1 on Changes')
+      const w1 = await watchHandled()
+      const p1 = await pipesHandled()
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('gitlab.test: HTTP 500 initial')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await clickTab('Pipelines')
+      await waitPipesHandled(p1 + 1, 'M2b1 initial 500 handled')
+      await waitWatchHandled(w1 + 1, 'M2b1 initial watch handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 500 initial')).catch(() => false), 'M2b1 initial 500 drawn', 3000)
+
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('gitlab.test: HTTP 500 try-again')
+      }
+      await page.evaluate(() => [...document.querySelectorAll('.pipes-tab .empty button')].find((b) => b.textContent.includes('Try again'))?.click())
+      await waitPipesHandled(p1 + 2, 'M2b1 Try again 500 handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 500 try-again')).catch(() => false), 'M2b1 Try again 500 drawn', 3000)
+
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(9962, { state: 'passed', title: 'M2b1 recovered after Try again' })], {
+          cache: { at: t1 + 40_000, interval: null, failed: false, fromCache: false, stored: false }
+        })
+      )
+      const beforeEarlyB1 = calls.length
+      await advanceNow(3_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w1 + 2, 'M2b1 early ping handled')
+      await syncBridge('M2b1 early ping bridge')
+      if (calls.length !== beforeEarlyB1) throw new Error(`M2b1 retried before watch interval: ${calls.length} vs ${beforeEarlyB1}`)
+
+      await advanceNow(10_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w1 + 3, 'M2b1 due retry ping handled')
+      await waitPipesHandled(p1 + 3, 'M2b1 retry read handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('M2b1 recovered after Try again')).catch(() => false), 'M2b1 recovered row drawn', 3000)
+
+      // Path (b2): re-entering the tab while service fails with 500 arms retry on later ping; 401 does not
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M2b2 on Changes')
+      const w2 = await watchHandled()
+      const p2 = await pipesHandled()
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('gitlab.test: HTTP 500 reentry')
+      }
+      pipeWatchOverride = () => ({ ok: true, at: null, known: false })
+      await clickTab('Pipelines')
+      await waitPipesHandled(p2 + 1, 'M2b2 reentry 500 handled')
+      await waitWatchHandled(w2 + 1, 'M2b2 reentry watch handled')
+      await until(() => page.$eval('.pipes-tab .empty', (e) => e.textContent.includes('HTTP 500 reentry')).catch(() => false), 'M2b2 reentry 500 drawn', 3000)
+
+      pipelinesOverride = (input) => (
+        calls.push(input?.args),
+        pipeAnswer([pipeItem(9963, { state: 'passed', title: 'M2b2 recovered after reentry' })], {
+          cache: { at: t1 + 60_000, interval: null, failed: false, fromCache: false, stored: false }
+        })
+      )
+      await advanceNow(10_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w2 + 2, 'M2b2 due retry ping handled')
+      await waitPipesHandled(p2 + 2, 'M2b2 retry read handled')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('M2b2 recovered after reentry')).catch(() => false), 'M2b2 recovered row drawn', 3000)
+
+      // Re-entering tab with 401 must not retry on later ping
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M2b2 on Changes before 401')
+      const w3 = await watchHandled()
+      const p3 = await pipesHandled()
+      pipelinesOverride = (input) => {
+        calls.push(input?.args)
+        throw new Error('Sign-in error for gitlab.test (HTTP 401)')
+      }
+      await clickTab('Pipelines')
+      await waitPipesHandled(p3 + 1, 'M2b2 reentry 401 handled')
+      await waitWatchHandled(w3 + 1, 'M2b2 reentry 401 watch handled')
+      const countAt401 = calls.length
+      await advanceNow(30_000)
+      await fireWatchHeartbeat()
+      await waitWatchHandled(w3 + 2, 'M2b2 post-401 ping handled')
+      await syncBridge('M2b2 post-401 bridge')
+      if (calls.length !== countAt401) throw new Error(`M2b2 401 retried on later ping: ${calls.length} vs ${countAt401}`)
+    } finally {
+      await page.evaluate(() => {
+        if (window.__savedDateNow) {
+          Date.now = window.__savedDateNow
+          delete window.__savedDateNow
+          delete window.__m2Offset
+        }
+      }).catch(() => {})
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
+  await step('M4a pipelines: every panel pipelines read sends the same surfaceId as pipelines.watch id', async () => {
+    const t1 = 1_700_000_360_000
+    const watchIds = []
+    const pipeCalls = []
+    await captureWatchIntervals()
+    try {
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'M4a on Changes')
+      const w0 = await watchHandled()
+      const p0 = await pipesHandled()
+      pipelinesOverride = (input) => (
+        pipeCalls.push(input?.args),
+        pipeAnswer([pipeItem(9970, { state: 'running', title: 'M4a running row' })], {
+          cache: { at: t1, interval: 15000, failed: false, fromCache: false, stored: false }
+        })
+      )
+      pipeWatchOverride = (input) => {
+        if (input?.visible) watchIds.push(input.id)
+        return { ok: true, at: null, known: true }
+      }
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('M4a running row')).catch(() => false), 'M4a initial row drawn', 3000)
+      await waitPipesHandled(p0 + 1, 'M4a initial read handled')
+      await waitWatchHandled(w0 + 1, 'M4a initial watch handled')
+
+      // Trigger a pipelines.changed reload
+      await page.evaluate((r) => window.__post('pipelines.changed', { repo: r }), repo)
+      await waitPipesHandled(p0 + 2, 'M4a changed read handled')
+
+      // Trigger a known: false recovery read
+      pipeWatchOverride = (input) => {
+        if (input?.visible) watchIds.push(input.id)
+        return { ok: true, at: null, known: false }
+      }
+      if (!(await fireWatchHeartbeat())) throw new Error('M4a no watch interval registered')
+      await waitWatchHandled(w0 + 2, 'M4a recovery watch handled')
+      await waitPipesHandled(p0 + 3, 'M4a recovery read handled')
+
+      // Trigger a manual Refresh
+      await page.evaluate(() => [...document.querySelectorAll('.pipes-tab .history-bar button')].find((b) => b.textContent.includes('Refresh'))?.click())
+      await waitPipesHandled(p0 + 4, 'M4a manual Refresh handled')
+
+      if (!watchIds.length || typeof watchIds[0] !== 'string' || !watchIds[0]) {
+        throw new Error(`expected non-empty watch id, got ${JSON.stringify(watchIds)}`)
+      }
+      const sid = watchIds[0]
+      if (!watchIds.every((id) => id === sid)) {
+        throw new Error(`watch pings used differing ids: ${JSON.stringify(watchIds)}`)
+      }
+      if (pipeCalls.length < 4) {
+        throw new Error(`expected at least 4 pipelines calls, got ${pipeCalls.length}`)
+      }
+      const bad = pipeCalls.filter((a) => a?.surfaceId !== sid)
+      if (bad.length) {
+        throw new Error(`pipelines read(s) did not carry watch id ${sid} as surfaceId: ${JSON.stringify(bad)}`)
+      }
+    } finally {
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      await restoreWatchIntervals()
+    }
+  })
+
   if (errors.length) results.push([false, 'page errors: ' + errors.join(' | ')]), console.log('FAIL  page errors', errors)
 } catch (e) {
   results.push([false, 'crash'])
