@@ -991,5 +991,108 @@ await check('K9 budget.stop cancels timers and stops writes', async () => {
   assert(st.get('holds')['host.test'].until > Date.now() + 30_000, 'newer worker hold in storage must stay intact')
 })
 
+// H1: HoldError message and scope follow the hold that refused the request (both scopes and both holds at once)
+await check('H1 HoldError message and scope follow the refusing hold', async () => {
+  let t = T0
+  const b = createBudget({ now: () => t })
+  const fmt = (ms) => new Date(ms).toLocaleTimeString()
+  const runErr = async (host, scope) => {
+    try {
+      await b.run(host, async () => 'ok', { scope })
+      return null
+    } catch (e) {
+      return e
+    }
+  }
+
+  // 1. Search-only hold: search call gets search scope and search wording
+  const searchOnly = t + 60_000
+  b.noteLimit('search-only.test', { until: searchOnly, scope: 'search' })
+  const eSearch = await runErr('search-only.test', 'search')
+  assert(
+    eSearch instanceof budgetMod.HoldError &&
+      eSearch.host === 'search-only.test' &&
+      eSearch.until === searchOnly &&
+      eSearch.scope === 'search' &&
+      eSearch.message === `search-only.test asked Git Control to pause search requests. Search resumes at ${fmt(searchOnly)}.`,
+    `search-only HoldError mismatch: scope=${eSearch?.scope} until=${eSearch?.until} msg=${eSearch?.message}`
+  )
+
+  // 2. Host-only hold: search call gets host scope and host-wide wording with host hold's time
+  const hostOnly = t + 120_000
+  b.noteLimit('host-only.test', { until: hostOnly, scope: 'host' })
+  const eHostOnSearch = await runErr('host-only.test', 'search')
+  assert(
+    eHostOnSearch instanceof budgetMod.HoldError &&
+      eHostOnSearch.host === 'host-only.test' &&
+      eHostOnSearch.until === hostOnly &&
+      eHostOnSearch.scope === 'host' &&
+      eHostOnSearch.message === `host-only.test asked Git Control to wait. Requests resume at ${fmt(hostOnly)}.`,
+    `host-only on search HoldError mismatch: scope=${eHostOnSearch?.scope} until=${eHostOnSearch?.until} msg=${eHostOnSearch?.message}`
+  )
+
+  // 3. Queued search waiter rejected when a host-wide hold lands gets host scope and host-wide wording
+  const gates = Array.from({ length: 4 }, () => deferred())
+  const inflight = gates.map((g) => b.run('queued-host.test', () => g.promise))
+  const queuedSearch = b.run('queued-host.test', async () => 'never', { scope: 'search' }).then(
+    () => null,
+    (e) => e
+  )
+  const queuedHostUntil = t + 90_000
+  b.noteLimit('queued-host.test', { until: queuedHostUntil, scope: 'host' })
+  const eQueued = await queuedSearch
+  for (const g of gates) g.resolve()
+  await Promise.all(inflight)
+  assert(
+    eQueued instanceof budgetMod.HoldError &&
+      eQueued.scope === 'host' &&
+      eQueued.until === queuedHostUntil &&
+      eQueued.message === `queued-host.test asked Git Control to wait. Requests resume at ${fmt(queuedHostUntil)}.`,
+    `queued search rejected by host hold mismatch: scope=${eQueued?.scope} until=${eQueued?.until} msg=${eQueued?.message}`
+  )
+
+  // 4. Both holds at once: host hold longer than search hold -> both scopes get host hold and host-wide time
+  const bothHostLong = t + 150_000
+  const bothSearchShort = t + 60_000
+  b.noteLimit('both-a.test', { until: bothHostLong, scope: 'host' })
+  b.noteLimit('both-a.test', { until: bothSearchShort, scope: 'search' })
+  const eBothAHost = await runErr('both-a.test', 'host')
+  const eBothASearch = await runErr('both-a.test', 'search')
+  for (const [label, e] of [
+    ['host', eBothAHost],
+    ['search', eBothASearch]
+  ]) {
+    assert(
+      e instanceof budgetMod.HoldError &&
+        e.scope === 'host' &&
+        e.until === bothHostLong &&
+        e.message === `both-a.test asked Git Control to wait. Requests resume at ${fmt(bothHostLong)}.`,
+      `both-a (${label}) mismatch: scope=${e?.scope} until=${e?.until} msg=${e?.message}`
+    )
+  }
+
+  // 5. Both holds at once: search hold longer than host hold -> host call gets host hold/time, search call gets search hold/time
+  const bothHostShort = t + 60_000
+  const bothSearchLong = t + 180_000
+  b.noteLimit('both-b.test', { until: bothHostShort, scope: 'host' })
+  b.noteLimit('both-b.test', { until: bothSearchLong, scope: 'search' })
+  const eBothBHost = await runErr('both-b.test', 'host')
+  const eBothBSearch = await runErr('both-b.test', 'search')
+  assert(
+    eBothBHost instanceof budgetMod.HoldError &&
+      eBothBHost.scope === 'host' &&
+      eBothBHost.until === bothHostShort &&
+      eBothBHost.message === `both-b.test asked Git Control to wait. Requests resume at ${fmt(bothHostShort)}.`,
+    `both-b (host) mismatch: scope=${eBothBHost?.scope} until=${eBothBHost?.until} msg=${eBothBHost?.message}`
+  )
+  assert(
+    eBothBSearch instanceof budgetMod.HoldError &&
+      eBothBSearch.scope === 'search' &&
+      eBothBSearch.until === bothSearchLong &&
+      eBothBSearch.message === `both-b.test asked Git Control to pause search requests. Search resumes at ${fmt(bothSearchLong)}.`,
+    `both-b (search) mismatch: scope=${eBothBSearch?.scope} until=${eBothBSearch?.until} msg=${eBothBSearch?.message}`
+  )
+})
+
 console.log(`budget: ${fails ? `${fails} failed` : 'all passed'}`)
 process.exit(fails ? 1 : 0)

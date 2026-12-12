@@ -190,12 +190,16 @@ const norm = (p, base) => {
   const n = hpath().resolve(base || '', String(p)).replace(/\\/g, '/').replace(/\/+$/, '')
   return process.platform === 'win32' && !currentHost() ? n.toLowerCase() : n
 }
-/** Find the entry in `list` whose path is `p` (directly, or once symlinks are resolved on the current host). */
+/** Find the entry in `list` whose path is `p` (directly, or once symlinks above the last component are resolved on the current host). */
 async function findByPath(list, p, base) {
   const real = async (q, b) => {
     if (isLocator(String(q))) return norm(q)
-    const resolved = hpath().resolve(b || '', String(q))
-    return norm(await fsx.realpath(resolved).catch(() => resolved))
+    const hp = hpath()
+    const resolved = hp.resolve(b || '', String(q))
+    const dir = hp.dirname(resolved)
+    if (dir === resolved) return norm(resolved)
+    const realDir = await fsx.realpath(dir).catch(() => dir)
+    return norm(hp.join(realDir, hp.basename(resolved)))
   }
   const items = list.filter((x) => x?.path)
   const direct = norm(p, base)
@@ -1546,10 +1550,10 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total,
   if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
   const host = serviceHost(where.host)
   const scope = where.kind === 'github' && /^\/?search(?:\/|\?|$)/i.test(apiPath) ? 'search' : 'host'
-  const held = budget.holdUntil(host, scope)
-  if (held > now()) {
+  const hold = budget.activeHold(host, scope)
+  if (hold) {
     markRefused()
-    throw new HoldError(host, held, scope)
+    throw new HoldError(host, hold.until, hold.scope)
   }
   const cred = ctx?.cred || (await gitCredential(where, cwd))
   if (hasClearGen && cacheClearGen !== clearGen) throw clearedError()
@@ -1977,7 +1981,8 @@ function forgeCli(host, name, args, opts = {}) {
         const lim = classifyCli({ kind, text: combined, path: isSearch ? 'search' : '', now: now() })
         if (lim) {
           const until = budget.noteLimit(h, lim)
-          throw new HoldError(h, until, lim.scope)
+          const hold = budget.activeHold(h, lim.scope)
+          throw new HoldError(h, hold ? hold.until : until, hold ? hold.scope : lim.scope)
         }
         if (CLI_HTTP_401.test(combined)) {
           const exec = opts.ctx?.exec || execKey()
@@ -2376,7 +2381,7 @@ async function pipeWatchAccountCheck(repo, meta, watch) {
   if (!who) return { ok: true, currentWho: null }
   if (via === 'cli') {
     const currentWho = await onHost(exec === 'local' ? null : exec, () =>
-      kind === 'github' ? ghConfigUser(host) : kind === 'gitlab' ? glabConfigUser(host) : null
+      kind === 'github' ? slow(`watch-gh-user|${serviceHost(host)}`, () => ghConfigUser(host), 30_000) : kind === 'gitlab' ? glabConfigUser(host) : null
     )
     return { ok: currentWho === who, currentWho }
   }
@@ -3763,10 +3768,10 @@ const isNoRetry = (e) => e instanceof HoldError || e instanceof BudgetError || i
 // GitHub allows 30 searches a minute; ghSearch enforces the budget's search-only hold.
 async function ghSearch(host, fn) {
   const h = serviceHost(host)
-  const until = budget.holdUntil(h, 'search')
-  if (until > now()) {
+  const hold = budget.activeHold(h, 'search')
+  if (hold) {
     markRefused()
-    throw new HoldError(h, until, 'search')
+    throw new HoldError(h, hold.until, hold.scope)
   }
   try {
     return await fn()
@@ -5223,7 +5228,7 @@ function evalPerm(it, v) {
   return v.level >= (rule ? rule.merge : 30)
 }
 async function fetchPermValue(it, ctx, startClearGen) {
-  const { w, via } = await itemTarget(it)
+  const { w, via } = await itemTarget(it, ctx)
   if (w.kind === 'bitbucket') {
     const r = await forgeApi(w, 'GET', `/user/permissions/repositories?q=${encodeURIComponent(`repository.full_name="${w.path}"`)}`, { ctx, startClearGen }).catch(() => null)
     const perm = r?.values?.[0]?.permission
@@ -5753,7 +5758,7 @@ async function reviewsListUncached(orca, repo, { page = 1, mergedOnly = false, m
 }
 
 /** A review item as an API target, and how to reach it (gh/glab or the saved Git login). */
-async function itemTarget(it) {
+async function itemTarget(it, ctx) {
   const host = String(it.host || (it.provider === 'github' ? 'github.com' : ''))
   if (!/^[\w.-]+(:\d+)?$/.test(host)) throw new GitError('bad host')
   const w = { kind: FORGES.includes(it.provider) ? it.provider : 'gitlab', host, hostname: host.replace(/:\d+$/, ''), protocol: it.protocol === 'http' ? 'http' : 'https', path: '' }
@@ -5771,7 +5776,14 @@ async function itemTarget(it) {
     if (!Number.isInteger(+it.projectId) || !Number.isInteger(+it.number)) throw new GitError('bad merge request')
     w.mr = `projects/${+it.projectId}/merge_requests/${+it.number}`
   }
-  const via = await viaFor(w, undefined, it.via === 'git' ? 'git' : undefined)
+  let via
+  if (ctx) {
+    if (ctx.via === 'cli') via = (await cliSignedIn(w.kind, w.host)) ? 'cli' : null
+    else if (ctx.via === 'git') via = (await hasGitLogin(w)) ? 'git' : null
+    else via = null
+  } else {
+    via = await viaFor(w, undefined, it.via === 'git' ? 'git' : undefined)
+  }
   if (!via) throw new GitError(w.kind === 'bitbucket' ? `There is no saved Git login for ${host}: save your Bitbucket user name and an API token in Git` : `Neither ${cliFor(w.kind)} nor a saved Git login can reach ${host}`)
   return { w, via }
 }
@@ -5781,7 +5793,7 @@ const cliFail = (r, what) => new GitError((r.stderr || r.stdout).trim() || what)
 async function reviewApprovals(it, ctx, startClearGen) {
   // Bitbucket: its list already said (from the participants)
   if (it.provider === 'bitbucket') return it.approvedCount == null ? null : { myApproved: !!it.myApproved, approvedCount: it.approvedCount, approvalsRequired: null }
-  const { w, via } = await itemTarget(it)
+  const { w, via } = await itemTarget(it, ctx)
   if (w.kind === 'github') {
     const list = await forgeCall(w, via, 'GET', `/repos/${w.path}/pulls/${w.number}/reviews?per_page=100`, undefined, undefined, ctx, ctx ? `github:reviews:${w.path}#${w.number}` : undefined, undefined, startClearGen)
     const latest = new Map()
@@ -6562,7 +6574,7 @@ async function ciStatus(repo, { ref = 'HEAD' } = {}) {
 /** CI state and finish time of one review item (pull/merge request head). */
 async function reviewCi(it, ctx, startClearGen) {
   if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
-  const { w, via } = await itemTarget(it)
+  const { w, via } = await itemTarget(it, ctx)
   if (startClearGen !== undefined && cacheClearGen !== startClearGen) throw clearedError()
   if (w.kind === 'bitbucket') {
     const r = await forgeApi(w, 'GET', `${bbPr(w.path, w.number)}/statuses?pagelen=100`, { ctx, startClearGen })
@@ -7711,13 +7723,13 @@ async function listRead(ctx, id, fetch, { force = false, maxAge, composeOnly = f
     }
   }
   const holdScope = ctx.kind === 'github' && (id.startsWith('github:search:') || id.startsWith('github:cli:')) ? 'search' : 'host'
-  const heldUntil = budget.holdUntil(ctx.host, holdScope)
-  if (heldUntil > now()) {
+  const hold = budget.activeHold(ctx.host, holdScope)
+  if (hold) {
     const entry = cache.get(key)
     if (entry !== null) {
       return { value: entry.value, at: entry.at, failed: entry.failed, fromCache: true, refresh: null, key }
     }
-    throw new HoldError(ctx.host, heldUntil, holdScope)
+    throw new HoldError(ctx.host, hold.until, hold.scope)
   }
   const denied = listDeniedErrors.get(key)
   if (denied) {

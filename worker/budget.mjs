@@ -19,7 +19,12 @@ const COUNT_KEY = 'bb.count'
 
 export class HoldError extends Error {
   constructor(host, until, scope = 'host') {
-    super(`${host} asked Git Control to wait. Requests resume at ${new Date(until).toLocaleTimeString()}.`)
+    const time = new Date(until).toLocaleTimeString()
+    super(
+      scope === 'search'
+        ? `${host} asked Git Control to pause search requests. Search resumes at ${time}.`
+        : `${host} asked Git Control to wait. Requests resume at ${time}.`
+    )
     this.name = 'HoldError'
     this.host = host
     this.until = until
@@ -342,16 +347,20 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
     else s.step = 0
   }
 
-  function holdUntil(rawHost, scope = 'host') {
+  function activeHold(rawHost, scope = 'host') {
     const s = hostState.get(normalizeHost(rawHost))
-    if (!s) return 0
+    if (!s) return null
     const t = now()
     const hostHold = s.until > t ? s.until : 0
     if (scope === 'search') {
       const searchHold = s.searchUntil > t ? s.searchUntil : 0
-      return Math.max(hostHold, searchHold)
+      if (searchHold > hostHold) return { until: searchHold, scope: 'search' }
     }
-    return hostHold
+    return hostHold ? { until: hostHold, scope: 'host' } : null
+  }
+
+  function holdUntil(rawHost, scope = 'host') {
+    return activeHold(rawHost, scope)?.until || 0
   }
 
   function holds() {
@@ -406,7 +415,8 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
       const keep = []
       for (const w of q) {
         if (heldScope === 'host' || w.scope === heldScope) {
-          w.reject(new HoldError(host, until, w.scope))
+          const hold = activeHold(host, w.scope)
+          w.reject(new HoldError(host, hold ? hold.until : until, hold ? hold.scope : heldScope))
         } else {
           keep.push(w)
         }
@@ -421,9 +431,9 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
     while (lane.inFlight < MAX_IN_FLIGHT) {
       const w = lane.userQueue.shift() || lane.bgQueue.shift()
       if (!w) break
-      const held = holdUntil(host, w.scope)
-      if (held > 0) {
-        w.reject(new HoldError(host, held, w.scope))
+      const hold = activeHold(host, w.scope)
+      if (hold) {
+        w.reject(new HoldError(host, hold.until, hold.scope))
         continue
       }
       lane.inFlight++
@@ -574,8 +584,8 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
   async function run(rawHost, fn, { scope = 'host', who: rawWho, hourly } = {}) {
     const host = normalizeHost(rawHost)
     const who = typeof rawWho === 'string' && rawWho.length > 0 ? normalizeWho(rawWho) : ''
-    const held = holdUntil(host, scope)
-    if (held > 0) throw new HoldError(host, held, scope)
+    const hold = activeHold(host, scope)
+    if (hold) throw new HoldError(host, hold.until, hold.scope)
 
     const bg = isBackground()
     const trackHourly = bg && who.length > 0 && typeof hourly === 'number'
@@ -591,10 +601,10 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
         const queue = bg ? lane.bgQueue : lane.userQueue
         queue.push({ scope, resolve, reject })
       })
-      const heldNow = holdUntil(host, scope)
-      if (heldNow > 0) {
+      const holdNow = activeHold(host, scope)
+      if (holdNow) {
         release(host)
-        throw new HoldError(host, heldNow, scope)
+        throw new HoldError(host, holdNow.until, holdNow.scope)
       }
       if (trackHourly && count(who) >= hourly) {
         release(host)
@@ -615,6 +625,7 @@ export function createBudget({ now = () => Date.now(), storageGet, storageSet, l
     noteLimit,
     noteOk,
     holdUntil,
+    activeHold,
     holds,
     _tick,
     run,

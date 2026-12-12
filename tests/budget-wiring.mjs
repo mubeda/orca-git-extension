@@ -1733,6 +1733,128 @@ await check('K10.5 handler wrapper awaits ready before calling handler', async (
   }
 })
 
+// H1: worker callers (forgeApi, ghSearch, listRead) pass the refusing hold's scope and message for search, host, and both holds
+await check('H1 worker callers report refusing hold scope and message for search and host holds', async () => {
+  let t = T0
+  const fmt = (ms) => new Date(ms).toLocaleTimeString()
+  const srv = await startServer((rq, rs, u, send) => {
+    if (u.pathname === '/user') return send(200, { login: 'me' })
+    if (u.pathname === '/search/issues') return send(200, { items: [] })
+    send(200, [])
+  })
+  const repo = makeRepo('gh-h1', 'https://github.com/o/r.git')
+  setCredHost('https://github.com')
+  process.env.GITX_API_KIND = 'github'
+  process.env.GITX_API_BASE = `http://127.0.0.1:${srv.port}`
+  const { mod, handlers } = await startWorker({ clock: () => t })
+  const w = { kind: 'github', host: 'github.com', hostname: 'github.com', protocol: 'https', path: 'o/r' }
+  try {
+    // 1. Search-only hold: forgeApi(/search/issues) and reviews.list report search hold wording
+    const searchOnly = t + 60_000
+    mod._test.budget.noteLimit('github.com', { until: searchOnly, scope: 'search' })
+    let errSearchApi = null
+    try {
+      await mod._test.forgeApi(w, 'GET', '/search/issues?q=is:pr')
+    } catch (e) {
+      errSearchApi = e
+    }
+    assert(
+      errSearchApi &&
+        errSearchApi.scope === 'search' &&
+        errSearchApi.until === searchOnly &&
+        errSearchApi.message === `github.com asked Git Control to pause search requests. Search resumes at ${fmt(searchOnly)}.`,
+      `forgeApi search-only mismatch: scope=${errSearchApi?.scope} until=${errSearchApi?.until} msg=${errSearchApi?.message}`
+    )
+    const revSearchOnly = await handlers['reviews.list']({ repo, fresh: true })
+    assert(
+      revSearchOnly.errors.some((e) => e.includes(`github.com asked Git Control to pause search requests. Search resumes at ${fmt(searchOnly)}.`)),
+      `reviews.list search-only mismatch: ${JSON.stringify(revSearchOnly.errors)}`
+    )
+
+    // 2. Host hold longer than search hold (both active at once): search paths report host-wide wording with host hold's time
+    const hostLong = t + 180_000
+    mod._test.budget.noteLimit('github.com', { until: hostLong, scope: 'host' })
+    let errHostApi = null
+    try {
+      await mod._test.forgeApi(w, 'GET', '/search/issues?q=is:pr')
+    } catch (e) {
+      errHostApi = e
+    }
+    assert(
+      errHostApi &&
+        errHostApi.scope === 'host' &&
+        errHostApi.until === hostLong &&
+        errHostApi.message === `github.com asked Git Control to wait. Requests resume at ${fmt(hostLong)}.`,
+      `forgeApi host-over-search mismatch: scope=${errHostApi?.scope} until=${errHostApi?.until} msg=${errHostApi?.message}`
+    )
+    const revHostLong = await handlers['reviews.list']({ repo, fresh: true })
+    assert(
+      revHostLong.errors.some((e) => e.includes(`github.com asked Git Control to wait. Requests resume at ${fmt(hostLong)}.`)) &&
+        !revHostLong.errors.some((e) => e.includes('pause search requests')),
+      `reviews.list host-over-search mismatch: ${JSON.stringify(revHostLong.errors)}`
+    )
+
+    // 3. Search hold longer than host hold (both active at once): non-search gets host hold/time, search gets search hold/time
+    const searchLong = t + 300_000
+    mod._test.budget.noteLimit('github.com', { until: searchLong, scope: 'search' })
+    let errNonSearch = null
+    try {
+      await mod._test.forgeApi(w, 'GET', '/user')
+    } catch (e) {
+      errNonSearch = e
+    }
+    assert(
+      errNonSearch &&
+        errNonSearch.scope === 'host' &&
+        errNonSearch.until === hostLong &&
+        errNonSearch.message === `github.com asked Git Control to wait. Requests resume at ${fmt(hostLong)}.`,
+      `forgeApi non-search with longer search hold mismatch: scope=${errNonSearch?.scope} until=${errNonSearch?.until} msg=${errNonSearch?.message}`
+    )
+    let errSearchLong = null
+    try {
+      await mod._test.forgeApi(w, 'GET', '/search/issues?q=is:pr')
+    } catch (e) {
+      errSearchLong = e
+    }
+    assert(
+      errSearchLong &&
+        errSearchLong.scope === 'search' &&
+        errSearchLong.until === searchLong &&
+        errSearchLong.message === `github.com asked Git Control to pause search requests. Search resumes at ${fmt(searchLong)}.`,
+      `forgeApi search with longer search hold mismatch: scope=${errSearchLong?.scope} until=${errSearchLong?.until} msg=${errSearchLong?.message}`
+    )
+  } finally {
+    await mod._test.stop()
+  }
+
+  // 4. Cached cold path (listRead) also uses the refusing hold's scope and wording
+  delete process.env.GITX_CACHE
+  process.env.GITX_CACHE_DIR = path.join(W, 'cache-h1')
+  const wCached = await startWorker({ storage: new Map(), clock: () => t })
+  try {
+    const searchOnly = t + 60_000
+    wCached.mod._test.budget.noteLimit('github.com', { until: searchOnly, scope: 'search' })
+    const revSearch = await wCached.handlers['reviews.list']({ repo, fresh: true })
+    assert(
+      revSearch.errors.some((e) => e.includes(`github.com asked Git Control to pause search requests. Search resumes at ${fmt(searchOnly)}.`)),
+      `listRead search-only mismatch: ${JSON.stringify(revSearch.errors)}`
+    )
+    const hostLong = t + 180_000
+    wCached.mod._test.budget.noteLimit('github.com', { until: hostLong, scope: 'host' })
+    const revHost = await wCached.handlers['reviews.list']({ repo, fresh: true })
+    assert(
+      revHost.errors.some((e) => e.includes(`github.com asked Git Control to wait. Requests resume at ${fmt(hostLong)}.`)) &&
+        !revHost.errors.some((e) => e.includes('pause search requests')),
+      `listRead host-over-search mismatch: ${JSON.stringify(revHost.errors)}`
+    )
+  } finally {
+    delete process.env.GITX_CACHE_DIR
+    process.env.GITX_CACHE = 'off'
+    await wCached.mod._test.stop()
+    await srv.close()
+  }
+})
+
 console.log(`budget-wiring: ${fails ? `${fails} failed` : 'all passed'}`)
 try {
   fs.rmSync(W, { recursive: true, force: true })

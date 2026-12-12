@@ -112,6 +112,22 @@ try {
     const wrSym = await op('worktreeRemove', { path: path.join(wtLink, 'wt-sym'), deleteBranch: true })
     ok(wrSym.removed && !wrSym.alreadyGone && !g(repo, 'worktree', 'list').includes('wt-sym') && !g(repo, 'branch', '--list', 'wt-sym-b'), 'worktreeRemove through symlink removes worktree', JSON.stringify(wrSym))
   }
+  const wtA = path.join(W, 'wt-a')
+  const wtB = path.join(W, 'wt-b')
+  g(repo, 'worktree', 'add', '-b', 'wt-a-b', wtA)
+  g(repo, 'worktree', 'add', '-b', 'wt-b-b', wtB)
+  g(repo, 'worktree', 'remove', wtA)
+  let linkedLeaf = false
+  try {
+    fs.symlinkSync(wtB, wtA, 'junction')
+    linkedLeaf = true
+  } catch (x) {
+    console.log('SKIP worktreeRemove leaf symlink', x.message)
+  }
+  if (linkedLeaf) {
+    const wrLeaf = await op('worktreeRemove', { path: wtA, deleteBranch: true })
+    ok(wrLeaf.removed && wrLeaf.alreadyGone && g(repo, 'worktree', 'list').includes('wt-b') && fs.existsSync(wtB) && !!g(repo, 'branch', '--list', 'wt-b-b'), 'worktreeRemove does not follow leaf symlink to another worktree', JSON.stringify(wrLeaf))
+  }
   const wrGone = await op('worktreeRemove', { path: path.join(W, 'no-such-wt') })
   ok(wrGone.removed && wrGone.alreadyGone, 'worktreeRemove reports alreadyGone when really gone', JSON.stringify(wrGone))
   // workPath escape

@@ -4320,7 +4320,7 @@ await check('X2 visible watch detects CLI account switch with no service request
         srv.state.pipes[i].commitTitle = `Account B pipeline ${i + 1}`
       }
       srv.resetCounts()
-      t += 10_000
+      t += 30_000
 
       const waB = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'tab-x2' })
       assert(waB?.ok === true && waB.at === null, `expected watch to answer at: null after account switch, got ${JSON.stringify(waB)}`)
@@ -4398,6 +4398,98 @@ await check('X2 visible watch detects CLI account switch with no service request
       w.restoreEnv()
       await srv.close()
     }
+  }
+})
+
+// X6: visible watch shares one gh config get user lookup per machine and host for 30 seconds; list reads stay fresh
+await check('X6 visible watch caches gh config get user for 30 seconds and list reads stay fresh', async () => {
+  let t = T0
+  const srv = createPipesServer('github', { count: 2, runningCount: 0 })
+  for (let i = 0; i < srv.state.pipes.length; i++) {
+    srv.state.pipes[i].id = 501 + i
+    srv.state.pipes[i].commitTitle = `Ana pipeline ${i + 1}`
+  }
+  await srv.listen()
+  const { apiBase } = providerEnv('github', srv)
+  const repo = makeRepo('x6-gh', 'https://github.com/o/r.git', 'github')
+  writeCreds()
+  const userFile = path.join(W, 'cli-user-x6-gh.txt')
+  fs.writeFileSync(userFile, 'ana')
+  const cliLog = path.join(W, 'cli-log-x6-gh.jsonl')
+  fs.writeFileSync(cliLog, '')
+  const countConfigUser = () =>
+    fs
+      .readFileSync(cliLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((e) => e && e.event === 'start' && Array.isArray(e.args) && e.args[0] === 'config' && e.args[1] === 'get' && e.args[2] === 'user').length
+  const cacheDir = newCacheDir('x6-gh')
+  const storage = new Map()
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    env: {
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: apiBase,
+      FAKE_FORGE_CLI_USER_FILE: userFile,
+      FAKE_FORGE_CLI_LOG: cliLog
+    }
+  })
+  try {
+    const rA = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(rA.items.length === 2 && rA.cache?.stored === true, 'initial load stored Account A rows')
+
+    // Reset CLI log and issue 6 watch pings from 2 surface ids within 30 seconds (first 2 concurrent)
+    fs.writeFileSync(cliLog, '')
+    const [p1, p2] = await Promise.all([
+      w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' }),
+      w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-2' })
+    ])
+    t += 10_000
+    const p3 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    const p4 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-2' })
+    t += 10_000
+    const p5 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    const p6 = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-2' })
+    for (const p of [p1, p2, p3, p4, p5, p6]) {
+      assert(p?.ok === true && p.at === rA.cache.at, `expected cached at ${rA.cache.at}, got ${JSON.stringify(p)}`)
+    }
+    const within30 = countConfigUser()
+    assert(within30 === 1, `expected 1 config get user across 6 pings within 30s, got ${within30}`)
+
+    // After 30 seconds, switch account to bob: next ping runs one more lookup and detects switch
+    fs.writeFileSync(userFile, 'bob')
+    for (let i = 0; i < srv.state.pipes.length; i++) {
+      srv.state.pipes[i].id = 601 + i
+      srv.state.pipes[i].commitTitle = `Bob pipeline ${i + 1}`
+    }
+    t = T0 + 30_000
+    const waAfter = await w.handlers['pipelines.watch']({ repo, visible: true, id: 'surf-1' })
+    assert(waAfter?.ok === true && waAfter.at === null, `expected watch to detect switch after 30s, got ${JSON.stringify(waAfter)}`)
+    const after30 = countConfigUser()
+    assert(after30 === 2, `expected 2 total config get user calls after 30s, got ${after30}`)
+
+    // List read keeps its own fresh lookup even within 30 seconds of a watch lookup
+    const rB = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(rB.items.every((x) => x.title.startsWith('Bob')), 'loaded Bob rows')
+    fs.writeFileSync(userFile, 'carol')
+    for (let i = 0; i < srv.state.pipes.length; i++) {
+      srv.state.pipes[i].id = 701 + i
+      srv.state.pipes[i].commitTitle = `Carol pipeline ${i + 1}`
+    }
+    t = T0 + 35_000
+    const beforeList = countConfigUser()
+    const rC = await w.handlers.git({ op: 'pipelines', repo, args: { all: true } })
+    assert(countConfigUser() > beforeList, 'list read must run a fresh config get user lookup')
+    assert(rC.items.every((x) => x.title.startsWith('Carol')), `expected Carol rows from fresh lookup, got ${JSON.stringify(rC.items.map((x) => x.title))}`)
+  } finally {
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
   }
 })
 

@@ -4888,6 +4888,120 @@ await check('C7 poll due test uses attempt start time when response delay exceed
   }
 })
 
+// X4: detail fetches with a ctx use only ctx.via and never fall back to another sign-in path
+await check('X4 detail fetch with ctx never falls back to saved Git login when CLI disappears', async () => {
+  let t = T0
+  let cliAuthed = true
+  let holdSearch = true
+  const heldSearches = []
+  let onSearchHeld = null
+  const searchHeld = new Promise((r) => (onSearchHeld = r))
+  const srv = await startServer((rq, rs, u, send) => {
+    if (u.pathname === '/__hold-auth') return send(cliAuthed ? 200 : 401, { ok: cliAuthed })
+    const auth = String(rq.headers.authorization || '')
+    if (u.pathname === '/user') return send(200, { login: auth.includes('TOK_BOB_X4') ? 'bob' : 'ana' })
+    if (u.pathname === '/search/issues') {
+      const reply = () => {
+        const isMerged = /is:merged/i.test(u.searchParams.get('q') || '')
+        if (isMerged) return send(200, { items: [] })
+        send(200, {
+          items: [
+            {
+              html_url: 'https://github.com/o/r/pull/42',
+              number: 42,
+              title: 'Ana PR 42',
+              repository_url: 'https://api.github.com/repos/o/r',
+              user: { login: 'ana' },
+              updated_at: '2026-12-01T10:00:00Z',
+              state: 'open',
+              draft: false,
+              labels: [],
+              comments: 0,
+              assignees: []
+            }
+          ]
+        })
+      }
+      if (holdSearch) {
+        heldSearches.push(reply)
+        onSearchHeld?.()
+        onSearchHeld = null
+        return
+      }
+      return reply()
+    }
+    if (u.pathname === '/repos/o/r/pulls/42') return send(200, { number: 42, head: { sha: 'sha42' }, statusCheckRollup: [{ conclusion: 'SUCCESS', completedAt: '2026-12-01T10:01:00Z' }] })
+    if (u.pathname === '/repos/o/r/commits/sha42/check-runs') return send(200, { check_runs: [{ conclusion: 'success', completed_at: '2026-12-01T10:01:00Z' }] })
+    if (u.pathname === '/repos/o/r/commits/sha42/status') return send(200, { statuses: [] })
+    if (u.pathname === '/repos/o/r/pulls/42/reviews') return send(200, [{ user: { login: 'bob' }, state: 'APPROVED' }])
+    if (u.pathname === '/repos/o/r') return send(200, { permissions: { push: true } })
+    send(200, [])
+  })
+  const repo = makeRepo('x4', 'https://github.com/o/r.git', 'github')
+  writeCreds([{ origin: 'https://github.com', user: 'bob', token: 'TOK_BOB_X4' }])
+  const userFile = path.join(W, 'x4-gh-user.txt')
+  fs.writeFileSync(userFile, 'ana\n')
+  const cacheDir = newCacheDir('x4')
+  const storage = new Map()
+  const w = await startWorker({
+    storage,
+    cacheDir,
+    clock: () => t,
+    inboxInterval: 180_000,
+    env: {
+      GITX_API_BASE: `http://127.0.0.1:${srv.port}`,
+      GIT_CONTROL_GH_BIN: FAKE_CLI,
+      FAKE_FORGE_KIND: 'github',
+      FAKE_FORGE_URL: `http://127.0.0.1:${srv.port}`,
+      FAKE_FORGE_CLI_USER_FILE: userFile,
+      FAKE_FORGE_CLI_HOLD_AUTH: `http://127.0.0.1:${srv.port}/__hold-auth`
+    }
+  })
+  let holdTimer = null
+  try {
+    const listP = w.handlers['reviews.list']({ repo })
+    await Promise.race([
+      searchHeld,
+      new Promise((_, rej) => {
+        holdTimer = setTimeout(() => rej(new Error('timed out waiting for held list request')), 5000)
+      })
+    ])
+    clearTimeout(holdTimer)
+    holdTimer = null
+
+    // CLI login disappears before details are fetched (past toolMemo TTL so cliSignedIn re-checks)
+    cliAuthed = false
+    t += 61_000
+    holdSearch = false
+    for (const fn of heldSearches.splice(0)) fn()
+
+    await listP
+
+    const bobReqs = srv.log.filter((x) => String(x.headers.authorization || '').includes('TOK_BOB_X4'))
+    assert(bobReqs.length === 0, `expected 0 detail requests with B's token, got ${bobReqs.length}: ${JSON.stringify(bobReqs.map((x) => x.path))}`)
+
+    const mrKeyA = JSON.stringify(['local', 'github.com', 'cli:ana', 'mr', 'https://github.com/o/r/pull/42'])
+    const permKeyA = JSON.stringify(['local', 'github.com', 'cli:ana', 'perm', 'o/r'])
+    const mrRec = w.mod._test.cache.get(mrKeyA)
+    const permRec = w.mod._test.cache.get(permKeyA)
+    assert(mrRec === null, `expected nothing stored under A's mr key, got ${JSON.stringify(mrRec)}`)
+    assert(permRec === null, `expected nothing stored under A's perm key, got ${JSON.stringify(permRec)}`)
+
+    const h = { kind: 'github', host: 'github.com', protocol: 'https', path: 'o/r' }
+    const ctxB = await w.mod._test.ctxFor(h, null, 'git')
+    const ctxA = await w.mod._test.ctxFor(h, null, 'cli')
+    assert(ctxB && !w.mod._test.hostBlocked(ctxB), 'B login must not be blocked')
+    assert(ctxA && !w.mod._test.hostBlocked(ctxA), 'A login must not be blocked')
+  } finally {
+    if (holdTimer) clearTimeout(holdTimer)
+    holdSearch = false
+    for (const fn of heldSearches.splice(0)) fn()
+    await w.mod._test.stop()
+    w.restoreEnv()
+    await srv.close()
+  }
+})
+
 console.log(`inbox-cache: ${fails ? `${fails} failed` : 'all passed'}`)
 try {
   fs.rmSync(W, { recursive: true, force: true })
