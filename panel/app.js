@@ -216,8 +216,8 @@ function pluginUpdated() {
   document.body.prepend(bar)
 }
 const NET_OPS = new Set(['fetch', 'pull', 'push', 'remoteBranchDelete', 'tagPush', 'worktreeAdd', 'commit', 'pipelines', 'pipelineJobs', 'jobLog', 'pipelineAct'])
-const call = (op, args = {}) =>
-  request('git', { op, repo: state.repo, args }, NET_OPS.has(op) ? 120000 : 30000)
+const call = (op, args = {}, repo = state.repo) =>
+  request('git', { op, repo, args }, NET_OPS.has(op) ? 120000 : 30000)
 
 /* =========================================================================
    state
@@ -546,6 +546,7 @@ function menu(anchor, items, parent = null) {
     root.closeChild?.()
     root.remove()
     root.cleanup?.()
+    scheduleFollowFocus()
   }
   if (!parent) el.dispose = () => el.closeAll()
   el.parentMenu = parent
@@ -663,7 +664,21 @@ function setBusy(delta) {
   state.busy += delta
   let bar = $('.loading')
   if (state.busy > 0 && !bar) $('#main').prepend(h('div', { class: 'loading' }))
-  if (state.busy <= 0) bar?.remove()
+  if (state.busy <= 0) {
+    bar?.remove()
+    if (!followHold) scheduleFollowFocus()
+  }
+}
+/** Hold automatic workspace switching for the whole length of an action without touching state.busy. */
+let followHold = 0
+async function holdFollow(fn) {
+  followHold++
+  try {
+    return await fn()
+  } finally {
+    followHold--
+    if (followHold === 0) scheduleFollowFocus()
+  }
 }
 
 /**
@@ -688,35 +703,38 @@ async function openLink(url) {
   }
 }
 /** Run an op with a spinner and error toast, then refresh. Returns the result, or undefined on failure. */
-async function run(op, args, { success, refresh = true, quiet = false } = {}) {
-  const t0 = Date.now()
-  setBusy(1)
-  setWorking(op, true)
-  // fetch, pull and push say what they changed once the view is fresh ("3 new commits", "up to date")
-  const before = SYNC_NOTE[op] && state.status ? { oid: state.status.oid, ahead: state.status.ahead || 0, behind: state.status.behind || 0, upstream: state.status.upstream } : null
-  let ok = false
-  try {
-    const out = await call(op, args)
-    ok = true
-    if (success && !before) toast(success)
-    else if (!before && !quiet && typeof out === 'string' && out.trim() && NET_OPS.has(op)) toast(out.trim().split('\n').slice(-3).join('\n'))
-    return out ?? ''
-  } catch (e) {
-    const msg = e?.message || String(e)
-    // A conflict is a normal step, not a failure: say what happens next instead of git's error text.
-    const files = [...msg.matchAll(/CONFLICT \([^)]*\): (?:Merge conflict in )?(\S+)/g)].map((m) => m[1])
-    if (files.length || /fix conflicts and then commit|could not apply|after resolving the conflicts/i.test(msg))
-      toast(files.length > 1 ? t('{n} files changed on both sides. Pick what to keep in each, then commit.', { n: files.length }) : files.length ? t('{n} file changed on both sides. Pick what to keep in each, then commit.', { n: files.length }) : t('Some files changed on both sides. Pick what to keep in each, then commit.'), 'ok', 7000)
-    else toast(msg, 'error')
-    return undefined
-  } finally {
-    setBusy(-1)
-    if (refresh) await refreshAll()
-    if (ok && (op === 'push' || op === 'tagPush' || args?.push)) loadBranchMr({ force: true }) // the merge request may exist now
-    setWorking(op, false, ok)
-    if (ok && before) toast(SYNC_NOTE[op](before, state.status || {}, success, args || {}))
-    cmdNote(t0)
-  }
+async function run(op, args, { success, refresh = true, quiet = false, repo = state.repo } = {}) {
+  const targetRepo = repo
+  return holdFollow(async () => {
+    const t0 = Date.now()
+    setBusy(1)
+    setWorking(op, true)
+    // fetch, pull and push say what they changed once the view is fresh ("3 new commits", "up to date")
+    const before = SYNC_NOTE[op] && state.status && state.repo === targetRepo ? { oid: state.status.oid, ahead: state.status.ahead || 0, behind: state.status.behind || 0, upstream: state.status.upstream } : null
+    let ok = false
+    try {
+      const out = await call(op, args, targetRepo)
+      ok = true
+      if (success && !before) toast(success)
+      else if (!before && !quiet && typeof out === 'string' && out.trim() && NET_OPS.has(op)) toast(out.trim().split('\n').slice(-3).join('\n'))
+      return out ?? ''
+    } catch (e) {
+      const msg = e?.message || String(e)
+      // A conflict is a normal step, not a failure: say what happens next instead of git's error text.
+      const files = [...msg.matchAll(/CONFLICT \([^)]*\): (?:Merge conflict in )?(\S+)/g)].map((m) => m[1])
+      if (files.length || /fix conflicts and then commit|could not apply|after resolving the conflicts/i.test(msg))
+        toast(files.length > 1 ? t('{n} files changed on both sides. Pick what to keep in each, then commit.', { n: files.length }) : files.length ? t('{n} file changed on both sides. Pick what to keep in each, then commit.', { n: files.length }) : t('Some files changed on both sides. Pick what to keep in each, then commit.'), 'ok', 7000)
+      else toast(msg, 'error')
+      return undefined
+    } finally {
+      setBusy(-1)
+      if (refresh && state.repo === targetRepo) await refreshAll()
+      if (ok && state.repo === targetRepo && (op === 'push' || op === 'tagPush' || args?.push)) loadBranchMr({ force: true }) // the merge request may exist now
+      setWorking(op, false, ok)
+      if (ok && before && state.repo === targetRepo) toast(SYNC_NOTE[op](before, state.status || {}, success, args || {}))
+      cmdNote(t0)
+    }
+  })
 }
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`
 const SYNC_NOTE = {
@@ -771,10 +789,10 @@ const folderKey = (p) => 'folderRepo:' + String(p).replace(/\\/g, '/').toLowerCa
 /** Switch to another repository of the open folder; remembered for that folder. */
 function pickFolderRepo(p) {
   if (!state.folder || sameRepoPath(p, state.repo || '')) return
+  closeOverlays()
   store.set(folderKey(state.folder.path), p)
   setRepo(p)
   renderFolderBar()
-  renderAll()
   refreshAll()
 }
 /**
@@ -810,7 +828,12 @@ function renderFolderBar() {
   ].filter(Boolean))
 }
 
-async function resolveRepo() {
+async function resolveRepo({ explicit = false, fromFollow = false } = {}) {
+  if (!explicit && fromFollow && state.repo && isFollowBlocked()) {
+    if (!(state.pinned || (IN_TAB && docRepo))) pendingFollowFocus = true
+    return false
+  }
+  const pinnedAtStart = state.pinned
   if (IN_TAB && !docRepo) {
     // The tab's file names the repository it was opened from: a fallback when focus is unknown.
     try {
@@ -833,15 +856,30 @@ async function resolveRepo() {
   // The sidebar panel follows whatever is focused.
   let target = state.pinned || (IN_TAB ? docRepo || res.focused : res.focused)
   // a folder that is not a repository but holds some (ABC with A, B, C): show the one used there last
-  state.folder = null
+  let nextFolder = null
   if (target) {
     const inside = await folderInside(target)
     if (inside && !inside.isRepo && inside.children.length) {
-      state.folder = inside
+      nextFolder = inside
       const last = store.get(folderKey(inside.path), null)
       target = (inside.children.find((c) => sameRepoPath(c.path, last || '')) || inside.children[0]).path
     }
   }
+  if (!explicit) {
+    if (state.repo && (fromFollow ? isFollowBlocked() : isFollowHeld())) {
+      if (nextFolder?.children.some((c) => sameRepoPath(c.path, state.repo))) {
+        state.folder = nextFolder
+        renderFolderBar()
+      } else if (!nextFolder && target === state.repo && state.folder) {
+        state.folder = null
+        renderFolderBar()
+      }
+      if (!(state.pinned || (IN_TAB && docRepo))) pendingFollowFocus = true
+      return false
+    }
+    if (state.pinned && state.pinned !== pinnedAtStart) return false
+  }
+  state.folder = nextFolder
   if (target !== state.repo) setRepo(target)
   renderFolderBar()
   // A Git Control tab file (untitled.gitgraph from the + menu) must never show up as a change.
@@ -849,19 +887,51 @@ async function resolveRepo() {
     ignoredGraphIn.add(target)
     request('repo.ignoreGraphFiles', { repo: target }).catch(() => {})
   }
+  return true
 }
 
+/** In-memory commit draft and amend flag per repository; remote ssh:// paths stay case-sensitive like sameRepoPath. */
+const repoDraftKey = (p) => {
+  const s = String(p || '')
+  if (/^ssh:\/\//.test(s)) return s.replace(/\/+$/, '')
+  return s.replace(/\\/g, '/').toLowerCase()
+}
+const repoDrafts = new Map()
+
 /** Point the view at another repository, showing its last snapshot right away when there is one. */
-function setRepo(p) {
-  // switching projects: the whole page shows a loading skeleton until the new repository answers
-  // (its remembered tab, scroll and open commit still come back once it does)
-  const switching = !!state.repo && !!p && p !== state.repo
-  if (p !== state.repo) (rowCache?.clear(), clearPipesState(), (reviewsShownRepo = null), (reviewsTabMinSeq = 0), (reviewsDrawnSig = null), (reviewsLeftSeq = reviewsSeq))
+function setRepo(p, { paint = true } = {}) {
+  const changed = p !== state.repo
+  if (!changed) return
+  if (state.repo) {
+    if (state.commitDraft || state.amend) repoDrafts.set(repoDraftKey(state.repo), { text: state.commitDraft, amend: state.amend })
+    else repoDrafts.delete(repoDraftKey(state.repo))
+  }
+  renderSeq++
+  closeOverlays()
+  clearTimeout(scrollSaveTimer)
+  rowCache?.clear()
+  clearPipesState()
+  reviewsShownRepo = null
+  reviewsTabMinSeq = 0
+  reviewsDrawnSig = null
+  reviewsLeftSeq = reviewsSeq
+  lastTabRendered = null
+  state.ci = null
+  state.statusError = null
+  state.localNames = null
+  const draft = p ? repoDrafts.get(repoDraftKey(p)) : null
+  state.commitDraft = draft?.text || ''
+  state.amend = Boolean(draft?.amend)
+  state.branchMr = { key: '', at: 0, seq: state.branchMr.seq + 1, pending: false, answer: null }
   state.repo = p
-  state.loadingRepo = switching
+  const s = p && snap.load(p)
+  const hasSnap = Boolean(s?.status)
+  // a repository without a snapshot: show the loading skeleton until the worker answers
+  state.loadingRepo = Boolean(p) && !hasSnap
   state.status = null
   state.refs = null
   resetHistory()
+  state.history.stale = false
   state.history.open = null
   clearSheets()
   if (p) store.set('lastRepo', p)
@@ -873,19 +943,33 @@ function setRepo(p) {
     viewRestore = m.scroll || m.open ? { ...m } : null
   }
   syncPipeWatch()
-  if (switching) {
-    renderTabs()
-    return showLoadingSkeleton()
+  if (state.loadingRepo) {
+    if (paint) {
+      renderTabs()
+      showLoadingSkeleton()
+    }
+    return
   }
-  const s = p && snap.load(p)
-  if (s) {
+  document.body.classList.remove('is-loading-repo')
+  const main = $('#main')
+  if (main) {
+    main.querySelector('.view')?.remove()
+    main.classList.remove('stale')
+    clearTimeout(staleTimer)
+    main.scrollTop = 0
+  }
+  const side = document.getElementById('side')
+  if (side) clear(side)
+  if (hasSnap) {
     state.status = s.status
     state.refs = s.refs
     if (s.all === state.history.all && s.commits?.length && !state.history.search) {
       state.history.commits = s.commits
       state.history.stale = true
+      state.history.fromSnap = true
     }
   }
+  if (paint && (hasSnap || !p)) renderAll()
 }
 
 /** What each repository's view looked like when it was left (tab, scroll, open commit). */
@@ -929,8 +1013,16 @@ const snap = {
     try {
       localStorage.setItem(snap.key(state.repo), JSON.stringify({ status: state.status, refs: state.refs, all: H.all, commits }))
     } catch {}
+  },
+  drop(p) {
+    if (!p) return
+    try {
+      localStorage.removeItem(snap.key(p))
+    } catch {}
   }
 }
+const isGoneRepoError = (msg) =>
+  /not a git repository|\bENOENT\b|no such file or directory|does not exist|cannot find the path|cannot change to|can't cd to|not a directory/i.test(String(msg || ''))
 
 /** Paths on a server (ssh://…) are told apart by case, as Linux does; local ones are not (Windows, macOS). */
 const isRemotePath = (p) => /^ssh:\/\//.test(String(p || ''))
@@ -998,9 +1090,12 @@ repoMenu.draw = (anchor) => {
       label: t('Follow focused workspace'),
       icon: state.pinned ? null : 'check',
       onClick: async () => {
+        closeOverlays()
         state.pinned = null
         store.set('pinnedRepo', null)
-        await resolveRepo()
+        const before = state.repo
+        await resolveRepo({ explicit: true })
+        if (state.repo === before) renderHeader()
         refreshAll()
       }
     },
@@ -1033,10 +1128,12 @@ repoMenu.draw = (anchor) => {
         if (chk.ok) pinRepo(chk.toplevel)
         else if ((await folderInside(r.path.trim()))?.children?.length) {
           // a folder of repositories: open it; its repositories show as tabs
+          closeOverlays()
           state.pinned = r.path.trim()
           if (!IN_TAB) store.set('pinnedRepo', state.pinned)
-          await resolveRepo()
-          renderAll()
+          const before = state.repo
+          await resolveRepo({ explicit: true })
+          if (state.repo === before) renderAll()
           refreshAll()
         } else {
           const init = await confirmBox(t('Not a Git repository'), t('{path}\n\nInitialize a new repository here?', { path: r.path }), 'git init')
@@ -1979,12 +2076,14 @@ function renderHostBadge() {
 function pinRepo(p) {
   // one of the open folder's repositories: stay in the folder (its tabs stay), just switch
   if (state.folder?.children.some((c) => sameRepoPath(c.path, p))) return pickFolderRepo(p)
+  closeOverlays()
   state.folder = null
   renderFolderBar()
   state.pinned = p
   if (!IN_TAB) store.set('pinnedRepo', p)
+  const before = state.repo
   setRepo(p)
-  renderAll()
+  if (state.repo === before) renderHeader()
   refreshAll()
 }
 
@@ -2123,18 +2222,20 @@ function pushMenu(anchor) {
 }
 
 async function quickSwitch(anchor) {
+  const repo = state.repo
   let r
   try {
-    r = await call('refs')
+    r = await holdFollow(() => call('refs', {}, repo))
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   const local = r.local.filter((b) => !b.current).slice(0, 15)
   menu(anchor, [
     { header: t('Switch to') },
-    ...local.map((b) => ({ label: b.name, icon: 'branch', onClick: () => checkout(b.name) })),
+    ...local.map((b) => ({ label: b.name, icon: 'branch', onClick: () => checkout(b.name, { repo }) })),
     local.length ? '-' : null,
-    { label: t('New branch…'), icon: 'plus', onClick: () => newBranch() },
+    { label: t('New branch…'), icon: 'plus', onClick: () => newBranch(undefined, repo) },
     { label: t('All branches'), icon: 'right', onClick: () => setTab('branches') }
   ])
 }
@@ -2244,9 +2345,7 @@ async function refreshAll(full = false) {
   }
   refreshing = (async () => {
     if (full || !state.repo) {
-      const before = state.repo
       await resolveRepo()
-      if (state.repo !== before && state.status) renderAll() // snapshot of the new repo: show it now
     }
     const repo = state.repo
     if (repo) {
@@ -2260,6 +2359,11 @@ async function refreshAll(full = false) {
         state.loadingRepo = false
         prefetchReviews()
       } catch (e) {
+        const msg = String(e?.message || '')
+        if (isGoneRepoError(msg)) snap.drop(repo)
+        else if (!isRemotePath(repo) && /git was not found on PATH/i.test(msg)) {
+          if (await call('configList', { scope: 'global' }).then(() => true, () => false)) snap.drop(repo)
+        }
         if (repo !== state.repo) return
         state.status = null
         state.statusError = e.message
@@ -2358,11 +2462,6 @@ async function renderView({ force = false } = {}) {
   }
   const views = { changes: viewChanges, history: viewHistory, branches: viewBranches, worktrees: viewWorktrees, stash: viewStash, reflog: viewReflog, reviews: viewReviews, pipelines: viewPipelinesTab, repos: viewRepos, settings: viewSettings }
   if (!views[state.tab]) state.tab = 'history'
-  // Nothing on screen yet (first open, no snapshot): show placeholder rows instead of a blank area.
-  if (!main.querySelector('.view') && state.tab !== 'reviews' && state.tab !== 'pipelines') {
-    clear(main).append(h('div', { class: 'view skeleton-list' }, Array.from({ length: 14 }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${35 + ((i * 37) % 45)}%` } })))))
-    if (loading) main.prepend(loading)
-  }
   // Switching tabs: show that tab as it was last time at once (it is replaced as soon as the fresh one
   // is built), or placeholder rows if it takes a moment, so a click never waits on git or the network.
   const snapKey = `${state.repo}|${state.tab}`
@@ -2370,6 +2469,15 @@ async function renderView({ force = false } = {}) {
   // Settings) are fast already and must never show an old copy
   const snapshots = SNAP_TABS.has(state.tab)
   const switching = lastTabRendered !== state.tab
+  const instant = state.tab === 'changes' || (state.tab === 'history' && state.history.commits.length > 0 && !!state.refs) || (switching && snapshots && tabSnaps.has(snapKey))
+  // Nothing on screen yet (first open, no snapshot): show placeholder rows instead of a blank area.
+  if (!main.querySelector('.view') && !instant && state.tab !== 'reviews' && state.tab !== 'pipelines') {
+    clear(main).append(h('div', { class: 'view skeleton-list' }, Array.from({ length: 14 }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${35 + ((i * 37) % 45)}%` } })))))
+    if (loading) main.prepend(loading)
+  }
+  // Views load asynchronously; when renders overlap, only the newest may land. An older one
+  // (built for another tab, scope or repository) would otherwise replace it.
+  const seq = ++renderSeq
   let placeholder = null
   if (switching && snapshots) {
     const snap = tabSnaps.get(snapKey)
@@ -2383,13 +2491,10 @@ async function renderView({ force = false } = {}) {
       lastTabRendered = state.tab
     } else
       placeholder = setTimeout(() => {
-        if (state.tab !== snapKey.split('|').pop()) return
+        if (seq !== renderSeq || state.tab !== snapKey.split('|').pop()) return
         clear(main).append(h('div', { class: 'view skeleton-list' }, Array.from({ length: 10 }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${35 + ((i * 37) % 45)}%` } })))))
       }, 80)
   }
-  // Views load asynchronously; when renders overlap, only the newest may land. An older one
-  // (built for another tab, scope or repository) would otherwise replace it.
-  const seq = ++renderSeq
   let el
   try {
     el = await views[state.tab]()
@@ -2428,9 +2533,17 @@ function applyViewRestore() {
   if (!m) return
   const main = $('#main')
   if (state.tab === 'history' && !state.history.commits.length) return // wait for the list
+  const wantScroll = Boolean(m.scroll && (m.scrollTab || m.tab) === state.tab)
+  const wantOpen = Boolean(state.tab === 'history' && m.open)
+  if (state.tab === 'history' && state.history.fromSnap) {
+    const maxScroll = Math.max(0, main.scrollHeight - main.clientHeight)
+    const scrollShort = wantScroll && m.scroll > maxScroll + 1
+    const openMissing = wantOpen && !state.history.commits.some((x) => x.hash === m.open)
+    if (scrollShort || openMissing) return // keep restore until the fresh first page lands
+  }
   viewRestore = null
-  if (m.scroll && (m.scrollTab || m.tab) === state.tab) main.scrollTop = m.scroll
-  if (state.tab === 'history' && m.open && dockMode() && !state.sheets.length) {
+  if (wantScroll) main.scrollTop = m.scroll
+  if (wantOpen && dockMode() && !state.sheets.length) {
     const c = state.history.commits.find((x) => x.hash === m.open)
     if (c) openDock(c)
   }
@@ -2440,12 +2553,17 @@ function applyViewRestore() {
 function showLoadingSkeleton() {
   const main = $('#main')
   if (!main) return
+  renderHeader()
+  const rn = document.getElementById('repoName')
+  if (rn) clear(rn).append(h('span', { class: 'skeleton-chip', style: { height: '14px', width: '80px' } }))
   const rows = (n, w0 = 35) => Array.from({ length: n }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${w0 + ((i * 37) % 45)}%` } })))
   clear(main).append(h('div', { class: 'view skeleton-list repo-loading' }, h('div', { class: 'skeleton-bar-row' }, h('span', { class: 'bar wide' }), h('span', { class: 'bar short' })), rows(16)))
   const side = document.getElementById('side')
   if (side) clear(side).append(h('div', { class: 'skeleton-list side-skel' }, rows(6, 40)))
   const bl = document.getElementById('branchLine')
   if (bl) clear(bl).append(h('span', { class: 'skeleton-chip' }))
+  const bn = document.getElementById('banner')
+  if (bn) clear(bn)
   document.body.classList.add('is-loading-repo')
 }
 
@@ -2878,6 +2996,7 @@ function imagePreview(f, images) {
 }
 
 async function showDiff(title, loader, actions = [], hunkActions, images) {
+  const repo = state.repo
   // In the Commit and Stash tabs the diff opens beside the list, not over it.
   const pane = IN_TAB && (state.tab === 'changes' || state.tab === 'stash') ? document.querySelector('#main .diff-pane') : null
   let sheet
@@ -2894,6 +3013,7 @@ async function showDiff(title, loader, actions = [], hunkActions, images) {
   const load = async () => {
     try {
       const text = await loader()
+      if (state.repo !== repo) return
       const body = sheet.el.querySelector('.sheet-body')
       if (!text.trim() && hunkActions) {
         if (sheet.inPane) clear(sheet.el).append(h('div', { class: 'empty' }, t('No changes left in this file')))
@@ -2907,14 +3027,18 @@ async function showDiff(title, loader, actions = [], hunkActions, images) {
             ...a,
             run: async (patch) => {
               if (a.danger && !(await confirmBox(t('Discard this hunk?'), t('The lines go back to how they were. This cannot be undone.'), t('Discard'), true))) return
-              try {
-                await call('applyPatch', { patch, ...a.args })
-                toast(a.done)
-              } catch (e) {
-                toast(e.message, 'error')
-              }
-              await pollStatus(true)
-              load()
+              await holdFollow(async () => {
+                try {
+                  await call('applyPatch', { patch, ...a.args }, repo)
+                  toast(a.done)
+                } catch (e) {
+                  toast(e.message, 'error')
+                }
+                if (state.repo === repo) {
+                  await pollStatus(true)
+                  await load()
+                }
+              })
             }
           })),
           { images }
@@ -3019,6 +3143,7 @@ function fileTree(files, { key, row, dirActions }) {
 }
 
 async function viewChanges() {
+  const repo = state.repo
   const st = state.status
   const conflicts = st.files.filter((f) => f.conflict)
   const staged = st.files.filter((f) => !f.conflict && !f.untracked && f.x !== '.')
@@ -3045,11 +3170,18 @@ async function viewChanges() {
     type: 'checkbox',
     checked: state.amend,
     onChange: async (e) => {
-      state.amend = e.target.checked
-      if (state.amend && !state.commitDraft.trim()) {
-        const last = await call('lastMessage').catch(() => '')
-        state.commitDraft = (last || '').trim()
-        ta.value = state.commitDraft
+      const repo = state.repo
+      const checked = e.target.checked
+      if (checked && !state.commitDraft.trim()) {
+        const last = await call('lastMessage', {}, repo).catch(() => '')
+        if (state.repo !== repo || !e.target.checked) return
+        state.amend = true
+        if (!state.commitDraft.trim()) {
+          state.commitDraft = (last || '').trim()
+          ta.value = state.commitDraft
+        }
+      } else {
+        state.amend = checked
       }
       updateCommitBtn()
     }
@@ -3079,24 +3211,47 @@ async function viewChanges() {
 
   async function doCommit(extra) {
     if (!state.commitDraft.trim()) return
-    const args = { message: state.commitDraft, amend: state.amend, ...extra }
-    if (!staged.length && !state.amend && !extra.allowEmpty) {
+    const wasAmend = state.amend
+    const args = { message: state.commitDraft, amend: wasAmend, ...extra }
+    const needStage = !staged.length && !wasAmend && !extra.allowEmpty
+    if (needStage) {
       if (!unstaged.length) return
       // Nothing staged: stage everything first, the usual "commit all".
       if (!(await confirmBox(t('Nothing staged'), t('Stage all changes and commit them?'), t('Stage all & commit')))) return
-      await call('stageAll').catch((e) => toast(e.message, 'error'))
     }
-    if (!state.amend && !(await preCommitCheck())) return
-    const out = await run('commit', args, { success: extra.push || !state.amend ? undefined : t('Amended'), quiet: true })
-    // forgot a file or a typo? one click puts the last commit back in the box to amend
-    if (out !== undefined && !extra.push && !state.amend) toast(t('Committed'), 'ok', 8000, { label: t('Amend'), run: () => ((state.amend = true), call('lastMessage').then((m) => ((state.commitDraft = m || ''), setTab('changes'), renderView({ force: true })), () => setTab('changes'))) })
-    if (extra.push && out !== undefined) out?.pushError ? toast(t('Committed, but the push failed: {error}', { error: out.pushError }), 'error') : toast(t('Committed and pushed'))
-    if (out !== undefined) {
-      state.commitDraft = ''
-      state.amend = false
-      resetHistory()
-      refreshAll()
-    }
+    await holdFollow(async () => {
+      if (needStage) await call('stageAll', {}, repo).catch((e) => toast(e.message, 'error'))
+      if (!wasAmend && !(await preCommitCheck(repo))) return
+      const out = await run('commit', args, { success: extra.push || !wasAmend ? undefined : t('Amended'), quiet: true, repo })
+      // forgot a file or a typo? one click puts the last commit back in the box to amend
+      if (out !== undefined && !extra.push && !wasAmend)
+        toast(t('Committed'), 'ok', 8000, {
+          label: t('Amend'),
+          run: () => {
+            if (state.repo !== repo) return
+            call('lastMessage', {}, repo).then(
+              (m) => {
+                if (state.repo !== repo) return
+                state.amend = true
+                state.commitDraft = m || ''
+                setTab('changes')
+                renderView({ force: true })
+              },
+              () => state.repo === repo && setTab('changes')
+            )
+          }
+        })
+      if (extra.push && out !== undefined) out?.pushError ? toast(t('Committed, but the push failed: {error}', { error: out.pushError }), 'error') : toast(t('Committed and pushed'))
+      if (out !== undefined) {
+        repoDrafts.delete(repoDraftKey(repo))
+        if (state.repo === repo) {
+          state.commitDraft = ''
+          state.amend = false
+          resetHistory()
+          await refreshAll()
+        }
+      }
+    })
   }
   function commitMenu(anchor) {
     menu(anchor, [
@@ -3210,7 +3365,7 @@ async function viewChanges() {
         fileRow(f, {
           staged: true,
           depth,
-          onClick: () => showDiff(f.path, () => call('diff', { file: f.path, staged: true }), [iconBtn('minus', t('Unstage file'), () => (closeSheet(), run('unstage', { files: [f.path] })))], HUNK_UNSTAGE, { old: 'HEAD', new: ':' }),
+          onClick: () => showDiff(f.path, () => call('diff', { file: f.path, staged: true }, repo), [iconBtn('minus', t('Unstage file'), () => (closeSheet(), run('unstage', { files: [f.path] }, { repo })))], HUNK_UNSTAGE, { old: 'HEAD', new: ':' }),
           actions: [iconBtn('more', t('More'), (e) => fileMenu(e.currentTarget, f)), iconBtn('minus', t('Unstage'), () => run('unstage', { files: [f.path] }))]
         }),
       (inside) => [iconBtn('minus', t('Unstage'), () => run('unstage', { files: paths(inside) }))]
@@ -3230,8 +3385,8 @@ async function viewChanges() {
           onClick: () =>
             showDiff(
               f.path,
-              () => call('diff', { file: f.path, untracked: f.untracked }),
-              [iconBtn('undo', t('Discard file'), () => discard([f], true)), iconBtn('plus', t('Stage file'), () => (closeSheet(), run('stage', { files: [f.path] })))],
+              () => call('diff', { file: f.path, untracked: f.untracked }, repo),
+              [iconBtn('undo', t('Discard file'), () => discard([f], true)), iconBtn('plus', t('Stage file'), () => (closeSheet(), run('stage', { files: [f.path] }, { repo })))],
               f.untracked ? undefined : HUNK_STAGE,
               { old: f.untracked ? null : ':', new: '' }
             ),
@@ -3622,6 +3777,7 @@ function resetHistory() {
   historyGen++
   state.history.commits = []
   state.history.done = false
+  state.history.fromSnap = false
   loadingMorePromise = null
 }
 let loadingMorePromise = null
@@ -3661,7 +3817,9 @@ async function loadHistory(more = false) {
       const seen = new Set(H.commits.map((c) => c.hash)) // safety net against an overlapping page
       H.commits = H.commits.concat(commits.filter((c) => !seen.has(c.hash)))
     } else H.commits = commits
+    H.fromSnap = false
     H.done = commits.length < page
+    if (!more && !H.search) snap.save()
   })()
   if (!more) return p
   loadingMorePromise = p
@@ -3695,14 +3853,22 @@ async function reloadHistoryQuietly() {
     if (repo !== state.repo || gen !== historyGen) return
     if (loadingMorePromise) await loadingMorePromise.catch(() => {}) // let a page in flight land first
     if (repo !== state.repo || gen !== historyGen) return
+    const wasSnap = H.fromSnap
+    H.fromSnap = false
     const sig = (list) => list.map((c) => c.hash + c.refs.join()).join()
     if (sig(commits) !== sig(H.commits.slice(0, commits.length)) || commits.length !== Math.min(H.commits.length, limit)) {
       H.commits = commits
       H.done = commits.length < limit
       if (state.tab === 'history') renderView()
+    } else if (wasSnap && viewRestore && state.tab === 'history') {
+      applyViewRestore()
     }
     snap.save()
   } catch {
+    if (repo === state.repo && gen === historyGen && H.fromSnap) {
+      H.fromSnap = false
+      if (viewRestore && state.tab === 'history') applyViewRestore()
+    }
   } finally {
     reloadingHistory = false
     if (reloadAgain) {
@@ -3743,6 +3909,8 @@ function loadMoreSentinel() {
     try {
       await loadHistory(true)
       await renderView()
+    } catch {
+      if (btn.isConnected) clear(btn).append(icon('down', 12), t('Load more'))
     } finally {
       loadingMore = false
     }
@@ -4067,19 +4235,21 @@ async function openCommit(hash) {
 /** Right-click on a commit row: the commit's menu at the pointer (the full message is loaded first). */
 async function commitContextMenu(e, c) {
   e.preventDefault()
+  const repo = state.repo
   const point = { x: e.clientX, y: e.clientY }
   const lab = e.target.closest?.('.ref[data-ref]')
   const clicked = lab ? { name: lab.dataset.ref, kind: lab.dataset.kind } : null
   let full = c
-  if (c.message == null) full = { ...c, ...(await call('commitShow', { hash: c.hash }).catch(() => ({ message: c.subject || '' }))), refs: c.refs, parents: c.parents }
-  commitMenu(point, full, clicked)
+  if (c.message == null) full = { ...c, ...(await holdFollow(() => call('commitShow', { hash: c.hash }, repo).catch(() => ({ message: c.subject || '' })))), refs: c.refs, parents: c.parents }
+  if (state.repo !== repo) return
+  commitMenu(point, full, clicked, repo)
 }
 
 /**
  * Everything Git Extensions offers on a revision, grouped the same way: checkout and new refs, the
  * actions on the current branch, the branches and tags at this commit, inspecting, and copying.
  */
-function commitMenu(anchor, c, clicked) {
+function commitMenu(anchor, c, clicked, repo = state.repo) {
   const cur = state.status?.branch || 'HEAD'
   const short = c.hash.slice(0, 7)
   // the graph's own labels say which commit is checked out; the status can lag a commit made outside the app
@@ -4099,32 +4269,32 @@ function commitMenu(anchor, c, clicked) {
       label: t('Branch {branch}', { branch: b }),
       icon: 'branch',
       items: [
-        b !== cur && { label: t('Checkout'), icon: 'right', onClick: () => checkout(b) },
-        { label: t('Push'), icon: 'push', onClick: () => run('push', b === cur ? {} : { branch: b }, { success: t('Pushed {ref}', { ref: b }) }) },
-        { label: t('Rename…'), icon: 'edit', onClick: () => renameBranch(b) },
+        b !== cur && { label: t('Checkout'), icon: 'right', onClick: () => checkout(b, { repo }) },
+        { label: t('Push'), icon: 'push', onClick: () => run('push', b === cur ? {} : { branch: b }, { success: t('Pushed {ref}', { ref: b }), repo }) },
+        { label: t('Rename…'), icon: 'edit', onClick: () => renameBranch(b, repo) },
         { label: t('Show only this branch'), icon: 'history', onClick: () => showBranchLog(b) },
-        b !== cur && cur && { label: mergeLabel(b, cur), full: t('Merge {branch} → {current}', { branch: b, current: cur }), icon: 'merge', onClick: () => mergeRef(b) },
+        b !== cur && cur && { label: mergeLabel(b, cur), full: t('Merge {branch} → {current}', { branch: b, current: cur }), icon: 'merge', onClick: () => mergeRef(b, repo) },
         ...(b !== cur ? withAiReview(mrBoth(b, cur)) : []),
-        b !== cur && { label: t('Delete…'), icon: 'trash', danger: true, onClick: () => deleteBranch(b) }
+        b !== cur && { label: t('Delete…'), icon: 'trash', danger: true, onClick: () => deleteBranch(b, repo) }
       ]
     })),
     ...tags.map((tg) => ({
       label: t('Tag {name}', { name: tg }),
       icon: 'tag',
       items: [
-        cur && { label: mergeLabel(tg, cur), full: t('Merge tag {tag} → {current}', { tag: tg, current: cur }), icon: 'merge', onClick: () => mergeRef(tg) },
-        { label: t('Push tag'), icon: 'push', onClick: () => run('tagPush', { name: tg }, { success: t('Pushed {ref}', { ref: tg }) }) },
-        { label: t('Delete (local)…'), icon: 'trash', danger: true, onClick: async () => (await confirmBox(t('Delete tag {tag}?', { tag: tg }), t('Only the local tag is deleted.'), t('Delete'), true)) && run('tagDelete', { name: tg }) }
+        cur && { label: mergeLabel(tg, cur), full: t('Merge tag {tag} → {current}', { tag: tg, current: cur }), icon: 'merge', onClick: () => mergeRef(tg, repo) },
+        { label: t('Push tag'), icon: 'push', onClick: () => run('tagPush', { name: tg }, { success: t('Pushed {ref}', { ref: tg }), repo }) },
+        { label: t('Delete (local)…'), icon: 'trash', danger: true, onClick: async () => (await confirmBox(t('Delete tag {tag}?', { tag: tg }), t('Only the local tag is deleted.'), t('Delete'), true)) && run('tagDelete', { name: tg }, { repo }) }
       ]
     }))
   ]
   // What can be merged from here: the label right-clicked, else every branch and tag at this commit.
   const pickRef = clicked?.name && clicked.name !== cur ? clicked.name : null
   const mergeables = [...local.filter((b) => b !== cur), ...remote.filter((r) => !r.endsWith('/HEAD')), ...tags]
-  const mergeOne = (ref) => ({ label: mergeLabel(ref, cur), full: t('Merge {branch} → {current}', { branch: ref, current: cur }), icon: 'merge', onClick: () => mergeRef(ref) })
+  const mergeOne = (ref) => ({ label: mergeLabel(ref, cur), full: t('Merge {branch} → {current}', { branch: ref, current: cur }), icon: 'merge', onClick: () => mergeRef(ref, repo) })
   const mergeItem =
     mergeables.length > 1
-      ? { label: t('Merge into {current}', { current: nm(cur) }), icon: 'merge', items: [...mergeables.map(mergeOne), { label: t('This commit ({hash}) → {current}', { hash: short, current: nm(cur) }), icon: 'commit', onClick: () => mergeRef(c.hash) }] }
+      ? { label: t('Merge into {current}', { current: nm(cur) }), icon: 'merge', items: [...mergeables.map(mergeOne), { label: t('This commit ({hash}) → {current}', { hash: short, current: nm(cur) }), icon: 'commit', onClick: () => mergeRef(c.hash, repo) }] }
       : mergeOne(mergeables[0] || c.hash)
   menu(anchor, [
     { header: pickRef ? (clicked.kind === 'tag' ? t('Tag {name}', { name: pickRef }) : clicked.kind === 'remote' ? t('Remote branch {name}', { name: pickRef }) : t('Branch {name}', { name: pickRef })) : `${short} · ${(c.subject || c.message || '').split('\n')[0].slice(0, 48)}` },
@@ -4134,23 +4304,23 @@ function commitMenu(anchor, c, clicked) {
       label: t('Checkout'),
       icon: 'right',
       items: [
-        ...local.filter((b) => b !== cur).map((b) => ({ label: t('Branch {branch}', { branch: b }), icon: 'branch', onClick: () => checkout(b) })),
-        ...remote.map((b) => ({ label: state.localNames?.has(b.replace(/^[^/]+\//, '')) ? t('Remote {branch}…', { branch: b }) : t('Remote {branch}', { branch: b }), icon: 'globe', onClick: () => checkout(b, { track: true }) })),
-        { label: t('This commit (detached HEAD)'), icon: 'commit', onClick: () => checkoutCommit(c.hash) }
+        ...local.filter((b) => b !== cur).map((b) => ({ label: t('Branch {branch}', { branch: b }), icon: 'branch', onClick: () => checkout(b, { repo }) })),
+        ...remote.map((b) => ({ label: state.localNames?.has(b.replace(/^[^/]+\//, '')) ? t('Remote {branch}…', { branch: b }) : t('Remote {branch}', { branch: b }), icon: 'globe', onClick: () => checkout(b, { track: true, repo }) })),
+        { label: t('This commit (detached HEAD)'), icon: 'commit', onClick: () => checkoutCommit(c.hash, repo) }
       ]
     },
-    ...local.map((b) => ({ label: b === cur && state.status?.ahead ? t('Push {branch} ({n})', { branch: b, n: state.status.ahead }) : t('Push {branch}', { branch: b }), icon: 'push', onClick: () => run('push', b === cur ? {} : { branch: b }, { success: t('Pushed {ref}', { ref: b }) }) })),
-    !local.length && cur && cur !== 'HEAD' && state.status?.ahead > 0 && { label: t('Push {branch} up to here', { branch: cur }), icon: 'push', hint: short, onClick: () => run('push', { branch: cur, hash: c.hash }, { success: t('Pushed {branch} up to {hash}', { branch: cur, hash: short }) }) },
-    { label: t('Create branch here…'), icon: 'plus', onClick: () => newBranch(c.hash) },
-    { label: t('Create tag here…'), icon: 'tag', onClick: () => newTag(c.hash) },
-    { label: t('New worktree here…'), icon: 'worktree', onClick: () => addWorktree({ base: c.hash }) },
+    ...local.map((b) => ({ label: b === cur && state.status?.ahead ? t('Push {branch} ({n})', { branch: b, n: state.status.ahead }) : t('Push {branch}', { branch: b }), icon: 'push', onClick: () => run('push', b === cur ? {} : { branch: b }, { success: t('Pushed {ref}', { ref: b }), repo }) })),
+    !local.length && cur && cur !== 'HEAD' && state.status?.ahead > 0 && { label: t('Push {branch} up to here', { branch: cur }), icon: 'push', hint: short, onClick: () => run('push', { branch: cur, hash: c.hash }, { success: t('Pushed {branch} up to {hash}', { branch: cur, hash: short }), repo }) },
+    { label: t('Create branch here…'), icon: 'plus', onClick: () => newBranch(c.hash, repo) },
+    { label: t('Create tag here…'), icon: 'tag', onClick: () => newTag(c.hash, repo) },
+    { label: t('New worktree here…'), icon: 'worktree', onClick: () => addWorktree({ base: c.hash, repo }) },
     '-',
     !pickRef && !isHead && cur && mergeItem,
     ...withAiReview(mrItem(local, remote, cur)),
-    !isHead && { label: pickRef ? t('Rebase {branch} onto {onto}…', { branch: nm(cur), onto: nm(pickRef) }) : t('Rebase {branch} onto this…', { branch: cur }), icon: 'merge', onClick: () => rebaseOnto(pickRef || local[0] || c.hash) },
-    !isHead && { label: t('Cherry-pick'), icon: 'commit', onClick: () => run('cherryPick', { hash: c.hash, mainline: isMerge }, { success: t('Cherry-picked') }) },
-    { label: t('Revert…'), icon: 'undo', onClick: async () => (await confirmBox(t('Revert {hash}?', { hash: short }), t('A new commit that undoes it will be created.'), t('Revert'))) && run('revert', { hash: c.hash, mainline: isMerge }, { success: t('Reverted') }) },
-    !isHead && { label: t('Reset {branch} to here…', { branch: cur }), icon: 'undo', onClick: () => resetTo(c.hash) },
+    !isHead && { label: pickRef ? t('Rebase {branch} onto {onto}…', { branch: nm(cur), onto: nm(pickRef) }) : t('Rebase {branch} onto this…', { branch: cur }), icon: 'merge', onClick: () => rebaseOnto(pickRef || local[0] || c.hash, repo) },
+    !isHead && { label: t('Cherry-pick'), icon: 'commit', onClick: () => run('cherryPick', { hash: c.hash, mainline: isMerge }, { success: t('Cherry-picked'), repo }) },
+    { label: t('Revert…'), icon: 'undo', onClick: async () => (await confirmBox(t('Revert {hash}?', { hash: short }), t('A new commit that undoes it will be created.'), t('Revert'))) && run('revert', { hash: c.hash, mainline: isMerge }, { success: t('Reverted'), repo }) },
+    !isHead && { label: t('Reset {branch} to here…', { branch: cur }), icon: 'undo', onClick: () => resetTo(c.hash, 'mixed', repo) },
     branchItems.length && '-',
     branchItems.length === 1 ? branchItems[0] : branchItems.length && { label: t('Branches and tags here'), icon: 'branch', items: branchItems },
     '-',
@@ -4175,23 +4345,23 @@ function commitMenu(anchor, c, clicked) {
       label: t('More'),
       icon: 'more',
       items: [
-        !isHead && { label: t('Interactive rebase from here…'), icon: 'layers', onClick: () => interactiveRebase(c.hash) },
-        isHead && { label: t('Reword message…'), icon: 'edit', onClick: () => rewordLast(c) },
-        !isHead && { label: t('Squash later commits into one…'), icon: 'layers', onClick: () => squashSince(c.hash) },
-        { label: t('Create fixup! commit of staged changes'), icon: 'commit', disabled: !staged, onClick: () => run('fixupCommit', { hash: c.hash, kind: 'fixup' }, { success: t('fixup! commit for {hash}', { hash: short }) }) },
-        !isHead && { label: t('Cherry-pick without committing'), icon: 'commit', onClick: () => run('cherryPick', { hash: c.hash, mainline: isMerge, noCommit: true }, { success: t('Changes applied; review and commit') }) },
-        { label: t('Revert without committing'), icon: 'undo', onClick: () => run('revert', { hash: c.hash, mainline: isMerge, noCommit: true }, { success: t('Undo applied; review and commit') }) },
+        !isHead && { label: t('Interactive rebase from here…'), icon: 'layers', onClick: () => interactiveRebase(c.hash, repo) },
+        isHead && { label: t('Reword message…'), icon: 'edit', onClick: () => rewordLast(c, repo) },
+        !isHead && { label: t('Squash later commits into one…'), icon: 'layers', onClick: () => squashSince(c.hash, repo) },
+        { label: t('Create fixup! commit of staged changes'), icon: 'commit', disabled: !staged, onClick: () => run('fixupCommit', { hash: c.hash, kind: 'fixup' }, { success: t('fixup! commit for {hash}', { hash: short }), repo }) },
+        !isHead && { label: t('Cherry-pick without committing'), icon: 'commit', onClick: () => run('cherryPick', { hash: c.hash, mainline: isMerge, noCommit: true }, { success: t('Changes applied; review and commit'), repo }) },
+        { label: t('Revert without committing'), icon: 'undo', onClick: () => run('revert', { hash: c.hash, mainline: isMerge, noCommit: true }, { success: t('Undo applied; review and commit'), repo }) },
         '-',
         { label: t('Browse files at this commit'), icon: 'folder', onClick: () => treeSheet(c.hash) },
-        { label: t('Save as patch…'), icon: 'download', onClick: () => savePatch(c) },
+        { label: t('Save as patch…'), icon: 'download', onClick: () => savePatch(c, repo) },
         bis
           ? { label: t('Bisect'), icon: 'search', items: [
-              { label: t('Mark good'), icon: 'check', onClick: () => run('bisect', { action: 'good', rev: c.hash }, { success: t('Marked good') }) },
-              { label: t('Mark bad'), icon: 'x', onClick: () => run('bisect', { action: 'bad', rev: c.hash }, { success: t('Marked bad') }) },
-              { label: t('Skip'), icon: 'right', onClick: () => run('bisect', { action: 'skip', rev: c.hash }, { success: t('Skipped') }) },
-              { label: t('Stop bisect'), icon: 'x', onClick: () => run('bisect', { action: 'reset' }, { success: t('Bisect stopped') }) }
+              { label: t('Mark good'), icon: 'check', onClick: () => run('bisect', { action: 'good', rev: c.hash }, { success: t('Marked good'), repo }) },
+              { label: t('Mark bad'), icon: 'x', onClick: () => run('bisect', { action: 'bad', rev: c.hash }, { success: t('Marked bad'), repo }) },
+              { label: t('Skip'), icon: 'right', onClick: () => run('bisect', { action: 'skip', rev: c.hash }, { success: t('Skipped'), repo }) },
+              { label: t('Stop bisect'), icon: 'x', onClick: () => run('bisect', { action: 'reset' }, { success: t('Bisect stopped'), repo }) }
             ] }
-          : { label: t('Start bisect (this is good, HEAD is bad)'), icon: 'search', onClick: () => startBisect(c.hash) }
+          : { label: t('Start bisect (this is good, HEAD is bad)'), icon: 'search', onClick: () => startBisect(c.hash, repo) }
       ]
     }
   ])
@@ -4217,23 +4387,27 @@ async function copy(text) {
  * Check out origin/x when a local x already exists. Same commit: just switch. Only behind: switch
  * and fast-forward, so you land on the remote's commit. Diverged or ahead: let the person choose.
  */
-async function checkoutRemoteOverLocal(remote, local) {
+async function checkoutRemoteOverLocal(remote, local, repo = state.repo) {
   let ab
   try {
-    ab = await call('aheadBehind', { a: local, b: remote }) // ahead = only in local, behind = only in remote
+    ab = await holdFollow(() => call('aheadBehind', { a: local, b: remote }, repo)) // ahead = only in local, behind = only in remote
   } catch (e) {
     return toast(e.message, 'error')
   }
-  const afterSwitch = async (fn) => {
-    const ok = await checkout(local, { resolved: true, quietJump: true })
-    if (ok !== true) return // the switch failed or was cancelled: change nothing else
-    if (fn) await fn()
-    state.history.stale = true
-    await refreshAll()
-    if (state.tab === 'history') setTimeout(goToHead, 120)
-  }
+  if (state.repo !== repo) return
+  const afterSwitch = (fn) =>
+    holdFollow(async () => {
+      const ok = await checkout(local, { resolved: true, quietJump: true, repo })
+      if (ok !== true) return // the switch failed or was cancelled: change nothing else
+      if (fn) await fn()
+      if (state.repo === repo) {
+        state.history.stale = true
+        await refreshAll()
+        if (state.tab === 'history') setTimeout(goToHead, 120)
+      }
+    })
   if (!ab.behind) return afterSwitch() // local already has everything the remote has
-  if (!ab.ahead) return afterSwitch(() => run('merge', { ref: remote, ffOnly: true }, { success: t('{local} is now at {remote}', { local, remote }), refresh: false }))
+  if (!ab.ahead) return afterSwitch(() => run('merge', { ref: remote, ffOnly: true }, { success: t('{local} is now at {remote}', { local, remote }), refresh: false, repo }))
   const r = await dialog({
     title: t('Check out {remote}', { remote }),
     message: ab.ahead > 1 ? t('Your local {local} already exists and has gone its own way: {ahead} commits only on {local}, {behind} only on {remote}.', { local, ahead: ab.ahead, behind: ab.behind, remote }) : t('Your local {local} already exists and has gone its own way: {ahead} commit only on {local}, {behind} only on {remote}.', { local, ahead: ab.ahead, behind: ab.behind, remote }),
@@ -4255,13 +4429,13 @@ async function checkoutRemoteOverLocal(remote, local) {
     ok: t('Check out')
   })
   if (!r) return
-  if (r.how === 'detach') return checkout(remote, { detach: true, resolved: true })
-  if (r.how === 'local') return checkout(local, { resolved: true })
+  if (r.how === 'detach') return checkout(remote, { detach: true, resolved: true, repo })
+  if (r.how === 'local') return checkout(local, { resolved: true, repo })
   if (r.how === 'reset' && !(await confirmBox(ab.ahead > 1 ? t('Drop {n} local commits?', { n: ab.ahead }) : t('Drop {n} local commit?', { n: ab.ahead }), t('{local} will point at {remote}. The dropped commits stay in the Reflog tab for a while if you need them back.', { local, remote }), t('Reset'), true))) return
   const after = {
-    merge: () => run('merge', { ref: remote }, { success: t('Merged {remote} into {local}', { remote, local }), refresh: false }),
-    rebase: () => run('rebase', { onto: remote }, { success: t('Rebased {local} onto {remote}', { local, remote }), refresh: false }),
-    reset: () => run('reset', { hash: remote, mode: 'keep' }, { success: t('{local} now matches {remote}', { local, remote }), refresh: false })
+    merge: () => run('merge', { ref: remote }, { success: t('Merged {remote} into {local}', { remote, local }), refresh: false, repo }),
+    rebase: () => run('rebase', { onto: remote }, { success: t('Rebased {local} onto {remote}', { local, remote }), refresh: false, repo }),
+    reset: () => run('reset', { hash: remote, mode: 'keep' }, { success: t('{local} now matches {remote}', { local, remote }), refresh: false, repo })
   }[r.how]
   return afterSwitch(after)
 }
@@ -4339,11 +4513,13 @@ function checkoutChangesDialog(label, count, { collided = false } = {}) {
 
 async function checkout(name, opts = {}) {
   closeOverlays()
+  const repo = opts.repo || state.repo
   // origin/x while a local x exists at another commit: ask what to do, as Git Extensions does.
   if (opts.track && !opts.resolved) {
     const local = name.replace(/^[^/]+\//, '')
-    const refs = state.refs || (await call('refs').catch(() => null))
-    if (refs?.local.some((b) => b.name === local)) return checkoutRemoteOverLocal(name, local)
+    const refs = state.refs || (await holdFollow(() => call('refs', {}, repo).catch(() => null)))
+    if (state.repo !== repo) return
+    if (refs?.local.some((b) => b.name === local)) return checkoutRemoteOverLocal(name, local, repo)
   }
   const label = opts.track ? name.replace(/^[^/]+\//, '') : name
   // Uncommitted changes: ask first what to do with them, as Git Extensions does.
@@ -4351,67 +4527,71 @@ async function checkout(name, opts = {}) {
   if (dirty && !opts.stash && !opts.merge && !opts.discard && !opts.keep) {
     const how = store.get('checkoutChanges', null) || (await checkoutChangesDialog(label, dirty))
     if (!how) return
-    const flags = { keep: how.mode === 'keep', stash: how.mode === 'stash', merge: how.mode === 'merge', discard: how.mode === 'reset', clean: how.mode === 'reset' && how.clean }
+    const flags = { keep: how.mode === 'keep', stash: how.mode === 'stash', merge: how.mode === 'merge', discard: how.mode === 'reset', clean: how.mode === 'reset' && how.clean, repo }
     return checkout(name, { ...opts, ...flags })
   }
-  setBusy(1)
-  let out
-  try {
-    const { keep, ...rest } = opts
-    out = await call('checkout', { ref: name, ...rest })
-  } catch (e) {
-    setBusy(-1)
-    const inUse = e.message.match(/checked out in another worktree:\s*(.+)$/)
-    if (inUse) {
-      const where = inUse[1].trim()
-      const r = await dialog({
-        title: t('{label} is open in another worktree', { label }),
-        message: `${where}
+  return holdFollow(async () => {
+    setBusy(1)
+    let out
+    try {
+      const { keep, repo: _repo, ...rest } = opts
+      out = await call('checkout', { ref: name, ...rest }, repo)
+    } catch (e) {
+      setBusy(-1)
+      const inUse = e.message.match(/checked out in another worktree:\s*(.+)$/)
+      if (inUse) {
+        const where = inUse[1].trim()
+        const r = await dialog({
+          title: t('{label} is open in another worktree', { label }),
+          message: `${where}
 
 ${t('A branch can be checked out in only one worktree at a time.')}`,
-        ok: t('Open that worktree'),
-        cancel: t('Cancel')
-      })
-      if (r) {
-        const opened = await request('worktree.open', { path: where }).catch(() => null)
-        if (!opened?.opened) pinRepo(where)
+          ok: t('Open that worktree'),
+          cancel: t('Cancel')
+        })
+        if (r) {
+          const opened = await request('worktree.open', { path: where }).catch(() => null)
+          if (!opened?.opened) pinRepo(where)
+        }
+        return
       }
-      return
+      if (/changes that this checkout would overwrite/.test(e.message)) {
+        // "Don't change" collided with the other branch: ask again, without that option
+        const r = await checkoutChangesDialog(label, state.status?.files?.length || 1, { collided: true })
+        if (!r) return
+        return checkout(name, { ...opts, keep: false, stash: r.mode === 'stash', merge: r.mode === 'merge', discard: r.mode === 'reset', clean: r.mode === 'reset' && r.clean, repo })
+      }
+      toast(e.message, 'error')
+      if (state.repo === repo) await refreshAll()
+      return false
     }
-    if (/changes that this checkout would overwrite/.test(e.message)) {
-      // "Don't change" collided with the other branch: ask again, without that option
-      const r = await checkoutChangesDialog(label, state.status?.files?.length || 1, { collided: true })
-      if (!r) return
-      return checkout(name, { ...opts, keep: false, stash: r.mode === 'stash', merge: r.mode === 'merge', discard: r.mode === 'reset', clean: r.mode === 'reset' && r.clean })
+    setBusy(-1)
+    const loc = out?.local
+    const shown = loc?.name || label
+    if (out?.stashKept) toast(out.stashMessage || t('Switched to {branch}. Your changes did not apply cleanly, so they are kept in the stash.', { branch: shown }), 'error', 9000)
+    else toast(out?.stashed ? t('Switched to {branch} with your changes', { branch: shown }) : t('Switched to {branch}', { branch: shown }))
+    // origin/x checked out while a local x exists: we switched to the local one; offer to catch it up.
+    if (loc && loc.behind > 0 && loc.ahead === 0) {
+      if (await confirmBox(t('Update {branch}?', { branch: loc.name }), loc.behind > 1 ? t('Your local {branch} is {n} commits behind {remote}. Fast-forward it?', { branch: loc.name, n: loc.behind, remote: loc.remote }) : t('Your local {branch} is {n} commit behind {remote}. Fast-forward it?', { branch: loc.name, n: loc.behind, remote: loc.remote }), t('Fast-forward')))
+        await run('merge', { ref: loc.remote, ffOnly: true }, { success: t('{branch} is up to date with {remote}', { branch: loc.name, remote: loc.remote }), repo })
+    } else if (loc && loc.behind > 0)
+      toast(t('Local {branch} and {remote} have diverged ({ahead} ahead, {behind} behind). Merge or rebase when you are ready.', { branch: loc.name, remote: loc.remote, ahead: loc.ahead, behind: loc.behind }), 'ok', 8000)
+    if (opts.quietJump) return true
+    if (state.repo === repo) {
+      state.history.stale = true
+      await refreshAll()
+      // show where you are now, even when that commit is far down the graph
+      if (state.tab === 'history') setTimeout(goToHead, 120)
     }
-    toast(e.message, 'error')
-    await refreshAll()
-    return false
-  }
-  setBusy(-1)
-  const loc = out?.local
-  const shown = loc?.name || label
-  if (out?.stashKept) toast(out.stashMessage || t('Switched to {branch}. Your changes did not apply cleanly, so they are kept in the stash.', { branch: shown }), 'error', 9000)
-  else toast(out?.stashed ? t('Switched to {branch} with your changes', { branch: shown }) : t('Switched to {branch}', { branch: shown }))
-  // origin/x checked out while a local x exists: we switched to the local one; offer to catch it up.
-  if (loc && loc.behind > 0 && loc.ahead === 0) {
-    if (await confirmBox(t('Update {branch}?', { branch: loc.name }), loc.behind > 1 ? t('Your local {branch} is {n} commits behind {remote}. Fast-forward it?', { branch: loc.name, n: loc.behind, remote: loc.remote }) : t('Your local {branch} is {n} commit behind {remote}. Fast-forward it?', { branch: loc.name, n: loc.behind, remote: loc.remote }), t('Fast-forward')))
-      await run('merge', { ref: loc.remote, ffOnly: true }, { success: t('{branch} is up to date with {remote}', { branch: loc.name, remote: loc.remote }) })
-  } else if (loc && loc.behind > 0)
-    toast(t('Local {branch} and {remote} have diverged ({ahead} ahead, {behind} behind). Merge or rebase when you are ready.', { branch: loc.name, remote: loc.remote, ahead: loc.ahead, behind: loc.behind }), 'ok', 8000)
-  if (opts.quietJump) return true
-  state.history.stale = true
-  await refreshAll()
-  // show where you are now, even when that commit is far down the graph
-  if (state.tab === 'history') setTimeout(goToHead, 120)
-  return true
+    return true
+  })
 }
-async function checkoutCommit(hash) {
+async function checkoutCommit(hash, repo = state.repo) {
   if (!(await confirmBox(t('Checkout commit?'), t('HEAD will be detached at {hash}. Create a branch if you want to keep new commits.', { hash: hash.slice(0, 7) }), t('Checkout')))) return
   closeSheet()
-  checkout(hash, { detach: true })
+  checkout(hash, { detach: true, repo })
 }
-async function newBranch(start) {
+async function newBranch(start, repo = state.repo) {
   const r = await dialog({
     title: t('New branch'),
     fields: [
@@ -4424,9 +4604,9 @@ async function newBranch(start) {
   if (!r?.name.trim()) return
   if (state.sheets.length) closeSheet()
   resetHistory()
-  run('branchCreate', { name: r.name.trim(), start: r.start.trim() || undefined, checkout: r.checkout }, { success: t('Created {branch}', { branch: r.name.trim() }) })
+  run('branchCreate', { name: r.name.trim(), start: r.start.trim() || undefined, checkout: r.checkout }, { success: t('Created {branch}', { branch: r.name.trim() }), repo })
 }
-async function mergeRef(ref) {
+async function mergeRef(ref, repo = state.repo) {
   const cur = state.status?.branch || 'HEAD'
   const name = /^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref
   const r = await dialog({
@@ -4450,19 +4630,23 @@ async function mergeRef(ref) {
     ok: t('Merge')
   })
   if (!r) return
-  if (state.sheets.length) closeSheet()
-  resetHistory()
-  const out = await run('merge', { ref, [r.mode]: r.mode !== 'default' }, { success: r.mode === 'squash' ? t('Squashed; review and commit') : t('Merged {name} into {branch}', { name, branch: cur }) })
-  if (out === undefined && state.status?.files.some((f) => f.conflict)) r.ai ? resolveWithAi() : openConflicts()
+  await holdFollow(async () => {
+    if (state.sheets.length) closeSheet()
+    resetHistory()
+    const out = await run('merge', { ref, [r.mode]: r.mode !== 'default' }, { success: r.mode === 'squash' ? t('Squashed; review and commit') : t('Merged {name} into {branch}', { name, branch: cur }), repo })
+    if (out === undefined && state.repo === repo && state.status?.files.some((f) => f.conflict)) r.ai ? resolveWithAi() : openConflicts()
+  })
 }
-async function rebaseOnto(ref) {
+async function rebaseOnto(ref, repo = state.repo) {
   const cur = state.status?.branch || 'HEAD'
   if (!(await confirmBox(t('Rebase {branch} onto {ref}?', { branch: cur, ref }), t('Your commits will be replayed on top of it. Avoid this on branches others already pulled.'), t('Rebase')))) return
-  resetHistory()
-  const out = await run('rebase', { onto: ref }, { success: t('Rebased') })
-  if (out === undefined && state.status?.files.some((f) => f.conflict) && true) openConflicts()
+  await holdFollow(async () => {
+    resetHistory()
+    const out = await run('rebase', { onto: ref }, { success: t('Rebased'), repo })
+    if (out === undefined && state.repo === repo && state.status?.files.some((f) => f.conflict)) openConflicts()
+  })
 }
-async function newTag(hash) {
+async function newTag(hash, repo = state.repo) {
   const r = await dialog({
     title: t('Create tag'),
     fields: [
@@ -4475,9 +4659,11 @@ async function newTag(hash) {
   if (!r?.name.trim()) return
   const name = r.name.trim()
   store.set('tagPush', !!r.push)
-  resetHistory()
-  const made = await run('tagCreate', { name, message: r.message.trim() || undefined, hash }, { success: r.push ? undefined : t('Tagged {name}', { name }), refresh: !r.push })
-  if (made !== undefined && r.push) run('tagPush', { name }, { success: t('Tagged and pushed {name}', { name }) })
+  await holdFollow(async () => {
+    resetHistory()
+    const made = await run('tagCreate', { name, message: r.message.trim() || undefined, hash }, { success: r.push ? undefined : t('Tagged {name}', { name }), refresh: !r.push, repo })
+    if (made !== undefined && r.push) await run('tagPush', { name }, { success: t('Tagged and pushed {name}', { name }), repo })
+  })
 }
 
 async function viewBranches() {
@@ -4663,12 +4849,12 @@ async function showBranchLog(ref) {
   )
   clear(state.sheets[state.sheets.length - 1].el.querySelector('.sheet-body')).append(list)
 }
-async function renameBranch(from) {
+async function renameBranch(from, repo = state.repo) {
   const r = await dialog({ title: t('Rename branch'), fields: [{ key: 'to', label: t('New name'), value: from }], ok: t('Rename') })
   if (!r?.to.trim() || r.to.trim() === from) return
-  run('branchRename', { from, to: r.to.trim() }, { success: t('Renamed') })
+  run('branchRename', { from, to: r.to.trim() }, { success: t('Renamed'), repo })
 }
-async function deleteBranch(name) {
+async function deleteBranch(name, repo = state.repo) {
   const r = await dialog({
     title: t('Delete {name}?', { name }),
     fields: [{ key: 'force', label: t('Force delete even if not merged'), type: 'check', value: false }],
@@ -4676,7 +4862,7 @@ async function deleteBranch(name) {
     danger: true
   })
   if (!r) return
-  run('branchDelete', { name, force: r.force }, { success: t('Deleted {name}', { name }) })
+  run('branchDelete', { name, force: r.force }, { success: t('Deleted {name}', { name }), repo })
 }
 async function setUpstream(b) {
   const r = await dialog({ title: t('Upstream for {branch}', { branch: b.name }), fields: [{ key: 'up', label: t('Remote branch'), value: b.upstream || `origin/${b.name}` }], ok: t('Set') })
@@ -4688,11 +4874,13 @@ async function setUpstream(b) {
    Worktrees
    ========================================================================= */
 async function addWorktree(pre = {}) {
+  const repo = pre.repo || state.repo
   let refsList = { local: [], remote: [] }
   try {
-    refsList = await call('refs')
+    refsList = await holdFollow(() => call('refs', {}, repo))
   } catch {}
-  const top = state.status?.toplevel || state.repo
+  if (state.repo !== repo) return
+  const top = state.status?.toplevel || repo
   const parent = top.replace(/[\\/][^\\/]+[\\/]?$/, '')
   const repoName = basename(top)
   const sep = top.includes('\\') ? '\\' : '/'
@@ -4731,8 +4919,10 @@ async function addWorktree(pre = {}) {
   if (r.mode === 'new') Object.assign(args, { newBranch: name, base: r.base === 'HEAD' ? undefined : r.base })
   else if (r.mode === 'existing') args.branch = name
   else Object.assign(args, { detach: true, branch: name })
-  const out = await run('worktreeAdd', args, { success: t('Worktree created at {path}', { path: p }) })
-  if (out !== undefined && state.tab !== 'worktrees') setTab('worktrees')
+  await holdFollow(async () => {
+    const out = await run('worktreeAdd', args, { success: t('Worktree created at {path}', { path: p }), repo })
+    if (out !== undefined && state.repo === repo && state.tab !== 'worktrees') setTab('worktrees')
+  })
 }
 
 async function viewWorktrees() {
@@ -4811,35 +5001,40 @@ ${t('Git no longer finds this worktree. Its record is removed; any files left in
                       danger: true
                     })
                     if (!r) return
+                    const repo = state.repo
                     const card = document.querySelector(`[data-wt="${CSS.escape(w.path)}"]`)
                     card?.classList.add('leaving')
-                    let out
-                    setBusy(1)
-                    try {
-                      out = await call('worktreeRemove', { path: w.path, force: r.force, deleteBranch: r.deleteBranch || r.forceBranch, forceBranch: r.forceBranch })
-                    } catch (err) {
-                      // Uncommitted or untracked files: say so plainly and offer to remove it anyway.
-                      if (!r.force && !/still lists/.test(err.message) && /modified|untracked|use --force/i.test(err.message)) {
-                        setBusy(-1)
-                        const yes = await confirmBox(t('This worktree has uncommitted changes'), `${w.path}
+                    await holdFollow(async () => {
+                      let out
+                      setBusy(1)
+                      try {
+                        out = await call('worktreeRemove', { path: w.path, force: r.force, deleteBranch: r.deleteBranch || r.forceBranch, forceBranch: r.forceBranch }, repo)
+                      } catch (err) {
+                        // Uncommitted or untracked files: say so plainly and offer to remove it anyway.
+                        if (!r.force && !/still lists/.test(err.message) && /modified|untracked|use --force/i.test(err.message)) {
+                          setBusy(-1)
+                          const yes = await confirmBox(t('This worktree has uncommitted changes'), `${w.path}
 
 ${t('Removing it deletes those changes. This cannot be undone.')}`, t('Remove anyway'), true)
-                        setBusy(1) // balanced by finally
-                        if (yes) out = await call('worktreeRemove', { path: w.path, force: true, deleteBranch: r.deleteBranch || r.forceBranch, forceBranch: r.forceBranch }).catch((e2) => (toast(e2.message, 'error'), undefined))
-                      } else toast(err.message, 'error')
-                    } finally {
-                      setBusy(-1)
-                    }
-                    if (out === undefined) card?.classList.remove('leaving')
-                    else if (out.alreadyGone) toast(t('That worktree was already removed. The list is up to date now.'))
-                    else if (out.leftover) toast(`${t('Worktree removed from Git. Some files are left in the folder:')}
+                          setBusy(1) // balanced by finally
+                          if (yes) out = await call('worktreeRemove', { path: w.path, force: true, deleteBranch: r.deleteBranch || r.forceBranch, forceBranch: r.forceBranch }, repo).catch((e2) => (toast(e2.message, 'error'), undefined))
+                        } else toast(err.message, 'error')
+                      } finally {
+                        setBusy(-1)
+                      }
+                      if (out === undefined) card?.classList.remove('leaving')
+                      else if (out.alreadyGone) toast(t('That worktree was already removed. The list is up to date now.'))
+                      else if (out.leftover) toast(`${t('Worktree removed from Git. Some files are left in the folder:')}
 ${w.path}`, 'ok', 7000)
-                    else toast(t('Worktree removed'))
-                    if (out?.branchKept) toast(t('Branch {branch} was kept: {reason}', { branch: w.branch, reason: out.branchKept }), 'error', 8000)
-                    if (out !== undefined) await new Promise((res) => setTimeout(res, 180)) // let the card fold away
-                    // always reload the list: on failure too, so an entry removed elsewhere disappears
-                    await refreshAll()
-                    if (state.tab === 'worktrees') renderView({ force: true })
+                      else toast(t('Worktree removed'))
+                      if (out?.branchKept) toast(t('Branch {branch} was kept: {reason}', { branch: w.branch, reason: out.branchKept }), 'error', 8000)
+                      if (out !== undefined) await new Promise((res) => setTimeout(res, 180)) // let the card fold away
+                      // always reload the list: on failure too, so an entry removed elsewhere disappears
+                      if (state.repo === repo) {
+                        await refreshAll()
+                        if (state.tab === 'worktrees') await renderView({ force: true })
+                      }
+                    })
                   }
                 }
               ])
@@ -4855,7 +5050,8 @@ ${w.path}`, 'ok', 7000)
    Stash
    ========================================================================= */
 async function viewStash() {
-  const list = await call('stashList')
+  const repo = state.repo
+  const list = await call('stashList', {}, repo)
   const root = h('div', { class: 'view' })
   const msg = h('input', { type: 'text', placeholder: t('Stash message (optional)') })
   const untracked = h('input', { type: 'checkbox', checked: true })
@@ -4885,7 +5081,7 @@ async function viewStash() {
     root.append(
       h(
         'div',
-        { class: 'item', title: s.subject, onClick: (e) => (root.querySelectorAll('.item.sel').forEach((x) => x.classList.remove('sel')), e.currentTarget.classList.add('sel'), showDiff(s.subject, () => call('stashShow', { ref: s.ref }), [iconBtn('check', t('Apply'), () => (closeSheet(), run('stashApply', { ref: s.ref }, { success: t('Applied') })))], undefined, { old: s.ref + '^1', new: s.ref })) },
+        { class: 'item', title: s.subject, onClick: (e) => (root.querySelectorAll('.item.sel').forEach((x) => x.classList.remove('sel')), e.currentTarget.classList.add('sel'), showDiff(s.subject, () => call('stashShow', { ref: s.ref }, repo), [iconBtn('check', t('Apply'), () => (closeSheet(), run('stashApply', { ref: s.ref }, { success: t('Applied'), repo })))], undefined, { old: s.ref + '^1', new: s.ref })) },
         icon('stash', 13),
         h(
           'div',
@@ -4896,9 +5092,9 @@ async function viewStash() {
         h(
           'div',
           { class: 'stash-actions', onClick: (e) => e.stopPropagation() },
-          h('button', { class: 'btn sm', title: t('Apply and keep the stash'), onClick: () => run('stashApply', { ref: s.ref }, { success: t('Applied') }) }, icon('check', 12), t('Apply')),
-          h('button', { class: 'btn sm', title: t('Apply and remove the stash'), onClick: () => run('stashPop', { ref: s.ref }, { success: t('Popped') }) }, icon('pull', 12), t('Pop')),
-          iconBtn('trash', t('Drop'), async () => (await confirmBox(t('Drop stash?'), s.subject, t('Drop'), true)) && run('stashDrop', { ref: s.ref }, { success: t('Dropped') }))
+          h('button', { class: 'btn sm', title: t('Apply and keep the stash'), onClick: () => run('stashApply', { ref: s.ref }, { success: t('Applied'), repo }) }, icon('check', 12), t('Apply')),
+          h('button', { class: 'btn sm', title: t('Apply and remove the stash'), onClick: () => run('stashPop', { ref: s.ref }, { success: t('Popped'), repo }) }, icon('pull', 12), t('Pop')),
+          iconBtn('trash', t('Drop'), async () => (await confirmBox(t('Drop stash?'), s.subject, t('Drop'), true)) && run('stashDrop', { ref: s.ref }, { success: t('Dropped'), repo }))
         )
       )
     )
@@ -5021,29 +5217,35 @@ async function identityProfiles() {
   const effective = cur.local.name || cur.local.email ? cur.local : cur.global
 
   async function apply(p, scope) {
-    setBusy(1)
-    try {
-      await call('configSet', { scope, key: 'user.name', value: p.name })
-      await call('configSet', { scope, key: 'user.email', value: p.email })
-      if (p.signingKey) await call('configSet', { scope, key: 'user.signingkey', value: p.signingKey })
-      toast(scope === 'global' ? t('{name} is now your global identity', { name: p.label || p.name }) : t('This repository now commits as {name}', { name: p.label || p.name }))
-    } catch (e) {
-      toast(e.message, 'error')
-    } finally {
-      setBusy(-1)
-      renderView({ force: true })
-    }
+    const repo = state.repo
+    await holdFollow(async () => {
+      setBusy(1)
+      try {
+        await call('configSet', { scope, key: 'user.name', value: p.name }, repo)
+        await call('configSet', { scope, key: 'user.email', value: p.email }, repo)
+        if (p.signingKey) await call('configSet', { scope, key: 'user.signingkey', value: p.signingKey }, repo)
+        toast(scope === 'global' ? t('{name} is now your global identity', { name: p.label || p.name }) : t('This repository now commits as {name}', { name: p.label || p.name }))
+      } catch (e) {
+        toast(e.message, 'error')
+      } finally {
+        setBusy(-1)
+      }
+      if (state.repo === repo) await renderView({ force: true })
+    })
   }
   async function useGlobalHere() {
-    setBusy(1)
-    try {
-      await call('configUnset', { scope: 'local', key: 'user.name' }).catch(() => {})
-      await call('configUnset', { scope: 'local', key: 'user.email' }).catch(() => {})
-      toast(t('This repository uses the global identity again'))
-    } finally {
-      setBusy(-1)
-      renderView({ force: true })
-    }
+    const repo = state.repo
+    await holdFollow(async () => {
+      setBusy(1)
+      try {
+        await call('configUnset', { scope: 'local', key: 'user.name' }, repo).catch(() => {})
+        await call('configUnset', { scope: 'local', key: 'user.email' }, repo).catch(() => {})
+        toast(t('This repository uses the global identity again'))
+      } finally {
+        setBusy(-1)
+      }
+      if (state.repo === repo) await renderView({ force: true })
+    })
   }
   async function edit(p) {
     const r = await dialog({
@@ -5186,21 +5388,24 @@ async function viewSettings() {
         {
           class: 'btn primary',
           onClick: async () => {
-            setBusy(1)
-            try {
-              for (const [key, { el, cur }] of Object.entries(inputs)) {
-                const v = el.value.trim()
-                if (v === cur) continue
-                if (v === '') await call('configUnset', { scope, key })
-                else await call('configSet', { scope, key, value: v })
+            const repo = state.repo
+            await holdFollow(async () => {
+              setBusy(1)
+              try {
+                for (const [key, { el, cur }] of Object.entries(inputs)) {
+                  const v = el.value.trim()
+                  if (v === cur) continue
+                  if (v === '') await call('configUnset', { scope, key }, repo)
+                  else await call('configSet', { scope, key, value: v }, repo)
+                }
+                toast(scope === 'global' ? t('Global config saved') : t('Repository config saved'))
+              } catch (e) {
+                toast(e.message, 'error')
+              } finally {
+                setBusy(-1)
               }
-              toast(scope === 'global' ? t('Global config saved') : t('Repository config saved'))
-            } catch (e) {
-              toast(e.message, 'error')
-            } finally {
-              setBusy(-1)
-              renderView({ force: true })
-            }
+              if (state.repo === repo) await renderView({ force: true })
+            })
           }
         },
         t('Save')
@@ -5363,14 +5568,14 @@ async function sheetWith(title, loader) {
 
 /* ---------- 1. a second look before committing ---------- */
 /** true to go on with the commit; asks first when something staged looks risky. */
-async function preCommitCheck() {
+async function preCommitCheck(repo = state.repo) {
   let r
   try {
-    r = await call('commitCheck')
+    r = await call('commitCheck', {}, repo)
   } catch {
     return true
   }
-  const skipMain = store.get('noMainWarn', {})[state.repo]
+  const skipMain = store.get('noMainWarn', {})[repo]
   const ws = r.warnings.filter((w) => !(w.kind === 'branch' && skipMain))
   if (!ws.length) return true
   return new Promise((resolve) => {
@@ -5378,7 +5583,7 @@ async function preCommitCheck() {
     const done = (ok) => {
       overlay.remove()
       document.removeEventListener('keydown', onKey)
-      if (ok && quiet.checked) store.set('noMainWarn', { ...store.get('noMainWarn', {}), [state.repo]: true })
+      if (ok && quiet.checked) store.set('noMainWarn', { ...store.get('noMainWarn', {}), [repo]: true })
       resolve(ok)
     }
     const onKey = (e) => isTopOverlay(overlay) && e.key === 'Escape' && done(false)
@@ -5470,7 +5675,15 @@ document.addEventListener('drop', (e) => {
     items.push({ label: t('Rebase {branch} onto {onto}…', { branch: nm(cur), onto: nm(dst.name) }), icon: 'merge', onClick: () => rebaseOnto(dst.name) })
     if (dst.kind !== 'tag') items.push(...withAiReview(mrBoth(dst.name.replace(/^[^/]+\//, ''), cur)))
   } else {
-    items.push({ label: t('Switch to {dst}, then merge {src} in', { dst: nm(dst.name), src: nm(src.name) }), icon: 'merge', onClick: async () => (await checkout(dst.name), state.status?.branch === dst.name && mergeRef(src.name)) })
+    items.push({
+      label: t('Switch to {dst}, then merge {src} in', { dst: nm(dst.name), src: nm(src.name) }),
+      icon: 'merge',
+      onClick: async () => {
+        const repo = state.repo
+        const ok = await checkout(dst.name, { repo })
+        if (ok === true && state.repo === repo && state.status?.branch === dst.name) mergeRef(src.name, repo)
+      }
+    })
   }
   if (!items.filter(Boolean).length) return toast(t('Nothing to do with {src} on {dst}', { src: src.name, dst: dst.name }))
   menuPoint = { x: e.clientX, y: e.clientY }
@@ -5686,35 +5899,40 @@ function bisectBanner(st) {
     )
   )
 }
-async function startBisect(goodHash) {
+async function startBisect(goodHash, repo = state.repo) {
   if (!(await confirmBox(t('Start bisect?'), t('Git will search between {hash} (good) and HEAD (bad) for the commit that introduced a bug.', { hash: goodHash.slice(0, 7) }), t('Start')))) return
-  closeSheet()
-  try {
-    await call('bisect', { action: 'start' })
-    await call('bisect', { action: 'bad', rev: 'HEAD' })
-    await call('bisect', { action: 'good', rev: goodHash })
-  } catch (e) {
-    toast(e.message, 'error')
-  }
-  resetHistory()
-  refreshAll()
+  await holdFollow(async () => {
+    closeSheet()
+    try {
+      await call('bisect', { action: 'start' }, repo)
+      await call('bisect', { action: 'bad', rev: 'HEAD' }, repo)
+      await call('bisect', { action: 'good', rev: goodHash }, repo)
+    } catch (e) {
+      toast(e.message, 'error')
+    }
+    if (state.repo === repo) {
+      resetHistory()
+      await refreshAll()
+    }
+  })
 }
 
-async function rewordLast(c) {
+async function rewordLast(c, repo = state.repo) {
   const r = await dialog({ title: t('Reword last commit'), fields: [{ key: 'msg', label: t('Message'), type: 'textarea', value: c.message }], ok: t('Save') })
   if (!r?.msg.trim()) return
   closeSheet()
   resetHistory()
-  run('rewordLast', { message: r.msg }, { success: t('Message updated') })
+  run('rewordLast', { message: r.msg }, { success: t('Message updated'), repo })
 }
 
-async function squashSince(base) {
+async function squashSince(base, repo = state.repo) {
   let todo
   try {
-    todo = await call('rebaseTodo', { base })
+    todo = await holdFollow(() => call('rebaseTodo', { base }, repo))
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   if (todo.length < 2) return toast(t('There is only one commit after this one'), 'error')
   const r = await dialog({
     title: t('Squash {n} commits', { n: todo.length }),
@@ -5725,7 +5943,7 @@ async function squashSince(base) {
   if (!r?.msg.trim()) return
   closeSheet()
   resetHistory()
-  run('squashSince', { base, message: r.msg }, { success: t('Squashed') })
+  run('squashSince', { base, message: r.msg }, { success: t('Squashed'), repo })
 }
 
 /**
@@ -5733,13 +5951,14 @@ async function squashSince(base) {
  * (the new message is typed right there), squash / fixup into the one above, or drop. Keys on a row:
  * p r s f d. A line at the bottom says what the branch will look like.
  */
-async function interactiveRebase(base) {
+async function interactiveRebase(base, repo = state.repo) {
   let todo
   try {
-    todo = (await call('rebaseTodo', { base })).map((t) => ({ ...t, action: 'pick', message: t.subject }))
+    todo = (await holdFollow(() => call('rebaseTodo', { base }, repo))).map((t) => ({ ...t, action: 'pick', message: t.subject }))
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   if (!todo.length) return toast(t('No commits after this one'), 'error')
   closeOverlays()
   const cur = state.status?.branch || 'HEAD'
@@ -5832,10 +6051,12 @@ async function interactiveRebase(base) {
   async function go() {
     if (todo.some((t) => t.action === 'reword' && !t.message.trim())) return toast(t('Write the new message for each Reword'), 'error')
     close()
-    if (state.sheets.length) closeSheet()
-    resetHistory()
-    const out = await run('rebaseInteractive', { base, todo: todo.map(({ hash, action, message }) => ({ hash, action, message: action === 'reword' ? message : undefined })) }, { success: t('Rewrote {branch}', { branch: cur }) })
-    if (out === undefined && state.status?.files.some((f) => f.conflict)) openConflicts()
+    await holdFollow(async () => {
+      if (state.sheets.length) closeSheet()
+      resetHistory()
+      const out = await run('rebaseInteractive', { base, todo: todo.map(({ hash, action, message }) => ({ hash, action, message: action === 'reword' ? message : undefined })) }, { success: t('Rewrote {branch}', { branch: cur }), repo })
+      if (out === undefined && state.repo === repo && state.status?.files.some((f) => f.conflict)) openConflicts()
+    })
   }
   const close = () => {
     overlay.remove()
@@ -5857,9 +6078,9 @@ async function interactiveRebase(base) {
   draw(0)
 }
 
-async function savePatch(c) {
+async function savePatch(c, repo = state.repo) {
   try {
-    const text = await call('formatPatch', { hash: c.hash })
+    const text = await call('formatPatch', { hash: c.hash }, repo)
     const name = `${c.hash.slice(0, 7)}-${(c.message.split('\n')[0] || 'patch').replace(/[^a-z0-9]+/gi, '-').slice(0, 40)}.patch`
     if (window.orca?.files?.saveAs) {
       const r = await window.orca.files.saveAs({ suggestedName: name, mimeType: 'text/x-diff', data: text })
@@ -5915,8 +6136,9 @@ async function maintenanceSection() {
           {
             class: 'btn sm',
             onClick: async () => {
-              const list = await call('cleanPreview', {}).catch((e) => (toast(e.message, 'error'), null))
-              if (!list) return
+              const repo = state.repo
+              const list = await holdFollow(() => call('cleanPreview', {}, repo).catch((e) => (toast(e.message, 'error'), null)))
+              if (!list || state.repo !== repo) return
               if (!list.length) return toast(t('No untracked files to clean'))
               const r = await dialog({
                 title: list.length > 1 ? t('Delete {n} untracked items?', { n: list.length }) : t('Delete {n} untracked item?', { n: list.length }),
@@ -5925,7 +6147,7 @@ async function maintenanceSection() {
                 ok: t('Delete'),
                 danger: true
               })
-              if (r) run('clean', { ignored: r.ignored }, { success: t('Cleaned') })
+              if (r) run('clean', { ignored: r.ignored }, { success: t('Cleaned'), repo })
             }
           },
           icon('trash', 12),
@@ -5960,8 +6182,13 @@ const sideOpen = store.get('sideOpen', { local: true, remote: false, tags: false
 async function renderSide() {
   const side = $('#side')
   if (!side) return
+  const repo = state.repo
   let refs = state.refs || { local: [], remote: [], tags: [] }
-  if (!state.refs && state.repo && state.status) refs = state.refs = (await call('refs').catch(() => null)) || refs
+  if (!state.refs && repo && state.status) {
+    refs = (await call('refs').catch(() => null)) || refs
+    if (repo !== state.repo) return
+    state.refs = refs
+  }
   state.localNames = new Set(refs.local.map((b) => b.name))
   const scroll = side.scrollTop
   clear(side)
@@ -8488,6 +8715,7 @@ function updatePipelinesStatus(now = Date.now()) {
 }
 
 function onModalClosed() {
+  scheduleFollowFocus()
   if (document.querySelector('.overlay, .sheet')) return
   if (state.tab === 'pipelines' && state.repo && document.querySelector('#main .view.pipes-tab')) {
     syncPipesView(state.repo)
@@ -8567,6 +8795,7 @@ function syncPipesVisibility() {
   }
   syncPipeWatch()
   if (wasHidden) {
+    followFocus()
     for (const s of [...state.sheets]) s.onShow?.()
     if (state.repo && state.status) {
       if (state.tab === 'pipelines' || state.tab === 'reviews') renderView({ force: true })
@@ -8767,6 +8996,7 @@ async function viewPipelinesTab() {
 
 /** Open the pipeline sheet: the list for the branch, or straight into one pipeline. */
 async function openPipelines({ branch, sha, openId } = {}) {
+  const repo = state.repo
   const body = h('div', { class: 'pipes' }, h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span')))
   openSheet(t('Pipelines · {branch}', { branch: branch || state.status?.branch || 'HEAD' }), body)
   const sheet = state.sheets[state.sheets.length - 1]
@@ -8782,7 +9012,7 @@ async function openPipelines({ branch, sha, openId } = {}) {
   async function showList() {
     let data
     try {
-      data = await call('pipelines', { branch, sha })
+      data = await call('pipelines', { branch, sha }, repo)
     } catch (e) {
       return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
@@ -8818,7 +9048,7 @@ async function openPipelines({ branch, sha, openId } = {}) {
     append(clear(body), [h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span'))])
     let jobs
     try {
-      jobs = await call('pipelineJobs', { id: p.id })
+      jobs = await call('pipelineJobs', { id: p.id }, repo)
     } catch (e) {
       return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
@@ -8830,18 +9060,20 @@ async function openPipelines({ branch, sha, openId } = {}) {
         btn.disabled = true
         append(clear(btn), [h('span', { class: 'spinner' }), t('Sending…')])
       }
-      try {
-        await call('pipelineAct', { id: p.id, action, ...extra })
-        toast(t('{action}. The pipeline updates here as it runs.', { action: label }))
-        p = { ...p, state: action === 'cancel' ? 'canceled' : 'pending' }
-        later(() => showPipeline(p, data), 1200)
-      } catch (e) {
-        toast(e.message, 'error')
-        if (btn) {
-          btn.disabled = false
-          append(clear(btn), was)
+      await holdFollow(async () => {
+        try {
+          await call('pipelineAct', { id: p.id, action, ...extra }, repo)
+          toast(t('{action}. The pipeline updates here as it runs.', { action: label }))
+          p = { ...p, state: action === 'cancel' ? 'canceled' : 'pending' }
+          later(() => showPipeline(p, data), 1200)
+        } catch (e) {
+          toast(e.message, 'error')
+          if (btn) {
+            btn.disabled = false
+            append(clear(btn), was)
+          }
         }
-      }
+      })
     }
     // a Bitbucket pipeline paused at a manual step is still running there: Cancel stops it
     const running = p.state === 'running' || p.state === 'pending' || (data.kind === 'bitbucket' && p.state === 'manual')
@@ -8902,7 +9134,7 @@ async function openPipelines({ branch, sha, openId } = {}) {
     append(clear(body), [h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span'))])
     let r
     try {
-      r = await call('jobLog', { id: j.id })
+      r = await call('jobLog', { id: j.id }, repo)
     } catch (e) {
       return append(clear(body), [h('div', { class: 'history-bar' }, h('button', { class: 'btn sm', onClick: () => showPipeline(p, data) }, icon('left', 12), p.name), h('span', { class: 'grow' }), j.url && h('button', { class: 'btn sm pipe-log-open', onClick: () => openLink(j.url) }, icon('open', 12), t('Open in browser'))), h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
@@ -8981,7 +9213,7 @@ async function openPipelines({ branch, sha, openId } = {}) {
         h('b', null, j.name),
         live && h('span', { class: 'pl-live' }, h('i'), t('live')),
         h('span', { class: 'grow' }),
-        j.state === 'failed' && data.caps?.retryJob !== false && h('button', { class: 'btn sm', onClick: async (e) => { const b = e.currentTarget; b.disabled = true; append(clear(b), [h('span', { class: 'spinner' }), t('Sending…')]); try { await call('pipelineAct', { id: p.id, action: 'retryJob', job: j.id }); toast(t('Retrying {name}', { name: j.name })); later(() => showPipeline({ ...p, state: 'pending' }, data), 1200) } catch (err) { toast(err.message, 'error'); b.disabled = false; append(clear(b), [icon('refresh', 12), t('Retry job')]) } } }, icon('refresh', 12), t('Retry job')),
+        j.state === 'failed' && data.caps?.retryJob !== false && h('button', { class: 'btn sm', onClick: async (e) => { const b = e.currentTarget; b.disabled = true; append(clear(b), [h('span', { class: 'spinner' }), t('Sending…')]); await holdFollow(async () => { try { await call('pipelineAct', { id: p.id, action: 'retryJob', job: j.id }, repo); toast(t('Retrying {name}', { name: j.name })); later(() => showPipeline({ ...p, state: 'pending' }, data), 1200) } catch (err) { toast(err.message, 'error'); b.disabled = false; append(clear(b), [icon('refresh', 12), t('Retry job')]) } }) } }, icon('refresh', 12), t('Retry job')),
         false && h('button', { class: 'btn sm', title: t('Jump to the first error line'), onClick: () => pre.querySelector('.pl.bad')?.scrollIntoView({ block: 'center' }) }, icon('alert', 12), errors > 1 ? t('{n} error lines', { n: errors }) : t('{n} error line', { n: errors })),
         h('button', { class: 'btn sm', onClick: () => copy(r.log).then(() => toast(t('Log copied'))) }, icon('copy', 12), t('Copy log')),
         h('button', { class: 'btn sm', onClick: () => openLink(j.url) }, icon('open', 12), t('Open'))
@@ -9119,27 +9351,31 @@ setInterval(minuteTick, 60000)
 window.__gitxTick = minuteTick
 
 async function undoLast() {
+  const repo = state.repo
   let u
   try {
-    u = await call('undoInfo')
+    u = await holdFollow(() => call('undoInfo', {}, repo))
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   if (u.blocked) return toast(u.blocked, 'error')
   const keep = u.mode === 'soft' ? t('Its changes stay staged, ready to commit again.') : u.mode === 'switch' ? '' : t('Uncommitted changes are kept.')
   const what = u.description || t('The branch goes back to {sha}.', { sha: u.to.slice(0, 7) }) + ' ' + keep
   if (!(await confirmBox(t('Undo the last action?'), `${u.what}\n${ago(u.at)}\n\n${what}\n` + t('The Reflog tab can take you forward again.'), t('Undo')))) return
   state.history.stale = true
-  run('undoLast', {}, { success: t('Undone: {what}', { what: u.what.split(':')[0] }) })
+  run('undoLast', {}, { success: t('Undone: {what}', { what: u.what.split(':')[0] }), repo })
 }
 
 async function cleanupBranches() {
+  const repo = state.repo
   let c
   try {
-    c = await call('branchCleanup')
+    c = await holdFollow(() => call('branchCleanup', {}, repo))
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   const rows = [...c.gone.map((n) => ({ name: n, why: t('deleted on the server'), force: true })), ...c.merged.filter((n) => !c.gone.includes(n)).map((n) => ({ name: n, why: t('merged into {branch}', { branch: c.base }) }))]
   if (!rows.length) return toast(t('No merged or gone branches (compared with {branch}).', { branch: c.base }))
   closeOverlays()
@@ -9168,7 +9404,7 @@ async function cleanupBranches() {
             const pick = checks.filter((r) => r.box.checked)
             if (!pick.length) return close()
             close()
-            const res = await run('branchDeleteMany', { names: pick.map((r) => r.name), force: pick.filter((r) => r.force).map((r) => r.name) }, { quiet: true })
+            const res = await run('branchDeleteMany', { names: pick.map((r) => r.name), force: pick.filter((r) => r.force).map((r) => r.name) }, { quiet: true, repo })
             if (res) {
               const bad = res.filter((x) => !x.ok)
               toast(bad.length ? t('Deleted {n}; kept {names}:', { n: res.length - bad.length, names: bad.map((b) => b.name).join(', ') }) + `\n${bad[0].error}` : res.length > 1 ? t('Deleted {n} branches', { n: res.length }) : t('Deleted {n} branch', { n: res.length }), bad.length ? 'error' : 'ok')
@@ -9260,17 +9496,17 @@ function autoBlock(b, hasBase) {
   return null
 }
 /** What git can tell about a conflicted file's blocks: with the base, how many need no choice. */
-async function conflictAnalysis(file) {
-  const { text, hasBase } = await call('conflictText', { file })
+async function conflictAnalysis(file, repo = state.repo) {
+  const { text, hasBase } = await call('conflictText', { file }, repo)
   const { parts } = parseConflictText(text)
   const blocks = parts.filter((x) => typeof x === 'object')
   return { parts, blocks, hasBase, auto: blocks.filter((b) => autoBlock(b, hasBase)).length }
 }
 /** Give the blocks of the file on disk their base, from git's stages, when the file has none. */
-async function withBase(file, blocks) {
+async function withBase(file, blocks, repo = state.repo) {
   if (blocks.some((b) => b.base.length)) return true
   try {
-    const a = await conflictAnalysis(file)
+    const a = await conflictAnalysis(file, repo)
     if (a.blocks.length !== blocks.length) return false
     blocks.forEach((b, i) => (b.base = a.blocks[i].base))
     return a.hasBase
@@ -9279,11 +9515,11 @@ async function withBase(file, blocks) {
   }
 }
 /** Resolve the blocks that need no choice in one file; the rest stay marked. Staged when nothing is left. */
-async function applyNonConflicting(file, sides) {
-  const text = await call('readWorkFile', { file })
+async function applyNonConflicting(file, sides, repo = state.repo) {
+  const text = await call('readWorkFile', { file }, repo)
   const { parts, eol } = parseConflictText(text)
   const blocks = parts.filter((x) => typeof x === 'object')
-  const hasBase = await withBase(file, blocks)
+  const hasBase = await withBase(file, blocks, repo)
   let applied = 0
   let left = 0
   const out = parts.map((x) => {
@@ -9293,15 +9529,16 @@ async function applyNonConflicting(file, sides) {
     left++
     return [`<<<<<<< ${x.oursLabel || sides.current}`, ...x.ours, '=======', ...x.theirs, `>>>>>>> ${x.theirsLabel || sides.incoming}`].join(eol)
   })
-  if (applied) await call('writeWorkFile', { file, text: out.join(eol), stage: left === 0 })
+  if (applied) await call('writeWorkFile', { file, text: out.join(eol), stage: left === 0 }, repo)
   return { applied, left }
 }
 
 /* ---------- reset: say what each kind does, and how to get it back ---------- */
-async function resetTo(hash, mode = 'mixed') {
+async function resetTo(hash, mode = 'mixed', repo = state.repo) {
   const cur = state.status?.branch || 'HEAD'
   const short = hash.slice(0, 7)
-  const leaving = await call('rebaseTodo', { base: hash }).then((t) => t.length, () => null)
+  const leaving = await holdFollow(() => call('rebaseTodo', { base: hash }, repo).then((t) => t.length, () => null))
+  if (state.repo !== repo) return false
   const files = state.status?.files?.length || 0
   return new Promise((resolve) => {
     let pick = mode
@@ -9343,7 +9580,7 @@ async function resetTo(hash, mode = 'mixed') {
       if (!ok) return
       if (state.sheets.length) closeSheet()
       resetHistory()
-      run('reset', { hash, mode: pick }, { success: t('Reset {branch} to {ref} ({mode})', { branch: cur, ref: short, mode: pick }) })
+      run('reset', { hash, mode: pick }, { success: t('Reset {branch} to {ref} ({mode})', { branch: cur, ref: short, mode: pick }), repo })
     }
     const onKey = (e) => isTopOverlay(overlay) && (e.key === 'Escape' ? close() : e.key === 'Enter' && pick !== 'hard' && finish(true))
     const box = h('div', { class: 'dialog choice-dialog', role: 'dialog' }, h('h3', null, t('Reset {branch} to {ref}?', { branch: cur, ref: short })), list, what, h('div', { class: 'buttons' }, h('button', { class: 'btn', onClick: close }, t('Cancel')), h('span', { class: 'grow' }), go))
@@ -9398,6 +9635,7 @@ async function cmdNote(since) {
 const cfLog = new Map()
 /** The conflicts of the operation in progress, in one place: every file, all at once or one by one, then Commit. */
 function openConflicts() {
+  const repo = state.repo
   const st = state.status
   if (!st?.state) return toast(t('Nothing is being merged right now'))
   const files = st.files.filter((f) => f.conflict)
@@ -9425,24 +9663,26 @@ function openConflicts() {
     if (!paths.length) return reopen()
     busy = true
     setBusyPage(true)
-    setBusy(1)
     const name = side === 'ours' ? sides.current : sides.incoming
     let n = 0
-    try {
-      for (const p of paths) {
-        await call('useSide', { file: p, side })
-        cfLog.set(p, side === 'ours' ? 'current' : 'incoming')
-        n++
+    await holdFollow(async () => {
+      setBusy(1)
+      try {
+        for (const p of paths) {
+          await call('useSide', { file: p, side }, repo)
+          cfLog.set(p, side === 'ours' ? 'current' : 'incoming')
+          n++
+        }
+        toast(n > 1 ? t('Kept {name} in {n} files', { name, n }) : t('Kept {name} in {n} file', { name, n }))
+      } catch (e) {
+        toast(e.message, 'error')
+      } finally {
+        setBusy(-1)
+        if (state.repo === repo) await refreshAll() // the page stays busy until it shows the new state
+        busy = false
+        if (state.repo === repo) reopen()
       }
-      toast(n > 1 ? t('Kept {name} in {n} files', { name, n }) : t('Kept {name} in {n} file', { name, n }))
-    } catch (e) {
-      toast(e.message, 'error')
-    } finally {
-      setBusy(-1)
-      await refreshAll() // the page stays busy until it shows the new state
-      busy = false
-      reopen()
-    }
+    })
   }
   /** AI resolves the files one by one; each is saved and staged, then shown as "AI · Review". */
   async function aiFiles(paths) {
@@ -9453,29 +9693,31 @@ function openConflicts() {
     setBusyPage(true)
     let done = 0
     const fails = []
-    for (const p of paths) {
-      const row = body.querySelector(`.cf-file[data-path="${CSS.escape(p)}"]`)
-      row?.classList.add('cf-working')
-      const tag = row?.querySelector('.cf-state')
-      if (tag) append(clear(tag), [h('span', { class: 'ai-dots' }, h('i'), h('i'), h('i')), t('AI is resolving…')])
-      try {
-        const r = await request('ai.resolveFile', { repo: state.repo, file: p }, 118000)
-        await call('writeWorkFile', { file: p, text: r.text, stage: true })
-        cfLog.set(p, 'ai')
-        done++
-        row?.classList.replace('cf-working', 'cf-ok')
-        if (tag) append(clear(tag), [icon('check', 11), t('Resolved by {agent}', { agent: r.agent })])
-      } catch (e) {
-        fails.push(`${basename(p)}: ${e.message}`)
-        row?.classList.remove('cf-working')
-        if (tag) append(clear(tag), [icon('alert', 11), t('AI could not resolve it')])
+    await holdFollow(async () => {
+      for (const p of paths) {
+        const row = body.querySelector(`.cf-file[data-path="${CSS.escape(p)}"]`)
+        row?.classList.add('cf-working')
+        const tag = row?.querySelector('.cf-state')
+        if (tag) append(clear(tag), [h('span', { class: 'ai-dots' }, h('i'), h('i'), h('i')), t('AI is resolving…')])
+        try {
+          const r = await request('ai.resolveFile', { repo, file: p }, 118000)
+          await call('writeWorkFile', { file: p, text: r.text, stage: true }, repo)
+          cfLog.set(p, 'ai')
+          done++
+          row?.classList.replace('cf-working', 'cf-ok')
+          if (tag) append(clear(tag), [icon('check', 11), t('Resolved by {agent}', { agent: r.agent })])
+        } catch (e) {
+          fails.push(`${basename(p)}: ${e.message}`)
+          row?.classList.remove('cf-working')
+          if (tag) append(clear(tag), [icon('alert', 11), t('AI could not resolve it')])
+        }
       }
-    }
-    if (done) toast(done > 1 ? t('AI resolved {n} files. Review them before you commit.', { n: done }) : t('AI resolved {n} file. Review them before you commit.', { n: done }), 'ok', 7000)
-    if (fails.length) toast(fails.join('\n'), 'error', 9000)
-    await refreshAll()
-    busy = false
-    reopen()
+      if (done) toast(done > 1 ? t('AI resolved {n} files. Review them before you commit.', { n: done }) : t('AI resolved {n} file. Review them before you commit.', { n: done }), 'ok', 7000)
+      if (fails.length) toast(fails.join('\n'), 'error', 9000)
+      if (state.repo === repo) await refreshAll()
+      busy = false
+      if (state.repo === repo) reopen()
+    })
   }
   const left = files.map((f) => f.path)
   const done = [...cfLog.entries()].filter(([p]) => !left.includes(p))
@@ -9511,7 +9753,7 @@ function openConflicts() {
   // which parts need no choice: counted in the background, then one button applies them all
   async function analyze(paths) {
     const info = {}
-    await Promise.all(paths.map((p) => conflictAnalysis(p).then((a) => (info[p] = a), () => null)))
+    await Promise.all(paths.map((p) => conflictAnalysis(p, repo).then((a) => (info[p] = a), () => null)))
     if (!sheet.el.isConnected) return
     let total = 0
     for (const p of paths) {
@@ -9533,24 +9775,26 @@ function openConflicts() {
     if (!paths.length) return reopen()
     busy = true
     setBusyPage(true)
-    setBusy(1)
     let n = 0
     let whole = 0
-    try {
-      for (const p of paths) {
-        const r = await applyNonConflicting(p, sides)
-        n += r.applied
-        if (r.applied && !r.left) (cfLog.set(p, 'auto'), whole++)
+    await holdFollow(async () => {
+      setBusy(1)
+      try {
+        for (const p of paths) {
+          const r = await applyNonConflicting(p, sides, repo)
+          n += r.applied
+          if (r.applied && !r.left) (cfLog.set(p, 'auto'), whole++)
+        }
+        toast((n === 1 ? t('Merged {n} part automatically', { n }) : t('Merged {n} parts automatically', { n })) + (whole ? ` · ${whole === 1 ? t('{n} file done', { n: whole }) : t('{n} files done', { n: whole })}` : '') + '. ' + t('The rest need your choice.'))
+      } catch (e) {
+        toast(e.message, 'error')
+      } finally {
+        setBusy(-1)
+        if (state.repo === repo) await refreshAll()
+        busy = false
+        if (state.repo === repo) reopen()
       }
-      toast((n === 1 ? t('Merged {n} part automatically', { n }) : t('Merged {n} parts automatically', { n })) + (whole ? ` · ${whole === 1 ? t('{n} file done', { n: whole }) : t('{n} files done', { n: whole })}` : '') + '. ' + t('The rest need your choice.'))
-    } catch (e) {
-      toast(e.message, 'error')
-    } finally {
-      setBusy(-1)
-      await refreshAll()
-      busy = false
-      reopen()
-    }
+    })
   }
   if (files.length) setTimeout(() => analyze(left), 0)
   // file by file
@@ -9586,7 +9830,7 @@ function openConflicts() {
           icon('check', 13),
           h('span', { class: 'grow ellipsis mono cf-name' }, p),
           h('span', { class: 'cf-state' }, how[kind] || t('Resolved')),
-          h('button', { class: 'btn sm', title: t('See the result against your branch'), onClick: () => showDiff(t('{file} · result', { file: basename(p) }), () => call('diff', { file: p, staged: true })) }, t('Review'))
+          h('button', { class: 'btn sm', title: t('See the result against your branch'), onClick: () => showDiff(t('{file} · result', { file: basename(p) }), () => call('diff', { file: p, staged: true }, repo)) }, t('Review'))
         )
       )
     body.append(list)
@@ -9596,10 +9840,10 @@ function openConflicts() {
   function finish() {
     closeSheet()
     cfLog.clear()
-    run('continue', {}, { success: st.state === 'merge' ? t('Merge committed') : t('Continued') })
+    run('continue', {}, { success: st.state === 'merge' ? t('Merge committed') : t('Continued'), repo })
   }
   openSheet(t('Conflicts · {incoming} → {current}', { incoming: sides.incoming, current: sides.current }), body, [
-    h('button', { class: 'btn sm danger', onClick: async () => (await confirmBox(t('Abort {op}?', { op: st.state }), t('{branch} goes back to how it was before.', { branch: sides.current }), t('Abort'), true)) && (closeSheet(), cfLog.clear(), run('abort', {}, { success: t('Aborted') })) }, t('Abort')),
+    h('button', { class: 'btn sm danger', onClick: async () => (await confirmBox(t('Abort {op}?', { op: st.state }), t('{branch} goes back to how it was before.', { branch: sides.current }), t('Abort'), true)) && (closeSheet(), cfLog.clear(), run('abort', {}, { success: t('Aborted'), repo })) }, t('Abort')),
     h('button', { class: 'btn sm primary', disabled: files.length > 0, title: files.length ? t('Resolve every file first') : '', onClick: finish }, icon('check', 12), finishLabel)
   ])
   const sheet = state.sheets[state.sheets.length - 1]
@@ -9612,12 +9856,14 @@ function openConflicts() {
  * name, or both; the result is shown and can be edited. Saving opens the next conflicted file.
  */
 async function resolveConflict(file) {
+  const repo = state.repo
   let text
   try {
-    text = await call('readWorkFile', { file })
+    text = await call('readWorkFile', { file }, repo)
   } catch (e) {
     return toast(e.message, 'error')
   }
+  if (state.repo !== repo) return
   const eolStr = text.includes('\r\n') ? '\r\n' : '\n'
   const lines = text.split(/\r?\n/)
   const parts = [] // strings and conflict blocks
@@ -9644,13 +9890,16 @@ async function resolveConflict(file) {
   const blocks = parts.filter((x) => typeof x === 'object')
   if (!blocks.length) {
     if (await confirmBox(t('No conflict markers left'), t('{file} has no conflict markers. Mark it as resolved?', { file }), t('Mark resolved'))) {
-      await run('stage', { files: [file] }, { success: t('Marked resolved') })
-      nextConflict(file)
+      await holdFollow(async () => {
+        await run('stage', { files: [file] }, { success: t('Marked resolved'), repo })
+        if (state.repo === repo) nextConflict(file)
+      })
     }
     return
   }
   const sides = conflictSides(blocks[0])
-  const hasBase = await withBase(file, blocks)
+  const hasBase = await withBase(file, blocks, repo)
+  if (state.repo !== repo) return
   const all = (state.status?.files || []).filter((f) => f.conflict).map((f) => f.path)
   const pos = all.indexOf(file)
   const body = h('div', { class: 'resolver' })
@@ -9729,7 +9978,7 @@ async function resolveConflict(file) {
     tick()
     const timer = setInterval(tick, 1000)
     try {
-      const r = await request('ai.resolveFile', { repo: state.repo, file }, 118000)
+      const r = await request('ai.resolveFile', { repo, file }, 118000)
       aiText = r.text
       aiArea.value = r.text
       aiArea.rows = Math.min(30, Math.max(8, r.text.split('\n').length))
@@ -9749,16 +9998,20 @@ async function resolveConflict(file) {
   }
   async function save() {
     const out = aiText != null ? aiArea.value : parts.map((x) => (typeof x === 'string' ? x : x.result.join(eolStr))).join(eolStr)
-    try {
-      await call('writeWorkFile', { file, text: out, stage: true })
-      cfLog.set(file, aiText != null ? 'ai' : 'manual')
-      toast(t('{file} resolved', { file: basename(file) }))
-      closeSheet()
-      await refreshAll()
-      nextConflict(file)
-    } catch (e) {
-      toast(e.message, 'error')
-    }
+    await holdFollow(async () => {
+      try {
+        await call('writeWorkFile', { file, text: out, stage: true }, repo)
+        cfLog.set(file, aiText != null ? 'ai' : 'manual')
+        toast(t('{file} resolved', { file: basename(file) }))
+        closeSheet()
+        if (state.repo === repo) {
+          await refreshAll()
+          nextConflict(file)
+        }
+      } catch (e) {
+        toast(e.message, 'error')
+      }
+    })
   }
   openSheet(t('Resolve {file}', { file: basename(file) }), body, [progress, saveBtn])
   const sheet = state.sheets[state.sheets.length - 1]
@@ -9959,21 +10212,41 @@ if (hasOrca) {
   } catch {}
 }
 let following = false
+let pendingFollowFocus = false
+let followFocusTimer = 0
+const isFollowHeld = () => followHold > 0 || Boolean(document.querySelector('.overlay, .menu'))
+const isFollowBlocked = () => state.pinned || (IN_TAB && docRepo) || !isShown() || state.busy > 0 || isFollowHeld()
+function scheduleFollowFocus() {
+  if (!pendingFollowFocus || followFocusTimer) return
+  followFocusTimer = setTimeout(() => {
+    followFocusTimer = 0
+    if (pendingFollowFocus) followFocus()
+  }, 0)
+}
 async function followFocus() {
+  if (state.pinned || (IN_TAB && docRepo)) {
+    pendingFollowFocus = false
+    return
+  }
   // A confirm or menu is about this repository, and so is a running operation: switching now
   // would send the action to another one.
-  if (state.pinned || (IN_TAB && docRepo) || !isShown() || following || state.busy || document.querySelector('.overlay, .menu')) return
+  if (following || isFollowBlocked()) {
+    pendingFollowFocus = true
+    return
+  }
+  pendingFollowFocus = false
   following = true
   try {
     await followFocusOnce()
   } finally {
     following = false
+    if (pendingFollowFocus) scheduleFollowFocus()
   }
 }
 async function followFocusOnce() {
   const before = state.repo
-  await resolveRepo()
-  if (state.repo !== before) refreshAll()
+  const ok = await resolveRepo({ fromFollow: true })
+  if (ok && state.repo !== before) refreshAll()
 }
 // The Git Control tab tells the worker when it is shown or hidden, so switching to another workspace
 // while on Git Control brings that workspace's Git Control to the front. A hidden tab may only shrink
@@ -10136,9 +10409,11 @@ function rowActions(c) {
     act('branch', t('New branch here'), () => newBranch(c.hash)),
     act('copy', t('Copy hash'), () => copy(c.hash)),
     act('more', t('More…'), async (e) => {
+      const repo = state.repo
       const anchor = e.currentTarget
-      const full = { ...c, ...(await call('commitShow', { hash: c.hash }).catch(() => ({ message: c.subject || '' }))), refs: c.refs, parents: c.parents }
-      commitMenu(anchor, full)
+      const full = { ...c, ...(await holdFollow(() => call('commitShow', { hash: c.hash }, repo).catch(() => ({ message: c.subject || '' })))), refs: c.refs, parents: c.parents }
+      if (state.repo !== repo) return
+      commitMenu(anchor, full, null, repo)
     })
   )
 }
@@ -10349,7 +10624,7 @@ if (hasOrca) request('ui.language', {}, 10000).then((r) => r?.lang && applyLang(
   }
   const start = state.pinned || (IN_TAB ? docRepo : store.get('lastRepo', null))
   if (start) {
-    setRepo(start)
+    setRepo(start, { paint: false })
     if (pending?.tab && TABS.some(([id]) => id === pending.tab)) state.tab = pending.tab
     if (pending?.overview) state.tab = 'repos'
     // kept as this repository's tab, so restoring it later does not go back to the one before

@@ -57,6 +57,7 @@ try {
   let pipelinesOverride = null
   let pipeWatchOverride = null
   let holdConfigList = null
+  let gitGate = null
   let rewrite = null // { from, to }: requests naming the locator `from` run on the local repository `to`, except the ones recorded as sent
   const RAW = new Set(['reviews.detail', 'reviews.act', 'reviews.queue'])
 
@@ -116,6 +117,7 @@ try {
         const out = typeof pipeWatchOverride === 'function' ? await pipeWatchOverride(input) : pipeWatchOverride
         return { out }
       }
+      if (name === 'git' && gitGate) await gitGate(input)
       if (slowStatus && name === 'git' && input?.op === 'status') await new Promise((res) => setTimeout(res, slowStatus))
       if (rewrite && !RAW.has(name)) input = Object.fromEntries(Object.entries(input || {}).map(([k, v]) => [k, v === rewrite.from ? rewrite.to : v]))
       return { out: await handlers[name](input) }
@@ -144,8 +146,12 @@ try {
       return nativeCI(id)
     }
     const listeners = new Map()
+    const hostListeners = new Map()
     window.__post = (name, data) => {
       for (const fn of listeners.get(name) || []) fn(data)
+    }
+    window.__emitOrca = (name, data) => {
+      for (const fn of hostListeners.get(name) || []) fn(data)
     }
     window.orca = Object.freeze({
       api: { major: 1, minor: 3 },
@@ -171,7 +177,11 @@ try {
         }
       },
       host: { has: () => false, call: async () => ({}) },
-      on: () => ({ dispose() {} })
+      on: (name, fn) => {
+        if (!hostListeners.has(name)) hostListeners.set(name, new Set())
+        hostListeners.get(name).add(fn)
+        return { dispose: () => hostListeners.get(name)?.delete(fn) }
+      }
     })
   })
   const html = readFileSync(path.join(PLUGIN, 'panel/sidebar.html'), 'utf8')
@@ -5686,6 +5696,2665 @@ try {
       pipelinesOverride = null
       pipeWatchOverride = null
       await restoreWatchIntervals()
+    }
+  })
+
+  await step('Y1 repo switch: paints snapshot at once while worker answers are held, isolates A from B, restores tab/scroll/open commit, keeps skeleton without snapshot and worker-cached tabs', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const repoA = path.join(root, 'y1-repo-a')
+    const repoB = path.join(root, 'y1-repo-b')
+    const repoC = path.join(root, 'y1-repo-c')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+    mkdirSync(repoC, { recursive: true })
+    gIn(repoA, 'init', '-q', '-b', 'branch-a-y1')
+    for (let i = 1; i <= 5; i++) {
+      writeFileSync(path.join(repoA, `a${i}.txt`), `A ${i}\n`)
+      gIn(repoA, 'add', '.')
+      gIn(repoA, 'commit', '-qm', `Y1-A commit ${i}`)
+    }
+    writeFileSync(path.join(repoA, 'a1.txt'), 'stashed-a\n')
+    gIn(repoA, 'stash', 'push', '-qm', 'A stash')
+    writeFileSync(path.join(repoA, 'a1.txt'), 'dirty-a1\n')
+    writeFileSync(path.join(repoA, 'a2.txt'), 'dirty-a2\n')
+
+    gIn(repoB, 'init', '-q', '-b', 'branch-b-y1')
+    for (let i = 1; i <= 25; i++) {
+      writeFileSync(path.join(repoB, `b${i}.txt`), `B ${i}\n`)
+      gIn(repoB, 'add', '.')
+      gIn(repoB, 'commit', '-qm', `Y1-B commit ${i}`)
+    }
+    writeFileSync(path.join(repoB, 'b1.txt'), 'dirty-b1\n')
+
+    gIn(repoC, 'init', '-q', '-b', 'branch-c-y1')
+    writeFileSync(path.join(repoC, 'c1.txt'), 'C 1\n')
+    gIn(repoC, 'add', '.')
+    gIn(repoC, 'commit', '-qm', 'Y1-C commit 1')
+
+    let activeY1 = repoB
+    let releaseB = null
+    let releaseB2 = null
+    let releaseC = null
+    let releaseB3 = null
+    let releaseB4 = null
+    let bDelayTimer = null
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeY1,
+        workspaces: [
+          { name: 'y1-repo-a', branch: 'branch-a-y1', path: repoA },
+          { name: 'y1-repo-b', branch: 'branch-b-y1', path: repoB },
+          { name: 'y1-repo-c', branch: 'branch-c-y1', path: repoC }
+        ]
+      })
+
+      await clickTab('History')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('History')), 'Y1 start on History')
+
+      // Load repo B once so it has a full snapshot, remembered History tab, scroll offset and open commit
+      activeY1 = repoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-b').catch(() => false), 'Y1 initial B loaded')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-B commit 25')).catch(() => false), 'Y1 initial B history loaded')
+      await until(() => page.evaluate((k) => { const s = JSON.parse(localStorage.getItem(k) || 'null'); return Boolean(s?.status && s?.refs && s?.commits?.length) }, snapKey(repoB)), 'Y1 B snapshot stored')
+
+      await page.evaluate(() => {
+        const m = document.querySelector('#main')
+        m.scrollTop = 220
+        m.dispatchEvent(new Event('scroll'))
+      })
+      await until(() => page.evaluate((k) => (JSON.parse(localStorage.getItem(k) || '{}').scroll || 0) > 100, viewKey(repoB)), 'Y1 B scroll remembered')
+      await page.evaluate(() => {
+        const row = [...document.querySelectorAll('#main .commit-row')].find((r) => r.textContent.includes('Y1-B commit 18'))
+        row?.click()
+      })
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || '{}').open), viewKey(repoB)), 'Y1 B open commit remembered')
+      await until(() => page.$('#main .commit-inline').then(Boolean), 'Y1 B inline detail open')
+      await page.evaluate(() => {
+        const m = document.querySelector('#main')
+        m.scrollTop = 220
+        m.dispatchEvent(new Event('scroll'))
+      })
+      await until(() => page.evaluate((k) => (JSON.parse(localStorage.getItem(k) || '{}').scroll || 0) >= 200, viewKey(repoB)), 'Y1 B scroll >= 200 remembered')
+
+      // Load repo A once so it also has a snapshot, remembered History tab, and distinct branch/commits/counts
+      activeY1 = repoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-a').catch(() => false), 'Y1 A loaded')
+      await clickTab('History')
+      await until(() => page.$eval('#branchLine .branch-chip .ellipsis', (e) => e.textContent === 'branch-a-y1').catch(() => false), 'Y1 A branch shown')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-A commit 5')).catch(() => false), 'Y1 A history loaded')
+      await until(() => page.$eval('.badge.tb-changes', (e) => e.textContent.trim() === '2').catch(() => false), 'Y1 A changes badge 2')
+      await until(() => page.$eval('.badge.tb-stash', (e) => e.textContent.trim() === '1').catch(() => false), 'Y1 A stash badge 1')
+      await until(() => page.evaluate((k) => { const s = JSON.parse(localStorage.getItem(k) || 'null'); return Boolean(s?.status && s?.refs && s?.commits?.length) }, snapKey(repoA)), 'Y1 A snapshot stored')
+
+      // Create a fresh commit and branch on repo B on disk after B's snapshot was saved
+      gIn(repoB, 'branch', 'fresh-branch-b')
+      writeFileSync(path.join(repoB, 'b26.txt'), 'B 26\n')
+      gIn(repoB, 'add', 'b26.txt')
+      gIn(repoB, 'commit', '-qm', 'Y1-B fresh after snap')
+
+      // Hold B's status, refs and log behind a controlled gate (1.5 s fallback timer to measure pre-fix delay)
+      let gateReleased = false
+      const entered = { status: false, refs: false, log: false }
+      let onAllEntered
+      const allEntered = new Promise((r) => (onAllEntered = r))
+      const bGate = new Promise((r) => (releaseB = () => ((gateReleased = true), r())))
+      gitGate = async (input) => {
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs' || input.op === 'log')) {
+          entered[input.op] = true
+          if (entered.status && entered.refs && entered.log) onAllEntered()
+          await bGate
+        }
+      }
+
+      // Switch to B via workspace.changed and measure first paint frame-by-frame
+      activeY1 = repoB
+      bDelayTimer = setTimeout(() => releaseB?.(), 1500)
+      const measured = await page.evaluate(() => new Promise((resolve) => {
+        const t0 = performance.now()
+        let leakedFrame = null
+        let done = false
+        const inspect = () => {
+          const repoName = document.querySelector('#repoName')?.textContent || ''
+          const branch = document.querySelector('#branchLine .branch-chip .ellipsis')?.textContent || ''
+          const main = document.querySelector('#main')
+          const mainText = main?.textContent || ''
+          const changesBadge = document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
+          const stashBadge = document.querySelector('.badge.tb-stash')?.textContent?.trim() || null
+          const hasBHeader = repoName === 'y1-repo-b'
+          const hasBBranch = branch === 'branch-b-y1'
+          const hasBCommit = mainText.includes('Y1-B commit 25')
+          const hasABranch = branch === 'branch-a-y1'
+          const hasACommit = mainText.includes('Y1-A commit')
+          if ((hasBHeader || hasBBranch || hasBCommit) && (hasABranch || hasACommit || stashBadge !== null || changesBadge === '2')) {
+            leakedFrame ||= { repoName, branch, hasABranch, hasACommit, changesBadge, stashBadge }
+          }
+          if (hasBBranch && hasBCommit) {
+            done = true
+            resolve({
+              firstPaintMs: Math.round(performance.now() - t0),
+              leakedFrame,
+              repoName,
+              branch,
+              hasABranch,
+              hasACommit,
+              changesBadge,
+              stashBadge,
+              activeTab: document.querySelector('.tab.active')?.textContent?.trim() || '',
+              scrollTop: Math.round(main?.scrollTop || 0),
+              openSelected: Boolean(document.querySelector('#main .commit-row.selected')?.textContent?.includes('Y1-B commit 18')),
+              hasInline: Boolean(document.querySelector('#main .commit-inline'))
+            })
+            return
+          }
+          if (!done && performance.now() - t0 < 5000) requestAnimationFrame(inspect)
+          else if (!done) resolve({ timedOut: true, firstPaintMs: Math.round(performance.now() - t0), leakedFrame })
+        }
+        window.__emitOrca('workspace.changed')
+        requestAnimationFrame(inspect)
+      }))
+      clearTimeout(bDelayTimer)
+      bDelayTimer = null
+      console.log(`      Y1 measured first paint: ${measured.firstPaintMs} ms (gateReleased=${gateReleased})`)
+      if (measured.timedOut) throw new Error('Y1 timed out waiting for B to paint')
+      if (gateReleased) throw new Error(`Y1 B did not paint from snapshot before worker gate released (firstPaintMs=${measured.firstPaintMs})`)
+      if (measured.leakedFrame) throw new Error('Y1 A leaked under B in a frame: ' + JSON.stringify(measured.leakedFrame))
+      if (measured.hasABranch || measured.hasACommit || measured.stashBadge !== null || measured.changesBadge !== '1') {
+        throw new Error('Y1 bad isolation on first paint frame: ' + JSON.stringify(measured))
+      }
+      if (!measured.activeTab.includes('History') || measured.scrollTop < 100 || !measured.openSelected || !measured.hasInline) {
+        throw new Error('Y1 remembered tab/scroll/open commit not restored: ' + JSON.stringify(measured))
+      }
+
+      // While B's answers are still held, background refresh started for status, refs and log
+      await withDeadline(allEntered, 'Y1 background refresh started status/refs/log for B', 3000)
+
+      // Action started on the snapshot before fresh answers arrive: quickSwitch waits for B's real refs
+      await page.evaluate(() => document.querySelector('#branchLine .branch-chip')?.click())
+      await twoFrames()
+      if (await page.$('.menu')) throw new Error('Y1 quickSwitch opened from stale snapshot instead of waiting for real refs')
+
+      // Release B's gate: quickSwitch opens with B's real branch (fresh-branch-b) and fresh commit appears
+      releaseB()
+      releaseB = null
+      gitGate = null
+      await until(() => page.$eval('.menu', (m) => m.textContent.includes('fresh-branch-b')).catch(() => false), 'Y1 quickSwitch showed B real fresh branch', 4000)
+      await page.keyboard.press('Escape')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-B fresh after snap')).catch(() => false), 'Y1 fresh commit updated after gate release', 5000)
+
+      // Write action started on B's snapshot before fresh status arrives acts on B's real repo (not A)
+      await clickTab('Changes')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('b1.txt')).catch(() => false), 'Y1 B Changes shown')
+      activeY1 = repoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-a').catch(() => false), 'Y1 back to A before action check')
+      let onB2Status
+      const b2StatusEntered = new Promise((r) => (onB2Status = r))
+      const b2Gate = new Promise((r) => (releaseB2 = r))
+      gitGate = async (input) => {
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) {
+          if (input.op === 'status') onB2Status()
+          await b2Gate
+        }
+      }
+      activeY1 = repoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('b1.txt') && !e.textContent.includes('a1.txt')).catch(() => false), 'Y1 B Changes painted from snapshot')
+      await withDeadline(b2StatusEntered, 'Y1 B status held during stage action', 3000)
+      await page.evaluate(() => {
+        const row = [...document.querySelectorAll('#main .item')].find((r) => r.textContent.includes('b1.txt'))
+        row?.querySelector('button[title="Stage"], button[aria-label="Stage"]')?.click()
+      })
+      await until(() => gIn(repoB, 'diff', '--cached', '--name-only').includes('b1.txt'), 'Y1 stage acted on B real repo while status held', 4000)
+      if (gIn(repoA, 'diff', '--cached', '--name-only')) throw new Error('Y1 stage touched repo A')
+      releaseB2()
+      releaseB2 = null
+      gitGate = null
+      await until(() => page.evaluate(() => !document.querySelector('.loading')), 'Y1 stage finished', 4000)
+
+      // Repository without a snapshot still shows the loading skeleton
+      let onCStatus
+      const cStatusEntered = new Promise((r) => (onCStatus = r))
+      const cGate = new Promise((r) => (releaseC = r))
+      gitGate = async (input) => {
+        if (input?.repo === repoC && input.op === 'status') {
+          onCStatus()
+          await cGate
+        }
+      }
+      activeY1 = repoC
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(cStatusEntered, 'Y1 C status entered', 3000)
+      await until(() => page.$('.repo-loading').then(Boolean), 'Y1 skeleton shown for repo without snapshot', 3000)
+      releaseC()
+      releaseC = null
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-c').catch(() => false), 'Y1 C loaded after gate release', 4000)
+      if (await page.$('.repo-loading')) throw new Error('Y1 skeleton remained after C loaded')
+
+      // Pipelines and MR / PR tabs draw from worker's cached answer on switch, not from snapshot, and never keep A's rows
+      let pipeCallsY1 = 0
+      let pipeTitleY1 = 'Y1 worker pipe v1'
+      pipelinesOverride = () => (pipeCallsY1++, pipeAnswer([pipeItem(9981, { title: pipeTitleY1 })], { cache: { at: Date.now() - 1000, interval: 15000, failed: false, fromCache: true, stored: true } }))
+      pipeWatchOverride = () => ({ ok: true, at: Date.now() - 1000, known: true })
+      activeY1 = repoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-b').catch(() => false), 'Y1 B loaded for pipelines check')
+      await clickTab('Pipelines')
+      await until(() => page.$eval('.pipes-tab', (e) => e.textContent.includes('Y1 worker pipe v1')).catch(() => false), 'Y1 B pipelines v1 drawn')
+      activeY1 = repoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-A commit 5')).catch(() => false), 'Y1 A loaded before pipelines switch')
+
+      pipeTitleY1 = 'Y1 worker pipe v2'
+      const beforePipeCalls = pipeCallsY1
+      const b3Gate = new Promise((r) => (releaseB3 = r))
+      gitGate = async (input) => {
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) await b3Gate
+      }
+      activeY1 = repoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker pipe v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B pipelines drawn from worker while git held', 3000)
+      if (pipeCallsY1 <= beforePipeCalls) throw new Error('Y1 Pipelines did not ask worker on switch')
+      releaseB3()
+      releaseB3 = null
+      gitGate = null
+
+      let rvCallsY1 = 0
+      let rvTitleY1 = 'Y1 worker MR v1'
+      reviewsOverride = () => (rvCallsY1++, rvAnswer([rvItem(9982, { title: rvTitleY1 })], { cache: { at: Date.now() - 1000, interval: 180000, failed: false, fromCache: true } }))
+      await clickTab('MR / PR')
+      await until(() => page.$eval('.reviews', (e) => e.textContent.includes('Y1 worker MR v1')).catch(() => false), 'Y1 B MR v1 drawn')
+      activeY1 = repoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-A commit 5')).catch(() => false), 'Y1 A loaded before reviews switch')
+
+      rvTitleY1 = 'Y1 worker MR v2'
+      const beforeRvCalls = rvCallsY1
+      const b4Gate = new Promise((r) => (releaseB4 = r))
+      gitGate = async (input) => {
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) await b4Gate
+      }
+      activeY1 = repoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker MR v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B reviews drawn from worker while git held', 3000)
+      if (rvCallsY1 <= beforeRvCalls) throw new Error('Y1 MR / PR did not ask worker on switch')
+      releaseB4()
+      releaseB4 = null
+      gitGate = null
+    } finally {
+      clearTimeout(bDelayTimer)
+      releaseB?.()
+      releaseB2?.()
+      releaseC?.()
+      releaseB3?.()
+      releaseB4?.()
+      gitGate = null
+      reviewsOverride = null
+      pipelinesOverride = null
+      pipeWatchOverride = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(repoA), snapKey(repoB), snapKey(repoC), viewKey(repoA), viewKey(repoB), viewKey(repoC)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'Y1 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('Y2 focus follow: follows at once on becoming shown, on window focus, and when an overlay, menu or busy action unblocks a queued workspace.changed', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    let targetY2 = repo
+    let releaseFetch1 = null
+    let releaseFetch2 = null
+    let onY2Resolve = null
+    // Pause the 5-second followFocus fallback timer so no periodic tick can mask a missing immediate follow
+    await page.evaluate(() => {
+      window.__y2OrigIW = Object.getOwnPropertyDescriptor(window, 'innerWidth')
+      window.__y2Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__y2Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => {
+        onY2Resolve?.()
+        return {
+          focused: targetY2,
+          workspaces: [
+            { name: 'main', branch: 'main', path: repo },
+            { name: 'other', branch: 'main', path: repo2 }
+          ]
+        }
+      }
+      const switchToApp = async () => {
+        targetY2 = repo
+        await page.evaluate(() => window.__emitOrca('workspace.changed'))
+        await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'Y2 reset to app', 4000)
+      }
+      const probeFollow = async (expectedName, trigger, deadlineMs = 800) => {
+        const t0 = Date.now()
+        let onRes
+        const resolveArrived = new Promise((r) => (onRes = r))
+        onY2Resolve = () => {
+          onY2Resolve = null
+          onRes()
+        }
+        const domMutated = page.evaluate(
+          (want, ms) =>
+            new Promise((resolve, reject) => {
+              const el = document.querySelector('#repoName')
+              if (!el) return reject(new Error('missing #repoName'))
+              if (el.textContent === want) return resolve(true)
+              const timer = setTimeout(() => (obs.disconnect(), reject(new Error('timeout'))), ms)
+              const obs = new MutationObserver(() => {
+                if (el.textContent === want) {
+                  clearTimeout(timer)
+                  obs.disconnect()
+                  resolve(true)
+                }
+              })
+              obs.observe(el, { childList: true, characterData: true, subtree: true })
+            }),
+          expectedName,
+          deadlineMs
+        )
+        try {
+          await trigger()
+          await withDeadline(Promise.all([resolveArrived, domMutated]), `Y2 follow ${expectedName}`, deadlineMs)
+          return { ok: true, ms: Date.now() - t0 }
+        } catch {
+          domMutated.catch(() => {})
+          onY2Resolve = null
+          return { ok: false, ms: Date.now() - t0 }
+        }
+      }
+
+      const verdicts = {}
+
+      // 1. Hidden via visibilityState -> workspace switched while hidden -> shown via visibilitychange (no focus event)
+      await switchToApp()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 hidden visibilitychange bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while hidden (visibilityState)')
+      verdicts.visibilityShown = await probeFollow('other', () =>
+        page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+          document.dispatchEvent(new Event('visibilitychange'))
+        })
+      )
+
+      // 1b. Hidden via visibilityState -> workspace switched WITHOUT workspace.changed -> shown via visibilitychange
+      await switchToApp()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      targetY2 = repo2
+      await syncBridge('Y2 hidden no-event bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while hidden without event')
+      verdicts.visibilityShownNoEvent = await probeFollow('other', () =>
+        page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+          document.dispatchEvent(new Event('visibilitychange'))
+        })
+      )
+
+      // 2. Hidden via 0-width ResizeObserver -> workspace switched while shrunk -> restored via ResizeObserver (no visibilitychange, no focus)
+      await switchToApp()
+      await page.evaluate(() => {
+        Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => 0 })
+      })
+      await page.setViewport({ width: 338, height: 820 })
+      await twoFrames()
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 shrunk workspace.changed bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while shrunk to 0 width')
+      verdicts.resizeShown = await probeFollow('other', async () => {
+        await page.evaluate(() => {
+          if (window.__y2OrigIW) Object.defineProperty(window, 'innerWidth', window.__y2OrigIW)
+          else delete window.innerWidth
+        })
+        await page.setViewport({ width: 340, height: 820 })
+        await twoFrames()
+      })
+
+      // 3. Window focus follows at once even without workspace.changed
+      await switchToApp()
+      targetY2 = repo2
+      verdicts.windowFocus = await probeFollow('other', () => page.evaluate(() => window.dispatchEvent(new Event('focus'))))
+
+      // 4. Overlay blocks workspace.changed, then closing overlay follows at once
+      await switchToApp()
+      await page.keyboard.down('Control')
+      await page.keyboard.press('Period')
+      await page.keyboard.up('Control')
+      await until(() => page.$('.overlay').then(Boolean), 'Y2 overlay opened', 2000)
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 overlay blocked bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while overlay was open')
+      verdicts.overlayClosed = await probeFollow('other', async () => {
+        await page.keyboard.press('Escape')
+        await until(() => page.$('.overlay').then((x) => !x), 'Y2 overlay closed', 2000)
+      })
+
+      // 5. Menu blocks workspace.changed, then closing menu follows at once
+      await switchToApp()
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="pull"]')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'Y2 menu opened', 2000)
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 menu blocked bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while menu was open')
+      verdicts.menuClosed = await probeFollow('other', async () => {
+        await page.keyboard.press('Escape')
+        await until(() => page.$('.menu').then((x) => !x), 'Y2 menu closed', 2000)
+      })
+
+      // 6. Busy action blocks workspace.changed, then finishing busy action follows at once
+      await switchToApp()
+      let onFetch1
+      const fetch1Entered = new Promise((r) => (onFetch1 = r))
+      const fetch1Gate = new Promise((r) => (releaseFetch1 = r))
+      gitGate = async (input) => {
+        if (input?.op === 'fetch' && input?.repo === repo) {
+          onFetch1()
+          await fetch1Gate
+        }
+      }
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="fetch"]')?.click())
+      await withDeadline(fetch1Entered, 'Y2 fetch1 entered', 3000)
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 busy blocked bridge')
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched while busy')
+      verdicts.busyEnded = await probeFollow('other', () => {
+        gitGate = null
+        releaseFetch1()
+        releaseFetch1 = null
+      }, 1500)
+
+      // 7. Clicking a menu action while workspace.changed was queued runs that action on repo A first, then switches to B
+      await switchToApp()
+      let fetch2Repo = null
+      let onFetch2
+      const fetch2Entered = new Promise((r) => (onFetch2 = r))
+      const fetch2Gate = new Promise((r) => (releaseFetch2 = r))
+      gitGate = async (input) => {
+        if (input?.op === 'fetch') {
+          fetch2Repo = input.repo
+          onFetch2()
+          await fetch2Gate
+        }
+      }
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="pull"]')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'Y2 menu2 opened', 2000)
+      targetY2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('Y2 menu2 queued bridge')
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Fetch all'))?.click())
+      await withDeadline(fetch2Entered, 'Y2 fetch2 entered from menu', 3000)
+      if (fetch2Repo !== repo) throw new Error(`Y2 menu action ran on wrong repo: ${fetch2Repo}`)
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'app') throw new Error('Y2 switched mid-menu-action')
+      verdicts.menuActionThenFollow = await probeFollow('other', () => {
+        gitGate = null
+        releaseFetch2()
+        releaseFetch2 = null
+      }, 1500)
+
+      console.log('      Y2 probe verdicts: ' + JSON.stringify(verdicts))
+      const failed = Object.entries(verdicts).filter(([, v]) => !v.ok).map(([k]) => k)
+      if (failed.length) throw new Error('Y2 did not follow at once for: ' + failed.join(', '))
+    } finally {
+      releaseFetch1?.()
+      releaseFetch2?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      await page.evaluate(() => {
+        if (window.__y2OrigIW) Object.defineProperty(window, 'innerWidth', window.__y2OrigIW)
+        delete window.__y2OrigIW
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+        for (const it of window.__y2Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__y2Paused5s
+      }).catch(() => {})
+      await page.setViewport({ width: 340, height: 820 }).catch(() => {})
+      focusedRepo = repo
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'Y2 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('N1 action repo isolation: multi-step commit stays on A through confirm and stageAll, fetch toast uses A status, post-lookup recheck holds switch, quickSwitch stays on A, and follow runs only after completion', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const n1Origin = path.join(root, 'n1-origin.git')
+    const n1RepoA = path.join(root, 'n1-repo-a')
+    const n1RepoB = path.join(root, 'n1-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', n1Origin])
+    mkdirSync(n1RepoA, { recursive: true })
+    mkdirSync(n1RepoB, { recursive: true })
+    gIn(n1RepoA, 'init', '-q', '-b', 'feat-a-n1')
+    writeFileSync(path.join(n1RepoA, 'a.txt'), 'init A\n')
+    gIn(n1RepoA, 'add', '.')
+    gIn(n1RepoA, 'commit', '-qm', 'N1-A initial')
+    gIn(n1RepoA, 'branch', 'other-branch-a')
+    gIn(n1RepoA, 'remote', 'add', 'origin', n1Origin)
+    gIn(n1RepoA, 'push', '-qu', 'origin', 'feat-a-n1')
+    writeFileSync(path.join(n1RepoA, 'a.txt'), 'unstaged change A\n')
+
+    gIn(n1RepoB, 'init', '-q', '-b', 'branch-b-n1')
+    writeFileSync(path.join(n1RepoB, 'b.txt'), 'init B\n')
+    gIn(n1RepoB, 'add', '.')
+    gIn(n1RepoB, 'commit', '-qm', 'N1-B initial')
+    gIn(n1RepoB, 'branch', 'other-branch-b')
+    writeFileSync(path.join(n1RepoB, 'b-staged.txt'), 'staged in B\n')
+    gIn(n1RepoB, 'add', 'b-staged.txt')
+
+    let activeN1 = n1RepoB
+    let releaseStage = null
+    let releaseFetch = null
+    let releaseAfterFetchStatus = null
+    let releaseResolveHold = null
+    let releaseFetch3 = null
+    let releaseQsRefs = null
+    let holdResolveOnce = null
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    // Pause the 5-second followFocus fallback timer so "followed after the action" cannot be met by the tick
+    await page.evaluate(() => {
+      window.__n1Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__n1Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => {
+        if (holdResolveOnce) {
+          const fn = holdResolveOnce
+          holdResolveOnce = null
+          await fn()
+        }
+        return {
+          focused: activeN1,
+          workspaces: [
+            { name: 'n1-repo-a', branch: 'feat-a-n1', path: n1RepoA },
+            { name: 'n1-repo-b', branch: 'branch-b-n1', path: n1RepoB }
+          ]
+        }
+      }
+
+      // Seed snapshots for B and A on Changes tab
+      await clickTab('Changes')
+      activeN1 = n1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-b').catch(() => false), 'N1 seed B')
+      await clickTab('Changes')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('b-staged.txt')).catch(() => false), 'N1 seed B changes')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(n1RepoB)), 'N1 B snap stored')
+
+      activeN1 = n1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-a').catch(() => false), 'N1 seed A')
+      await clickTab('Changes')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('a.txt')).catch(() => false), 'N1 seed A changes')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(n1RepoA)), 'N1 A snap stored')
+
+      // (i) Unstaged change + typed message on A -> Nothing staged confirm open -> workspace.changed to B -> Stage all & commit with stageAll held
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'N1 commit meant for A'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await page.evaluate(() => document.querySelector('#main .commit-box .btn.primary')?.click())
+      await until(() => page.$eval('.overlay .dialog', (d) => d.textContent.includes('Stage all')).catch(() => false), 'N1 Nothing staged confirm open', 3000)
+
+      const commitReqs = []
+      let onStageEntered
+      const stageEntered = new Promise((r) => (onStageEntered = r))
+      const stageGate = new Promise((r) => (releaseStage = r))
+      gitGate = async (input) => {
+        if (input?.op === 'stageAll') {
+          onStageEntered()
+          await stageGate
+        } else if (input?.op === 'commit') {
+          commitReqs.push({ repo: input.repo, message: input.args?.message })
+        }
+      }
+
+      activeN1 = n1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('N1 workspace.changed during confirm')
+
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .btn')].find((b) => b.textContent.includes('Stage all'))?.click())
+      await withDeadline(stageEntered, 'N1 stageAll entered', 3000)
+      await twoFrames()
+      await syncBridge('N1 during held stageAll')
+      const repoDuringStage = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoDuringStage !== 'n1-repo-a') {
+        failures.push(`(i) switched to ${repoDuringStage} while stageAll was still running`)
+      }
+      releaseStage()
+      releaseStage = null
+      await until(() => commitReqs.length > 0, 'N1 commit request sent', 4000)
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-b').catch(() => false), 'N1 followed to B after commit ended', 4000)
+      if (commitReqs[0].repo !== n1RepoA) {
+        failures.push(`(i) commit request carried wrong repo: ${commitReqs[0].repo} (expected ${n1RepoA})`)
+      }
+      if (gIn(n1RepoA, 'log', '-1', '--pretty=%s') !== 'N1 commit meant for A') {
+        failures.push(`(i) repo A HEAD was not committed: ${gIn(n1RepoA, 'log', '-1', '--pretty=%s')}`)
+      }
+      if (gIn(n1RepoB, 'log', '-1', '--pretty=%s') !== 'N1-B initial') {
+        failures.push(`(i) repo B was wrongly committed: ${gIn(n1RepoB, 'log', '-1', '--pretty=%s')}`)
+      }
+
+      // (ii) Fetch on A held -> workspace.changed to B -> release fetch, hold post-fetch status -> toast must be computed from A, then follow to B
+      activeN1 = n1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-a').catch(() => false), 'N1 back to A for fetch check', 4000)
+      await until(() => page.$eval('#main', (e) => !e.textContent.includes('a.txt')).catch(() => false), 'N1 A clean after commit', 4000)
+      await page.evaluate(() => document.querySelectorAll('#toasts .toast').forEach((t) => t.remove()))
+
+      let onFetchEntered
+      let onPostFetchStatus
+      const fetchEntered = new Promise((r) => (onFetchEntered = r))
+      const fetchGate = new Promise((r) => (releaseFetch = r))
+      const postFetchStatusEntered = new Promise((r) => (onPostFetchStatus = r))
+      const postFetchStatusGate = new Promise((r) => (releaseAfterFetchStatus = r))
+      let holdNextStatusA = false
+      gitGate = async (input) => {
+        if (input?.op === 'fetch' && input?.repo === n1RepoA) {
+          onFetchEntered()
+          await fetchGate
+          holdNextStatusA = true
+        } else if (holdNextStatusA && input?.op === 'status' && input?.repo === n1RepoA) {
+          holdNextStatusA = false
+          onPostFetchStatus()
+          await postFetchStatusGate
+        }
+      }
+
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="fetch"]')?.click())
+      await withDeadline(fetchEntered, 'N1 fetch entered', 3000)
+      activeN1 = n1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('N1 workspace.changed during fetch')
+
+      releaseFetch()
+      releaseFetch = null
+      await withDeadline(postFetchStatusEntered, 'N1 post-fetch refresh status entered', 3000)
+      await twoFrames()
+      await syncBridge('N1 during post-fetch refreshAll')
+      const repoDuringRefresh = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoDuringRefresh !== 'n1-repo-a') {
+        failures.push(`(ii) switched to ${repoDuringRefresh} before run() finished refreshAll and toast`)
+      }
+
+      releaseAfterFetchStatus()
+      releaseAfterFetchStatus = null
+      gitGate = null
+      await until(() => page.$$eval('#toasts .toast', (ts) => ts.some((t) => /Fetched/i.test(t.textContent))).catch(() => false), 'N1 fetch toast shown', 4000)
+      const fetchToasts = await page.$$eval('#toasts .toast', (ts) => ts.map((t) => t.textContent.trim()))
+      if (!fetchToasts.some((t) => /already up to date/i.test(t)) || fetchToasts.some((t) => /no remote branch/i.test(t))) {
+        failures.push(`(ii) fetch toast computed from wrong repo: ${JSON.stringify(fetchToasts)}`)
+      }
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-b').catch(() => false), 'N1 followed to B after fetch completed', 4000)
+
+      // (iii) Hold repo.resolve while an action starts: post-lookup re-check refuses to switch until the action finishes
+      activeN1 = n1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-a').catch(() => false), 'N1 back to A for post-lookup check', 4000)
+      await syncBridge('N1 settled on A for post-lookup check')
+
+      let onResolveEntered
+      const resolveEntered = new Promise((r) => (onResolveEntered = r))
+      const resolveGate = new Promise((r) => (releaseResolveHold = r))
+      holdResolveOnce = async () => {
+        onResolveEntered()
+        await resolveGate
+      }
+      let onFetch3Entered
+      const fetch3Entered = new Promise((r) => (onFetch3Entered = r))
+      const fetch3Gate = new Promise((r) => (releaseFetch3 = r))
+      gitGate = async (input) => {
+        if (input?.op === 'fetch' && input?.repo === n1RepoA) {
+          onFetch3Entered()
+          await fetch3Gate
+        }
+      }
+      activeN1 = n1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(resolveEntered, 'N1 repo.resolve entered', 3000)
+      // Start fetch on A while repo.resolve is still in flight
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="fetch"]')?.click())
+      await withDeadline(fetch3Entered, 'N1 fetch3 entered while resolve held', 3000)
+      // Release repo.resolve now: post-lookup re-check must refuse switch while fetch3 holds follow
+      releaseResolveHold()
+      releaseResolveHold = null
+      await twoFrames()
+      await syncBridge('N1 after resolve released during fetch3')
+      const repoAfterResolve = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoAfterResolve !== 'n1-repo-a') {
+        failures.push(`(iii) post-lookup re-check failed: switched to ${repoAfterResolve} while fetch was running`)
+      }
+      releaseFetch3()
+      releaseFetch3 = null
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-b').catch(() => false), 'N1 followed to B after fetch3 completed', 4000)
+
+      // (iv) quickSwitch: refs held, workspace.changed to B, release, pick a branch: no checkout request carries B
+      activeN1 = n1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-a').catch(() => false), 'N1 back to A for quickSwitch check', 4000)
+      await syncBridge('N1 settled on A for quickSwitch')
+
+      let onQsRefs
+      const qsRefsEntered = new Promise((r) => (onQsRefs = r))
+      const qsRefsGate = new Promise((r) => (releaseQsRefs = r))
+      const checkoutReqs = []
+      let holdQsRefsOnce = true
+      gitGate = async (input) => {
+        if (holdQsRefsOnce && input?.op === 'refs' && input?.repo === n1RepoA) {
+          holdQsRefsOnce = false
+          onQsRefs()
+          await qsRefsGate
+        } else if (input?.op === 'checkout') {
+          checkoutReqs.push({ repo: input.repo, ref: input.args?.ref })
+        }
+      }
+      await page.evaluate(() => document.querySelector('#branchLine .branch-chip')?.click())
+      await withDeadline(qsRefsEntered, 'N1 quickSwitch refs entered', 3000)
+      activeN1 = n1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await twoFrames()
+      await syncBridge('N1 workspace.changed during quickSwitch refs')
+      const repoDuringQs = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoDuringQs !== 'n1-repo-a') {
+        failures.push(`(iv) switched to ${repoDuringQs} while quickSwitch refs was held`)
+      }
+      releaseQsRefs()
+      releaseQsRefs = null
+      await until(() => page.$eval('.menu', (m) => m.textContent.includes('other-branch-a')).catch(() => false), 'N1 quickSwitch menu opened with A branch', 3000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('other-branch-a'))?.click())
+      await until(() => checkoutReqs.length > 0 || page.$('.overlay').then(Boolean), 'N1 quickSwitch checkout sent or dialog opened', 4000)
+      gitGate = null
+      if (!checkoutReqs.length && (await page.$('.overlay'))) {
+        failures.push('(iv) quickSwitch checkout ran on wrong dirty repo and opened checkout dialog')
+        await page.keyboard.press('Escape')
+      } else {
+        if (checkoutReqs.some((r) => r.repo !== n1RepoA)) {
+          failures.push(`(iv) checkout request carried wrong repo: ${JSON.stringify(checkoutReqs)}`)
+        }
+        await until(() => page.$eval('#repoName', (e) => e.textContent === 'n1-repo-b').catch(() => false), 'N1 followed to B after quickSwitch checkout ended', 4000)
+        if (gIn(n1RepoA, 'branch', '--show-current') !== 'other-branch-a') {
+          failures.push(`(iv) repo A did not switch to other-branch-a: ${gIn(n1RepoA, 'branch', '--show-current')}`)
+        }
+        if (gIn(n1RepoB, 'branch', '--show-current') !== 'branch-b-n1') {
+          failures.push(`(iv) repo B branch was changed: ${gIn(n1RepoB, 'branch', '--show-current')}`)
+        }
+      }
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseStage?.()
+      releaseFetch?.()
+      releaseAfterFetchStatus?.()
+      releaseResolveHold?.()
+      releaseFetch3?.()
+      releaseQsRefs?.()
+      holdResolveOnce = null
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        for (const it of window.__n1Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__n1Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(n1RepoA), snapKey(n1RepoB), viewKey(n1RepoA), viewKey(n1RepoB)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'N1 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('N2 per-repo draft: commit message and amend flag survive switching away and back and never appear under another repo', async () => {
+    let activeN2 = repo
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeN2,
+        workspaces: [
+          { name: 'main', branch: 'main', path: repo },
+          { name: 'other', branch: 'main', path: repo2 }
+        ]
+      })
+      activeN2 = repo
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'N2 on app')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'N2 app commit box')
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'N2 draft on A'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (!cb.checked) cb.click()
+      })
+      await until(() => page.$eval('#main .commit-box input[type="checkbox"]', (c) => c.checked), 'N2 A amend checked')
+
+      activeN2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'N2 switched to other')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'N2 other commit box')
+      const onB = await page.evaluate(() => ({
+        text: document.querySelector('#main .commit-box textarea').value,
+        amend: document.querySelector('#main .commit-box input[type="checkbox"]').checked
+      }))
+      if (onB.text !== '' || onB.amend !== false) {
+        throw new Error('N2 A draft leaked into B: ' + JSON.stringify(onB))
+      }
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'N2 draft on B'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+
+      activeN2 = repo
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'N2 back to app')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'N2 app commit box back')
+      const backA = await page.evaluate(() => ({
+        text: document.querySelector('#main .commit-box textarea').value,
+        amend: document.querySelector('#main .commit-box input[type="checkbox"]').checked
+      }))
+      if (backA.text !== 'N2 draft on A' || backA.amend !== true) {
+        throw new Error('N2 A draft or amend not restored: ' + JSON.stringify(backA))
+      }
+
+      activeN2 = repo2
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'other').catch(() => false), 'N2 back to other')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'N2 other commit box back')
+      const backB = await page.evaluate(() => ({
+        text: document.querySelector('#main .commit-box textarea').value,
+        amend: document.querySelector('#main .commit-box input[type="checkbox"]').checked
+      }))
+      if (backB.text !== 'N2 draft on B' || backB.amend !== false) {
+        throw new Error('N2 B draft not restored: ' + JSON.stringify(backB))
+      }
+    } finally {
+      // Clear test drafts so subsequent checks see clean commit boxes
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        if (ta) (ta.value = ''), ta.dispatchEvent(new Event('input', { bubbles: true }))
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (cb?.checked) cb.click()
+      }).catch(() => {})
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'N2 restored app', 5000).catch(() => {})
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        if (ta) (ta.value = ''), ta.dispatchEvent(new Event('input', { bubbles: true }))
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (cb?.checked) cb.click()
+      }).catch(() => {})
+    }
+  })
+
+  await step('N3 Follow focused workspace: paints target snapshot immediately with nothing of A left, and paints clean skeleton without snapshot', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const n3RepoA = path.join(root, 'n3-repo-a')
+    const n3RepoB = path.join(root, 'n3-repo-b')
+    const n3RepoC = path.join(root, 'n3-repo-c')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(n3RepoA, { recursive: true })
+    mkdirSync(n3RepoB, { recursive: true })
+    mkdirSync(n3RepoC, { recursive: true })
+    gIn(n3RepoA, 'init', '-q', '-b', 'branch-a-n3')
+    writeFileSync(path.join(n3RepoA, 'a1.txt'), 'A1\n')
+    gIn(n3RepoA, 'add', '.')
+    gIn(n3RepoA, 'commit', '-qm', 'N3-A commit 1')
+    writeFileSync(path.join(n3RepoA, 'a1.txt'), 'dirty1\n')
+    writeFileSync(path.join(n3RepoA, 'a2.txt'), 'dirty2\n')
+
+    gIn(n3RepoB, 'init', '-q', '-b', 'branch-b-n3')
+    writeFileSync(path.join(n3RepoB, 'b1.txt'), 'B1\n')
+    gIn(n3RepoB, 'add', '.')
+    gIn(n3RepoB, 'commit', '-qm', 'N3-B commit 1')
+
+    gIn(n3RepoC, 'init', '-q', '-b', 'branch-c-n3')
+    writeFileSync(path.join(n3RepoC, 'c1.txt'), 'C1\n')
+    gIn(n3RepoC, 'add', '.')
+    gIn(n3RepoC, 'commit', '-qm', 'N3-C commit 1')
+
+    let activeN3 = n3RepoB
+    let releaseB = null
+    let releaseC = null
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeN3,
+        workspaces: [
+          { name: 'n3-repo-a', branch: 'branch-a-n3', path: n3RepoA, kind: 'folder' },
+          { name: 'n3-repo-b', branch: 'branch-b-n3', path: n3RepoB, kind: 'folder' },
+          { name: 'n3-repo-c', branch: 'branch-c-n3', path: n3RepoC, kind: 'folder' }
+        ]
+      })
+
+      // Seed snapshots for B and A on History tab
+      await clickTab('History')
+      activeN3 = n3RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n3-repo-b').catch(() => false), 'N3 seed B')
+      await clickTab('History')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('N3-B commit 1')).catch(() => false), 'N3 seed B commit')
+      await until(() => page.evaluate((k) => { const s = JSON.parse(localStorage.getItem(k) || 'null'); return Boolean(s?.status && s?.refs && s?.commits?.length) }, snapKey(n3RepoB)), 'N3 B snap stored')
+
+      activeN3 = n3RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n3-repo-a').catch(() => false), 'N3 seed A')
+      await clickTab('History')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('N3-A commit 1')).catch(() => false), 'N3 seed A commit')
+
+      // Pin A via the repository menu
+      const pinMenuRepo = async (branchLabel) => {
+        await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+        await until(() => page.$('.menu').then(Boolean), 'N3 repo menu open', 2000)
+        const clicked = await page.evaluate((lbl) => {
+          const btn = [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes(lbl))
+          return btn ? (btn.click(), true) : false
+        }, branchLabel)
+        if (!clicked) throw new Error('N3 could not find menu item: ' + branchLabel)
+        await until(() => page.$('.menu').then((x) => !x), 'N3 repo menu closed', 2000)
+      }
+      await pinMenuRepo('branch-a-n3')
+      await until(() => page.evaluate(() => Boolean(JSON.parse(localStorage.getItem('gitx.pinnedRepo') || 'null'))), 'N3 pinned A')
+
+      // Focus B while B's status/refs/log are held, then choose "Follow focused workspace"
+      let onStatusB
+      const statusBEntered = new Promise((r) => (onStatusB = r))
+      const gateB = new Promise((r) => (releaseB = r))
+      gitGate = async (input) => {
+        if (input?.repo === n3RepoB && (input.op === 'status' || input.op === 'refs' || input.op === 'log')) {
+          if (input.op === 'status') onStatusB()
+          await gateB
+        }
+      }
+      activeN3 = n3RepoB
+      await pinMenuRepo('Follow focused workspace')
+      await withDeadline(statusBEntered, 'N3 B status entered', 3000)
+      await twoFrames()
+      const snapView = await page.evaluate(() => ({
+        repoName: document.querySelector('#repoName')?.textContent || '',
+        branch: document.querySelector('#branchLine .branch-chip .ellipsis')?.textContent || '',
+        mainText: document.querySelector('#main')?.textContent || '',
+        changesBadge: document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
+      }))
+      if (snapView.repoName !== 'n3-repo-b' || snapView.branch !== 'branch-b-n3' || !snapView.mainText.includes('N3-B commit 1') || snapView.mainText.includes('N3-A commit') || snapView.changesBadge !== null) {
+        throw new Error('N3 Follow focused did not paint B snapshot cleanly while held: ' + JSON.stringify(snapView))
+      }
+      releaseB()
+      releaseB = null
+      gitGate = null
+      await syncBridge('N3 after B release')
+
+      // Pin A again, focus C (no snapshot) with status held, choose "Follow focused workspace": clean skeleton, nothing of A
+      await pinMenuRepo('branch-a-n3')
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n3-repo-a').catch(() => false), 'N3 pinned A again')
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('N3-A commit 1')).catch(() => false), 'N3 A commit back')
+
+      let onStatusC
+      const statusCEntered = new Promise((r) => (onStatusC = r))
+      const gateC = new Promise((r) => (releaseC = r))
+      gitGate = async (input) => {
+        if (input?.repo === n3RepoC && input.op === 'status') {
+          onStatusC()
+          await gateC
+        }
+      }
+      activeN3 = n3RepoC
+      await pinMenuRepo('Follow focused workspace')
+      await withDeadline(statusCEntered, 'N3 C status entered', 3000)
+      await twoFrames()
+      const skelView = await page.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#main .repo-loading')),
+        repoName: document.querySelector('#repoName')?.textContent || '',
+        branch: document.querySelector('#branchLine')?.textContent || '',
+        mainText: document.querySelector('#main')?.textContent || '',
+        changesBadge: document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
+      }))
+      if (!skelView.hasSkel || skelView.repoName.includes('n3-repo-a') || skelView.branch.includes('branch-a-n3') || skelView.mainText.includes('N3-A commit') || skelView.changesBadge !== null) {
+        throw new Error('N3 skeleton left repository A visible: ' + JSON.stringify(skelView))
+      }
+      releaseC()
+      releaseC = null
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n3-repo-c').catch(() => false), 'N3 C loaded after release', 4000)
+    } finally {
+      releaseB?.()
+      releaseC?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        localStorage.removeItem('gitx.pinnedRepo')
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(n3RepoA), snapKey(n3RepoB), snapKey(n3RepoC), viewKey(n3RepoA), viewKey(n3RepoB), viewKey(n3RepoC)]).catch(() => {})
+      await page.evaluate(() => {
+        document.querySelector('#repoBtn')?.click()
+      }).catch(() => {})
+      await until(() => page.$('.menu').then(Boolean), 'N3 cleanup menu', 1500).catch(() => {})
+      await page.evaluate(() => {
+        const b = [...document.querySelectorAll('.menu button')].find((x) => x.textContent.includes('Follow focused workspace'))
+        if (b) b.click()
+      }).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'N3 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('P1 followHold separation: refresh throwing after fetch leaves busy 0, polls running and follow working; pre-commit warning has no loading bar', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const p1Origin = path.join(root, 'p1-origin.git')
+    const p1RepoA = path.join(root, 'p1-repo-a')
+    const p1RepoB = path.join(root, 'p1-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', p1Origin])
+    mkdirSync(p1RepoA, { recursive: true })
+    mkdirSync(p1RepoB, { recursive: true })
+    gIn(p1RepoA, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(p1RepoA, 'a.txt'), 'A1\n')
+    gIn(p1RepoA, 'add', '.')
+    gIn(p1RepoA, 'commit', '-qm', 'P1-A initial')
+    gIn(p1RepoA, 'remote', 'add', 'origin', p1Origin)
+    gIn(p1RepoA, 'push', '-qu', 'origin', 'main')
+    writeFileSync(path.join(p1RepoA, '.env'), 'DEMO=1\n')
+    gIn(p1RepoA, 'add', '.env')
+
+    gIn(p1RepoB, 'init', '-q', '-b', 'branch-b-p1')
+    writeFileSync(path.join(p1RepoB, 'b.txt'), 'B1\n')
+    gIn(p1RepoB, 'add', '.')
+    gIn(p1RepoB, 'commit', '-qm', 'P1-B initial')
+
+    let activeP1 = p1RepoA
+    const savedGit = handlers['git']
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const errsBefore = errors.length
+    const failures = []
+    await page.evaluate(() => {
+      window.__p1Paused = []
+      for (const it of window.__allIntervals) {
+        if ((it.ms === 5000 || it.ms === 4000) && !it.cleared) {
+          clearInterval(it.id)
+          window.__p1Paused.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeP1,
+        workspaces: [
+          { name: 'p1-repo-a', branch: 'main', path: p1RepoA },
+          { name: 'p1-repo-b', branch: 'branch-b-p1', path: p1RepoB }
+        ]
+      })
+      activeP1 = p1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'p1-repo-a').catch(() => false), 'P1 A loaded')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'P1 A commit box')
+
+      // (a) Pre-commit warning open (committing directly to main): no loading bar
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'P1 direct to main'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await page.evaluate(() => document.querySelector('#main .commit-box .btn.primary')?.click())
+      await until(() => page.$('.overlay .precommit').then(Boolean), 'P1 pre-commit warning dialog opened', 3000)
+      const loadingDuringPrecommit = await page.evaluate(() => Boolean(document.querySelector('.loading')))
+      if (loadingDuringPrecommit) failures.push('(b) loading bar shown while pre-commit warning dialog is open')
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .btn')].find((b) => b.textContent.includes('Go back'))?.click())
+      await until(() => page.$('.overlay').then((x) => !x), 'P1 pre-commit dialog closed', 2000)
+
+      // (b) Refresh throws once after a fetch: busy returns to 0 (no loading bar), pollStatus still runs, and a later workspace.changed is followed
+      let poisonNextStatus = false
+      let onPoisoned
+      const poisoned = new Promise((r) => (onPoisoned = r))
+      let pollStatusCount = 0
+      handlers['git'] = async (input) => {
+        if (input?.op === 'fetch' && input?.repo === p1RepoA) {
+          const out = await savedGit(input)
+          poisonNextStatus = true
+          return out
+        }
+        if (input?.op === 'status' && input?.repo === p1RepoA) {
+          if (poisonNextStatus) {
+            poisonNextStatus = false
+            onPoisoned()
+            return { branch: 'main', oid: '0000000', files: null } // causes renderTabs() inside refreshAll() to throw
+          }
+          pollStatusCount++
+        }
+        return savedGit(input)
+      }
+
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="fetch"]')?.click())
+      await withDeadline(poisoned, 'P1 poisoned post-fetch status sent', 4000)
+      await twoFrames()
+      await syncBridge('P1 after poisoned refresh')
+
+      const hasLoadingAfterThrow = await page.evaluate(() => Boolean(document.querySelector('.loading')))
+      if (hasLoadingAfterThrow) failures.push('(a) loading bar stuck after throwing refresh (state.busy remained > 0)')
+
+      // Trigger pollStatus (4000ms interval) and verify it still runs (not blocked by stuck state.busy)
+      const pollsBefore = pollStatusCount
+      await page.evaluate(() => {
+        for (const it of window.__p1Paused || []) if (it.ms === 4000) it.fn()
+      })
+      try {
+        await until(() => pollStatusCount > pollsBefore, 'P1 pollStatus ran after throwing refresh', 1200)
+      } catch {
+        failures.push('(a) pollStatus stayed blocked after throwing refresh')
+      }
+
+      // A later workspace.changed to B is followed at once
+      activeP1 = p1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      try {
+        await until(() => page.$eval('#repoName', (e) => e.textContent === 'p1-repo-b').catch(() => false), 'P1 followed to B after throwing refresh', 1500)
+      } catch {
+        failures.push('(a) followFocus stayed stuck after throwing refresh')
+      }
+      handlers['git'] = savedGit
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      handlers['git'] = savedGit
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      // Drop only the one intentionally injected TypeError from the poisoned status reply
+      for (let i = errors.length - 1; i >= errsBefore; i--) {
+        if (/Cannot read properties of null.*length|null is not an object/i.test(errors[i])) errors.splice(i, 1)
+      }
+      const stuckBusy = await page.evaluate(() => Boolean(document.querySelector('.loading'))).catch(() => false)
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        for (const it of window.__p1Paused || []) window.setInterval(it.fn, it.ms)
+        delete window.__p1Paused
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(p1RepoA), snapKey(p1RepoB), viewKey(p1RepoA), viewKey(p1RepoB)]).catch(() => {})
+      if (stuckBusy) await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {})
+      else await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'P1 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('P2 choke point: F5 while Force push confirm is open stays on A, confirmed push carries A, then follows to B', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const p2Origin = path.join(root, 'p2-origin.git')
+    const p2RepoA = path.join(root, 'p2-repo-a')
+    const p2RepoB = path.join(root, 'p2-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', p2Origin])
+    mkdirSync(p2RepoA, { recursive: true })
+    mkdirSync(p2RepoB, { recursive: true })
+    gIn(p2RepoA, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(p2RepoA, 'a.txt'), 'A1\n')
+    gIn(p2RepoA, 'add', '.')
+    gIn(p2RepoA, 'commit', '-qm', 'P2-A 1')
+    gIn(p2RepoA, 'remote', 'add', 'origin', p2Origin)
+    gIn(p2RepoA, 'push', '-qu', 'origin', 'main')
+    writeFileSync(path.join(p2RepoA, 'a.txt'), 'A2\n')
+    gIn(p2RepoA, 'add', '.')
+    gIn(p2RepoA, 'commit', '-qm', 'P2-A 2')
+
+    gIn(p2RepoB, 'init', '-q', '-b', 'branch-b-p2')
+    writeFileSync(path.join(p2RepoB, 'b.txt'), 'B1\n')
+    gIn(p2RepoB, 'add', '.')
+    gIn(p2RepoB, 'commit', '-qm', 'P2-B 1')
+
+    let activeP2 = p2RepoB
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    await page.evaluate(() => {
+      window.__p2Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__p2Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeP2,
+        workspaces: [
+          { name: 'p2-repo-a', branch: 'main', path: p2RepoA },
+          { name: 'p2-repo-b', branch: 'branch-b-p2', path: p2RepoB }
+        ]
+      })
+      activeP2 = p2RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'p2-repo-b').catch(() => false), 'P2 seed B')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(p2RepoB)), 'P2 B snap')
+
+      activeP2 = p2RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'p2-repo-a').catch(() => false), 'P2 seed A')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(p2RepoA)), 'P2 A snap')
+
+      // Open Push menu -> Force push (with lease)... -> confirm overlay opens on A
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="push"]')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'P2 push menu opened', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Force push'))?.click())
+      await until(() => page.$eval('.overlay .dialog', (d) => d.textContent.includes('Force push?')).catch(() => false), 'P2 Force push confirm open', 2000)
+
+      // workspace.changed to B arrives, then user presses F5
+      activeP2 = p2RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      let onStatusAfterF5
+      const statusAfterF5 = new Promise((r) => (onStatusAfterF5 = r))
+      const pushReqs = []
+      gitGate = async (input) => {
+        if (input?.op === 'status') onStatusAfterF5?.()
+        if (input?.op === 'push') pushReqs.push({ repo: input.repo, args: input.args })
+      }
+      await page.keyboard.press('F5')
+      await withDeadline(statusAfterF5, 'P2 F5 refresh status ran', 3000)
+      await twoFrames()
+      await syncBridge('P2 after F5')
+
+      const repoAfterF5 = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoAfterF5 !== 'p2-repo-a') {
+        failures.push(`F5 switched header behind open Force push confirm to ${repoAfterF5}`)
+      }
+
+      // Confirm Force push: push request must carry A, then panel follows to B
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .btn')].find((b) => b.textContent.trim() === 'Force push')?.click())
+      await until(() => pushReqs.length > 0, 'P2 force push request sent', 4000)
+      gitGate = null
+      if (pushReqs[0].repo !== p2RepoA || !pushReqs[0].args?.force) {
+        failures.push(`force push carried wrong repo/args: ${JSON.stringify(pushReqs[0])}`)
+      }
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'p2-repo-b').catch(() => false), 'P2 followed to B after confirmed force push', 4000)
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        for (const it of window.__p2Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__p2Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(p2RepoA), snapKey(p2RepoB), viewKey(p2RepoA), viewKey(p2RepoB)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'P2 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('S1 setRepo cleanup: stale Branches refs from A dropped after switching to uncached B, and overlay opened during explicit switch closes', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const s1RepoA = path.join(root, 's1-repo-a')
+    const s1RepoB = path.join(root, 's1-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(s1RepoA, { recursive: true })
+    mkdirSync(s1RepoB, { recursive: true })
+    gIn(s1RepoA, 'init', '-q', '-b', 's1-branch-a')
+    writeFileSync(path.join(s1RepoA, 'a.txt'), 'A1\n')
+    gIn(s1RepoA, 'add', '.')
+    gIn(s1RepoA, 'commit', '-qm', 'S1-A initial')
+
+    gIn(s1RepoB, 'init', '-q', '-b', 's1-branch-b')
+    writeFileSync(path.join(s1RepoB, 'b.txt'), 'B1\n')
+    gIn(s1RepoB, 'add', '.')
+    gIn(s1RepoB, 'commit', '-qm', 'S1-B initial')
+    writeFileSync(path.join(s1RepoB, 'b.txt'), 'B1 dirty\n')
+
+    let activeS1 = s1RepoA
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    let releaseRefsA = null
+    let releaseStatusB = null
+    let releaseResolve = null
+    await page.evaluate(() => {
+      window.__s1Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__s1Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeS1,
+        workspaces: [
+          { name: 's1-repo-a', branch: 's1-branch-a', path: s1RepoA, kind: 'worktree' },
+          { name: 's1-repo-b', branch: 's1-branch-b', path: s1RepoB, kind: 'worktree' }
+        ]
+      })
+      activeS1 = s1RepoA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's1-repo-a').catch(() => false), 'S1 A loaded')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(s1RepoA)), 'S1 A snap')
+      await clickTab('Changes')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('Changes')), 'S1 A on Changes')
+
+      // (a) Branches tab on A with refs held -> switch to uncached B -> release refs: no row of A in page
+      let holdRefsA = true
+      let onRefsAEntered
+      const refsAEntered = new Promise((r) => (onRefsAEntered = r))
+      const refsAGate = new Promise((r) => (releaseRefsA = r))
+      let holdStatusB = false
+      let onStatusBEntered
+      const statusBEntered = new Promise((r) => (onStatusBEntered = r))
+      const statusBGate = new Promise((r) => (releaseStatusB = r))
+      gitGate = async (input) => {
+        if (holdRefsA && input?.op === 'refs' && input?.repo === s1RepoA) {
+          holdRefsA = false
+          onRefsAEntered()
+          await refsAGate
+        } else if (holdStatusB && input?.op === 'status' && input?.repo === s1RepoB) {
+          holdStatusB = false
+          onStatusBEntered()
+          await statusBGate
+        }
+      }
+      await clickTab('Branches')
+      await withDeadline(refsAEntered, 'S1 refs on A entered', 4000)
+
+      await page.evaluate((k) => localStorage.removeItem(k), snapKey(s1RepoB))
+      holdStatusB = true
+      activeS1 = s1RepoB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(statusBEntered, 'S1 status on B entered', 4000)
+      await until(() => page.$('#main .repo-loading').then(Boolean), 'S1 B loading skeleton visible', 3000)
+
+      releaseRefsA()
+      releaseRefsA = null
+      await twoFrames()
+      await syncBridge('S1 after A refs released')
+
+      const mainState = await page.evaluate(() => ({
+        hasA: document.querySelector('#main')?.textContent.includes('s1-branch-a') || false,
+        hasSkel: Boolean(document.querySelector('#main .repo-loading'))
+      }))
+      if (mainState.hasA) failures.push('(a) stale Branches rows of A rendered into uncached B')
+      if (!mainState.hasSkel) failures.push('(a) stale Branches view of A replaced B loading skeleton')
+
+      releaseStatusB()
+      releaseStatusB = null
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's1-repo-b').catch(() => false), 'S1 B loaded', 4000)
+      await until(() => page.$('#main .repo-loading').then((x) => !x), 'S1 B skeleton cleared', 4000)
+
+      // (b) Explicit switch ("Follow focused workspace") awaits repo.resolve; overlay opened meanwhile must close on switch
+      await clickTab('Changes')
+      await until(() => page.$('#main [title="Discard all changes"]').then(Boolean), 'S1 B Discard all button visible', 3000)
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'S1 repo menu to pin B', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('s1-branch-b'))?.click())
+      await until(() => page.$('.menu').then((x) => !x), 'S1 pin menu closed', 2000)
+      await until(() => page.$('#main [title="Discard all changes"]').then(Boolean), 'S1 B still on Changes after pin', 3000)
+
+      let holdResolve = true
+      let onResolveEntered
+      const resolveEntered = new Promise((r) => (onResolveEntered = r))
+      const resolveGate = new Promise((r) => (releaseResolve = r))
+      activeS1 = s1RepoA
+      handlers['repo.resolve'] = async () => {
+        if (holdResolve) {
+          holdResolve = false
+          onResolveEntered()
+          await resolveGate
+        }
+        return {
+          focused: activeS1,
+          workspaces: [
+            { name: 's1-repo-a', branch: 's1-branch-a', path: s1RepoA, kind: 'worktree' },
+            { name: 's1-repo-b', branch: 's1-branch-b', path: s1RepoB, kind: 'worktree' }
+          ]
+        }
+      }
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'S1 repo menu for Follow focused', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Follow focused workspace'))?.click())
+      await withDeadline(resolveEntered, 'S1 Follow focused resolve entered', 3000)
+
+      await page.evaluate(() => document.querySelector('#main [title="Discard all changes"]')?.click())
+      await until(() => page.$('.overlay .dialog').then(Boolean), 'S1 discard confirm opened during lookup', 2000)
+
+      releaseResolve()
+      releaseResolve = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's1-repo-a').catch(() => false), 'S1 switched to A', 4000)
+      await twoFrames()
+      await syncBridge('S1b after switch to A')
+
+      const overlayStillOpen = await page.evaluate(() => Boolean(document.querySelector('.overlay, .menu')))
+      if (overlayStillOpen) failures.push('(b) overlay opened during explicit switch lookup remained open over new repo')
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseRefsA?.()
+      releaseStatusB?.()
+      releaseResolve?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        localStorage.removeItem('gitx.pinnedRepo')
+        for (const it of window.__s1Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__s1Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(s1RepoA), snapKey(s1RepoB), viewKey(s1RepoA), viewKey(s1RepoB)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'S1 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('S2 drop switch-and-merge: Open that worktree on branch-in-use switches to worktree without opening merge dialog', async () => {
+    const s2Main = path.join(root, 's2-repo-main')
+    const s2Wt = path.join(root, 's2-wt')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(s2Main, { recursive: true })
+    gIn(s2Main, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(s2Main, 'f.txt'), 'base\n')
+    gIn(s2Main, 'add', '.')
+    gIn(s2Main, 'commit', '-qm', 'S2 base')
+    gIn(s2Main, 'checkout', '-qb', 'src-s2')
+    writeFileSync(path.join(s2Main, 'src.txt'), 'src\n')
+    gIn(s2Main, 'add', '.')
+    gIn(s2Main, 'commit', '-qm', 'S2 src')
+    gIn(s2Main, 'checkout', '-q', 'main')
+    gIn(s2Main, 'worktree', 'add', '-q', '-b', 'dst-s2', s2Wt, 'main')
+
+    let activeS2 = s2Wt
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const savedWtOpen = handlers['worktree.open']
+    await page.evaluate(() => {
+      window.__s2Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__s2Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['worktree.open'] = async () => ({ opened: false })
+      handlers['repo.resolve'] = async () => ({
+        focused: activeS2,
+        workspaces: [
+          { name: 's2-repo-main', branch: 'main', path: s2Main },
+          { name: 's2-wt', branch: 'dst-s2', path: s2Wt }
+        ]
+      })
+      // Seed snapshot for s2Wt so pinRepo(s2Wt) fills state.status immediately with branch dst-s2
+      activeS2 = s2Wt
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's2-wt').catch(() => false), 'S2 wt seeded')
+      await until(() => page.evaluate((k) => JSON.parse(localStorage.getItem(k) || 'null')?.status?.branch === 'dst-s2', snapKey(s2Wt)), 'S2 wt snap saved')
+
+      // Load main worktree and go to Branches
+      activeS2 = s2Main
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's2-repo-main').catch(() => false), 'S2 main loaded')
+      await clickTab('Branches')
+      await until(() => page.evaluate(() => Boolean(document.querySelector('[data-drag-ref="src-s2"]') && document.querySelector('[data-drop-ref="dst-s2"]'))), 'S2 branch rows visible', 3000)
+
+      // Drag src-s2 onto dst-s2 -> "Switch to dst-s2, then merge src-s2 in"
+      await page.evaluate(() => {
+        const src = document.querySelector('[data-drag-ref="src-s2"]')
+        const dst = document.querySelector('[data-drop-ref="dst-s2"]')
+        const ds = new Event('dragstart', { bubbles: true, cancelable: true })
+        Object.defineProperty(ds, 'dataTransfer', { value: { effectAllowed: '', setData() {} } })
+        src.dispatchEvent(ds)
+        dst.dispatchEvent(new MouseEvent('drop', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 }))
+      })
+      await until(() => page.evaluate(() => [...document.querySelectorAll('.menu button')].some((b) => b.textContent.includes('Switch to dst-s2'))), 'S2 drop menu opened', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Switch to dst-s2'))?.click())
+
+      // Branch is checked out in s2Wt -> click "Open that worktree"
+      await until(() => page.$eval('.overlay .dialog', (d) => d.textContent.includes('another worktree')).catch(() => false), 'S2 another worktree dialog opened', 3000)
+      let onWtOpen
+      let onWtStatus
+      const wtOpenDone = new Promise((r) => (onWtOpen = r))
+      const wtStatusDone = new Promise((r) => (onWtStatus = r))
+      handlers['worktree.open'] = async () => {
+        onWtOpen?.()
+        return { opened: false }
+      }
+      gitGate = async (input) => {
+        if (input?.op === 'status' && input?.repo === s2Wt) onWtStatus?.()
+      }
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .btn')].find((b) => b.textContent.includes('Open that worktree'))?.click())
+      await Promise.race([
+        Promise.all([wtOpenDone, wtStatusDone]),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: S2 worktree.open + s2Wt status')), 3000))
+      ])
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's2-wt').catch(() => false), 'S2 switched to worktree', 3000)
+      await syncBridge('S2 after Open that worktree')
+      await twoFrames()
+
+      const mergeDialogText = await page.evaluate(() => document.querySelector('.overlay .dialog')?.textContent || '')
+      if (mergeDialogText) {
+        throw new Error('unexpected dialog opened on other worktree: ' + mergeDialogText.slice(0, 80))
+      }
+    } finally {
+      gitGate = null
+      if (savedWtOpen) handlers['worktree.open'] = savedWtOpen
+      else delete handlers['worktree.open']
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        localStorage.removeItem('gitx.pinnedRepo')
+        for (const it of window.__s2Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__s2Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(s2Main), snapKey(s2Wt), viewKey(s2Main), viewKey(s2Wt)]).catch(() => {})
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click()).catch(() => {})
+      await until(() => page.$('.menu').then(Boolean), 'S2 cleanup menu', 1500).catch(() => {})
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Follow focused workspace'))?.click()).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'S2 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('S3 switch leftovers: pinRepo on current repo keeps state, picking uncached repo from no-repo shows skeleton, held F5 updates workspaces and folder bar without switching', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const s3Origin = path.join(root, 's3-origin.git')
+    const s3Folder = path.join(root, 's3-folder')
+    const s3Child1 = path.join(s3Folder, 's3-child-1')
+    const s3Child2 = path.join(s3Folder, 's3-child-2')
+    const s3Uncached = path.join(root, 's3-uncached')
+    const s3Other = path.join(root, 's3-other')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', s3Origin])
+    for (const d of [s3Child1, s3Child2, s3Uncached, s3Other]) {
+      mkdirSync(d, { recursive: true })
+      gIn(d, 'init', '-q', '-b', 'main')
+      writeFileSync(path.join(d, 'f.txt'), path.basename(d) + '\n')
+      gIn(d, 'add', '.')
+      gIn(d, 'commit', '-qm', 'init ' + path.basename(d))
+    }
+    gIn(s3Child1, 'remote', 'add', 'origin', s3Origin)
+    gIn(s3Child1, 'push', '-qu', 'origin', 'main')
+
+    let activeS3 = s3Child1
+    let wsS3 = [{ name: 's3-child-1', branch: 's3-c1-br', path: s3Child1, kind: 'worktree' }]
+    let resolveCount = 0
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    let releaseGate = null
+    await page.evaluate(() => {
+      window.__s3Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__s3Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => {
+        resolveCount++
+        return { focused: activeS3, workspaces: wsS3 }
+      }
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's3-child-1').catch(() => false), 'S3 child1 loaded')
+      await until(() => page.$('#toolbar [data-op="fetch"]:not([disabled])').then(Boolean), 'S3 child1 toolbar enabled')
+
+      // (a) pinRepo(p) on the repo already shown without snapshot keeps status/toolbar instead of resetting under old list
+      await page.evaluate((k) => localStorage.removeItem(k), snapKey(s3Child1))
+      let holdStatusA = true
+      let onStatusAEntered
+      const statusAEntered = new Promise((r) => (onStatusAEntered = r))
+      const statusAGate = new Promise((r) => (releaseGate = r))
+      gitGate = async (input) => {
+        if (holdStatusA && input?.op === 'status' && input?.repo === s3Child1) {
+          holdStatusA = false
+          onStatusAEntered()
+          await statusAGate
+        }
+      }
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'S3a repo menu opened', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('s3-c1-br'))?.click())
+      await withDeadline(statusAEntered, 'S3a status entered', 3000)
+      await twoFrames()
+      await syncBridge('S3a while status held')
+      const fetchDisabled = await page.evaluate(() => Boolean(document.querySelector('#toolbar [data-op="fetch"]')?.disabled))
+      if (fetchDisabled) failures.push('(a) pinRepo on already-shown repo wiped state.status and disabled toolbar before worker answered')
+      releaseGate()
+      releaseGate = null
+      gitGate = null
+      await until(() => page.$('#toolbar [data-op="fetch"]:not([disabled])').then(Boolean), 'S3a settled', 3000)
+      // Unpin before (b)
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'S3a unpin menu', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Follow focused workspace'))?.click())
+      await until(() => page.$('.menu').then((x) => !x), 'S3a unpin closed', 2000)
+
+      // (b) Picking an uncached repo from "No repository" state shows loading skeleton immediately (header does not stay "No repository")
+      activeS3 = null
+      wsS3 = []
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'No repository').catch(() => false), 'S3b No repository state', 3000)
+      await page.evaluate((k) => localStorage.removeItem(k), snapKey(s3Uncached))
+      let holdStatusU = true
+      let onStatusUEntered
+      const statusUEntered = new Promise((r) => (onStatusUEntered = r))
+      const statusUGate = new Promise((r) => (releaseGate = r))
+      gitGate = async (input) => {
+        if (holdStatusU && input?.op === 'status' && input?.repo === s3Uncached) {
+          holdStatusU = false
+          onStatusUEntered()
+          await statusUGate
+        }
+      }
+      activeS3 = s3Uncached
+      wsS3 = [{ name: 's3-uncached', branch: 'main', path: s3Uncached, kind: 'worktree' }]
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(statusUEntered, 'S3b uncached status entered', 3000)
+      await twoFrames()
+      await syncBridge('S3b while uncached status held')
+      const s3b = await page.evaluate(() => ({
+        header: document.querySelector('#repoName')?.textContent || '',
+        hasSkel: Boolean(document.querySelector('#main .repo-loading'))
+      }))
+      if (!s3b.hasSkel || s3b.header === 'No repository') {
+        failures.push(`(b) uncached repo from no-repo did not show skeleton: ${JSON.stringify(s3b)}`)
+      }
+      releaseGate()
+      releaseGate = null
+      gitGate = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's3-uncached').catch(() => false), 'S3b uncached loaded', 4000)
+
+      // (c) Held F5 still reads repo.resolve, updates workspaces & folder bar, and refuses only the switch
+      activeS3 = s3Child1
+      wsS3 = [{ name: 's3-child-1', branch: 's3-c1-br', path: s3Child1, kind: 'worktree' }]
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's3-child-1').catch(() => false), 'S3c child1 loaded', 3000)
+      await page.evaluate(() => document.querySelector('#toolbar [data-op="push"]')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'S3c push menu', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Force push'))?.click())
+      await until(() => page.$eval('.overlay .dialog', (d) => d.textContent.includes('Force push?')).catch(() => false), 'S3c confirm open', 2000)
+
+      const countBefore1 = resolveCount
+      activeS3 = s3Folder
+      wsS3 = [
+        { name: 's3-child-1', branch: 's3-c1-br', path: s3Child1, kind: 'worktree' },
+        { name: 's3-extra-ws', branch: 'main', path: s3Other, kind: 'worktree' }
+      ]
+      let onF5Status1
+      const f5Status1 = new Promise((r) => (onF5Status1 = r))
+      gitGate = async (input) => {
+        if (input?.op === 'status') onF5Status1?.()
+      }
+      await page.keyboard.press('F5')
+      await withDeadline(f5Status1, 'S3c F5 #1 status', 3000)
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S3c after F5 #1')
+      const folderBarText = await page.evaluate(() => document.querySelector('#folderBar')?.textContent || '')
+      if (resolveCount <= countBefore1) failures.push('(c) held F5 returned before calling repo.resolve')
+      if (!folderBarText.includes('s3-child-2')) failures.push(`(c) held F5 did not update folder bar: "${folderBarText}"`)
+
+      // Now point focus to unrelated s3Other and press F5: must call repo.resolve, stay on child1, and update workspace list
+      const countBefore2 = resolveCount
+      activeS3 = s3Other
+      wsS3 = [
+        { name: 's3-child-1', branch: 's3-c1-br', path: s3Child1, kind: 'worktree' },
+        { name: 's3-extra-ws-2', branch: 'main', path: s3Other, kind: 'worktree' }
+      ]
+      let onF5Status2
+      const f5Status2 = new Promise((r) => (onF5Status2 = r))
+      gitGate = async (input) => {
+        if (input?.op === 'status') onF5Status2?.()
+      }
+      await page.keyboard.press('F5')
+      await withDeadline(f5Status2, 'S3c F5 #2 status', 3000)
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S3c after F5 #2')
+      const headerWhileHeld = await page.$eval('#repoName', (e) => e.textContent)
+      if (resolveCount <= countBefore2) failures.push('(c) second held F5 did not call repo.resolve')
+      if (!headerWhileHeld.includes('s3-child-1')) failures.push(`(c) held F5 switched header away from child1 to "${headerWhileHeld}"`)
+
+      // Cancel confirm -> panel follows to s3Other and repo menu shows updated workspace list
+      await page.evaluate(() => [...document.querySelectorAll('.overlay .btn')].find((b) => b.textContent.trim() === 'Cancel')?.click())
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's3-other').catch(() => false), 'S3c followed to s3-other after cancel', 3000)
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseGate?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        localStorage.removeItem('gitx.pinnedRepo')
+        for (const it of window.__s3Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__s3Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [s3Child1, s3Child2, s3Uncached, s3Other].flatMap((p) => [snapKey(p), viewKey(p)])).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'S3 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('S4a amend draft: switching away while lastMessage is held does not store amend flag over an empty message', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const s4aA = path.join(root, 's4a-repo-a')
+    const s4aB = path.join(root, 's4a-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(s4aA, { recursive: true })
+    mkdirSync(s4aB, { recursive: true })
+    gIn(s4aA, 'init', '-q', '-b', 'feat-s4a')
+    writeFileSync(path.join(s4aA, 'a.txt'), 'A1\n')
+    gIn(s4aA, 'add', '.')
+    gIn(s4aA, 'commit', '-qm', 'S4a initial commit')
+
+    gIn(s4aB, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(s4aB, 'b.txt'), 'B1\n')
+    gIn(s4aB, 'add', '.')
+    gIn(s4aB, 'commit', '-qm', 'S4b initial commit')
+
+    let activeS4a = s4aB
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    let releaseLm = null
+    await page.evaluate(() => {
+      window.__s4aPaused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__s4aPaused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeS4a,
+        workspaces: [
+          { name: 's4a-repo-a', branch: 'feat-s4a', path: s4aA },
+          { name: 's4a-repo-b', branch: 'main', path: s4aB }
+        ]
+      })
+      activeS4a = s4aB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-b').catch(() => false), 'S4a B seeded')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(s4aB)), 'S4a B snap')
+
+      activeS4a = s4aA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-a').catch(() => false), 'S4a A seeded')
+      await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(s4aA)), 'S4a A snap')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box input[type="checkbox"]').then(Boolean), 'S4a A commit box')
+
+      // (1) Amend checkbox: hold lastMessage on A, tick Amend, switch to B, release lastMessage, return to A
+      let holdLm = true
+      let onLmEntered
+      const lmEntered1 = new Promise((r) => (onLmEntered = r))
+      const lmGate1 = new Promise((r) => (releaseLm = r))
+      gitGate = async (input) => {
+        if (holdLm && input?.op === 'lastMessage' && input?.repo === s4aA) {
+          holdLm = false
+          onLmEntered()
+          await lmGate1
+        }
+      }
+      await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+      await withDeadline(lmEntered1, 'S4a checkbox lastMessage entered', 3000)
+
+      activeS4a = s4aB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-b').catch(() => false), 'S4a switched to B during checkbox lastMessage', 3000)
+      releaseLm()
+      releaseLm = null
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S4a after checkbox lastMessage released')
+
+      activeS4a = s4aA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-a').catch(() => false), 'S4a returned to A after checkbox', 3000)
+      await until(() => page.$('#main .commit-box input[type="checkbox"]').then(Boolean), 'S4a A commit box back')
+      const box1 = await page.evaluate(() => ({
+        checked: Boolean(document.querySelector('#main .commit-box input[type="checkbox"]')?.checked),
+        text: document.querySelector('#main .commit-box textarea')?.value || ''
+      }))
+      if (box1.checked && !box1.text) failures.push('(checkbox) amend flag stored over empty draft on A')
+
+      // Reset checkbox state on A if the red case ticked it, so we test toast Amend independently
+      if (box1.checked) {
+        await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+        await twoFrames()
+      }
+
+      // (2) Toast Amend action: commit on A -> toast "Amend" -> hold lastMessage -> switch to B -> release -> return to A
+      writeFileSync(path.join(s4aA, 'a.txt'), 'A2\n')
+      gIn(s4aA, 'add', 'a.txt')
+      await page.keyboard.press('F5')
+      await until(() => page.evaluate(() => document.querySelector('#main')?.textContent.includes('a.txt')), 'S4a staged a.txt shown', 3000)
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'S4a second commit'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await page.evaluate(() => document.querySelector('#main .commit-box .btn.primary')?.click())
+      await until(() => page.evaluate(() => [...document.querySelectorAll('.toast button')].some((b) => b.textContent.trim() === 'Amend')), 'S4a Committed toast Amend button', 4000)
+
+      let holdLm2 = true
+      let onLm2Entered
+      const lmEntered2 = new Promise((r) => (onLm2Entered = r))
+      const lmGate2 = new Promise((r) => (releaseLm = r))
+      gitGate = async (input) => {
+        if (holdLm2 && input?.op === 'lastMessage' && input?.repo === s4aA) {
+          holdLm2 = false
+          onLm2Entered()
+          await lmGate2
+        }
+      }
+      await page.evaluate(() => [...document.querySelectorAll('.toast button')].find((b) => b.textContent.trim() === 'Amend')?.click())
+      await withDeadline(lmEntered2, 'S4a toast lastMessage entered', 3000)
+
+      activeS4a = s4aB
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-b').catch(() => false), 'S4a switched to B during toast lastMessage', 3000)
+      releaseLm()
+      releaseLm = null
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S4a after toast lastMessage released')
+
+      activeS4a = s4aA
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 's4a-repo-a').catch(() => false), 'S4a returned to A after toast', 3000)
+      await until(() => page.$('#main .commit-box input[type="checkbox"]').then(Boolean), 'S4a A commit box back after toast')
+      const box2 = await page.evaluate(() => ({
+        checked: Boolean(document.querySelector('#main .commit-box input[type="checkbox"]')?.checked),
+        text: document.querySelector('#main .commit-box textarea')?.value || ''
+      }))
+      if (box2.checked && !box2.text) failures.push('(toast) amend flag stored over empty draft on A')
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseLm?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        for (const it of window.__s4aPaused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__s4aPaused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(s4aA), snapKey(s4aB), viewKey(s4aA), viewKey(s4aB)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'S4a restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('S4b remote draft keys: ssh:// paths differing only in letter case keep separate commit drafts', async () => {
+    const s4bUpperDir = path.join(root, 's4b-upper')
+    const s4bLowerDir = path.join(root, 's4b-lower')
+    const remoteUpper = 'ssh://srv/work/App'
+    const remoteLower = 'ssh://srv/work/app'
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    for (const d of [s4bUpperDir, s4bLowerDir]) {
+      mkdirSync(d, { recursive: true })
+      gIn(d, 'init', '-q', '-b', 'main')
+      writeFileSync(path.join(d, 'f.txt'), path.basename(d) + '\n')
+      gIn(d, 'add', '.')
+      gIn(d, 'commit', '-qm', 'init ' + path.basename(d))
+    }
+
+    let activeS4b = remoteUpper
+    const savedGit = handlers['git']
+    const savedInside = handlers['repo.inside']
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    await page.evaluate(() => {
+      window.__s4bPaused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__s4bPaused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeS4b,
+        workspaces: [
+          { name: 'App', branch: 'main', path: remoteUpper, host: 'srv', kind: 'worktree' },
+          { name: 'app', branch: 'main', path: remoteLower, host: 'srv', kind: 'worktree' }
+        ]
+      })
+      handlers['repo.inside'] = async (input) => {
+        if (input?.path === remoteUpper || input?.path === remoteLower) return { path: input.path, isRepo: true, children: [] }
+        return savedInside(input)
+      }
+      handlers['git'] = async (input) => {
+        if (input?.repo === remoteUpper || input?.repo === remoteLower) {
+          const realDir = input.repo === remoteUpper ? s4bUpperDir : s4bLowerDir
+          const out = await savedGit({ ...input, repo: realDir })
+          if (input.op === 'status' && out) return { ...out, toplevel: input.repo }
+          return out
+        }
+        return savedGit(input)
+      }
+
+      // Type draft in ssh://srv/work/App
+      activeS4b = remoteUpper
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoBtn', (e, want) => e.title === want, remoteUpper).catch(() => false), 'S4b Upper loaded', 4000)
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'S4b Upper textarea')
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'draft for Upper App'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+
+      // Switch to ssh://srv/work/app -> must NOT see Upper App's draft
+      activeS4b = remoteLower
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoBtn', (e, want) => e.title === want, remoteLower).catch(() => false), 'S4b Lower loaded', 4000)
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'S4b Lower textarea')
+      const lowerInitial = await page.$eval('#main .commit-box textarea', (ta) => ta.value)
+      if (lowerInitial !== '') failures.push(`ssh://srv/work/app saw draft "${lowerInitial}" from ssh://srv/work/App`)
+
+      // Type distinct draft in ssh://srv/work/app
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'draft for lower app'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+
+      // Switch back to ssh://srv/work/App -> must restore Upper App's draft
+      activeS4b = remoteUpper
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoBtn', (e, want) => e.title === want, remoteUpper).catch(() => false), 'S4b Upper back', 4000)
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'S4b Upper textarea back')
+      const upperBack = await page.$eval('#main .commit-box textarea', (ta) => ta.value)
+      if (upperBack !== 'draft for Upper App') failures.push(`ssh://srv/work/App draft corrupted to "${upperBack}"`)
+
+      // Switch back to ssh://srv/work/app -> must restore lower app's draft
+      activeS4b = remoteLower
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoBtn', (e, want) => e.title === want, remoteLower).catch(() => false), 'S4b Lower back', 4000)
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'S4b Lower textarea back')
+      const lowerBack = await page.$eval('#main .commit-box textarea', (ta) => ta.value)
+      if (lowerBack !== 'draft for lower app') failures.push(`ssh://srv/work/app draft corrupted to "${lowerBack}"`)
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      handlers['git'] = savedGit
+      handlers['repo.inside'] = savedInside
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        for (const it of window.__s4bPaused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__s4bPaused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [snapKey(remoteUpper), snapKey(remoteLower), viewKey(remoteUpper), viewKey(remoteLower)]).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'S4b restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('O1 history restore beyond snapshot: scroll around row 200 and docked commit reopen after fresh first page lands, while reachable target restores on snapshot', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const o1RepoA = path.join(root, 'o1-repo-a')
+    const o1RepoB = path.join(root, 'o1-repo-b')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    mkdirSync(o1RepoA, { recursive: true })
+    mkdirSync(o1RepoB, { recursive: true })
+    gIn(o1RepoA, 'init', '-q', '-b', 'main')
+    let stream = ''
+    for (let i = 1; i <= 220; i++) {
+      const msg = `O1 Commit ${i}\n`
+      const body = `v${i}\n`
+      stream += `commit refs/heads/main\nmark :${i}\ncommitter Test <t@e2e.test> ${1700000000 + i} +0000\ndata ${msg.length}\n${msg}`
+      if (i > 1) stream += `from :${i - 1}\n`
+      stream += `M 100644 inline file.txt\ndata ${body.length}\n${body}\n`
+    }
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: o1RepoA, input: stream })
+    gIn(o1RepoA, 'reset', '--hard', '-q', 'HEAD')
+    const hashes = gIn(o1RepoA, 'rev-list', 'HEAD').split('\n') // hashes[0] = Commit 220, hashes[199] = Commit 21
+    const hash200 = hashes[199]
+    const hash5 = hashes[5]
+
+    gIn(o1RepoB, 'init', '-q', '-b', 'main')
+    writeFileSync(path.join(o1RepoB, 'b.txt'), 'B\n')
+    gIn(o1RepoB, 'add', '.')
+    gIn(o1RepoB, 'commit', '-qm', 'O1 B init')
+
+    let activeO1 = o1RepoA
+    let releaseLogA = null
+    let tabPage = null
+    const graphHtml = readFileSync(path.join(PLUGIN, 'panel/graph.html'), 'utf8')
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeO1,
+        workspaces: [
+          { name: 'o1-repo-a', branch: 'main', path: o1RepoA, kind: 'worktree' },
+          { name: 'o1-repo-b', branch: 'main', path: o1RepoB, kind: 'worktree' }
+        ]
+      })
+      tabPage = await browser.newPage()
+      await tabPage.setViewport({ width: 1280, height: 820 })
+      tabPage.on('pageerror', (e) => errors.push('O1 tabPage: ' + String(e)))
+      await tabPage.exposeFunction('__orcaRequest', async (name, input) => {
+        try {
+          if (name === '__ping') return { out: true }
+          if (name === 'git' && gitGate) await gitGate(input)
+          return { out: await handlers[name](input) }
+        } catch (e) {
+          return { error: e.message }
+        }
+      })
+      await tabPage.evaluateOnNewDocument(() => {
+        document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
+        const nativeSI = window.setInterval.bind(window)
+        const hostListeners = new Map()
+        window.setInterval = (fn, ms, ...a) => (ms === 5000 ? 0 : nativeSI(fn, ms, ...a))
+        window.__emitOrca = (name, data) => {
+          for (const fn of hostListeners.get(name) || []) fn(data)
+        }
+        window.orca = Object.freeze({
+          api: { major: 1, minor: 3 },
+          locale: 'en',
+          plugin: {
+            request: async (name, input) => {
+              const r = await window.__orcaRequest(name, input ?? null)
+              if (r.error) throw new Error(r.error)
+              return r.out
+            },
+            on: () => ({ dispose() {} })
+          },
+          document: { get: async () => ({ version: 1, readOnly: false, content: { kind: 'text', text: '{}' } }), onDidChange() {} },
+          host: { has: () => false, call: async () => ({}) },
+          on: (name, fn) => {
+            if (!hostListeners.has(name)) hostListeners.set(name, new Set())
+            hostListeners.get(name).add(fn)
+            return { dispose: () => hostListeners.get(name)?.delete(fn) }
+          }
+        })
+      })
+      await tabPage.setRequestInterception(true)
+      tabPage.on('request', (req) => (new URL(req.url()).hostname === 'gitx.test' ? req.respond({ status: 200, contentType: 'text/html', body: graphHtml }) : req.respond({ status: 404, body: '' })))
+      await tabPage.goto('http://gitx.test/graph.html', { waitUntil: 'domcontentloaded' })
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-a').catch(() => false), 'O1 A loaded', 5000)
+      await until(() => tabPage.evaluate(() => document.querySelectorAll('#main .commit-row').length >= 220), 'O1 all 220 commits drawn', 5000)
+      await until(() => tabPage.evaluate((k) => (JSON.parse(localStorage.getItem(k) || 'null')?.commits?.length || 0) === 150, snapKey(o1RepoA)), 'O1 150-commit snapshot saved', 4000)
+
+      // Scroll to row 200 (Commit 21) and open it in the dock
+      const targetScroll = await tabPage.evaluate((h) => {
+        const main = document.querySelector('#main')
+        const row = document.querySelector(`.commit-row[data-hash="${h}"]`)
+        row.scrollIntoView({ block: 'center' })
+        row.click()
+        return Math.round(main.scrollTop)
+      }, hash200)
+      await until(() => tabPage.$eval('.sheet.dock', (s) => s.textContent.includes('O1 Commit 21')).catch(() => false), 'O1 Commit 21 docked', 3000)
+      await until(
+        () =>
+          tabPage.evaluate((k, h, s) => {
+            const v = JSON.parse(localStorage.getItem(k) || '{}')
+            return v.open === h && Math.abs((v.scroll || 0) - s) < 10
+          }, viewKey(o1RepoA), hash200, targetScroll),
+        'O1 viewMem saved row 200 scroll and open',
+        4000
+      )
+
+      // Switch to B, then back to A with log held so snapshot (150 rows) renders first
+      activeO1 = o1RepoB
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-b').catch(() => false), 'O1 switched to B', 4000)
+
+      let holdLogA = true
+      let onLogAEntered
+      const logAEntered = new Promise((r) => (onLogAEntered = r))
+      const logAGate = new Promise((r) => (releaseLogA = r))
+      gitGate = async (input) => {
+        if (holdLogA && input?.op === 'log' && input?.repo === o1RepoA) {
+          holdLogA = false
+          onLogAEntered()
+          await logAGate
+        }
+      }
+      activeO1 = o1RepoA
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-a').catch(() => false), 'O1 back on A snapshot', 4000)
+      await withDeadline(logAEntered, 'O1 fresh log entered', 4000)
+
+      releaseLogA()
+      releaseLogA = null
+      gitGate = null
+      await until(() => tabPage.evaluate(() => document.querySelectorAll('#main .commit-row').length >= 220), 'O1 fresh 220 commits landed', 5000)
+      await tabPage.evaluate(() => window.orca.plugin.request('__ping', {}))
+      await tabPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+      const afterBeyond = await tabPage.evaluate((h) => ({
+        scrollTop: Math.round(document.querySelector('#main')?.scrollTop || 0),
+        dockText: document.querySelector('.sheet.dock')?.textContent || '',
+        selected: Boolean(document.querySelector(`.commit-row[data-hash="${h}"].selected`))
+      }), hash200)
+      if (Math.abs(afterBeyond.scrollTop - targetScroll) > 100) {
+        failures.push(`(beyond) scroll lost after fresh list: got ${afterBeyond.scrollTop}, expected ~${targetScroll}`)
+      }
+      if (!afterBeyond.dockText.includes('O1 Commit 21') || !afterBeyond.selected) {
+        failures.push(`(beyond) docked commit at row 200 did not reopen: selected=${afterBeyond.selected} dock="${afterBeyond.dockText.slice(0, 60)}"`)
+      }
+
+      // Reachable-in-snapshot case: row 5 restores immediately while fresh log is still held
+      const nearScroll = await tabPage.evaluate((h) => {
+        const main = document.querySelector('#main')
+        main.scrollTop = 120
+        main.dispatchEvent(new Event('scroll'))
+        document.querySelector(`.commit-row[data-hash="${h}"]`)?.click()
+        return Math.round(main.scrollTop)
+      }, hash5)
+      await until(() => tabPage.$eval('.sheet.dock', (s) => s.textContent.includes('O1 Commit 215')).catch(() => false), 'O1 Commit 215 docked', 3000)
+      await until(
+        () =>
+          tabPage.evaluate((k, h, s) => {
+            const v = JSON.parse(localStorage.getItem(k) || '{}')
+            return v.open === h && Math.abs((v.scroll || 0) - s) < 10
+          }, viewKey(o1RepoA), hash5, nearScroll),
+        'O1 viewMem saved row 5 scroll and open',
+        4000
+      )
+      activeO1 = o1RepoB
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-b').catch(() => false), 'O1 switched to B for reachable check', 4000)
+
+      let holdLogA2 = true
+      let onLogA2Entered
+      const logA2Entered = new Promise((r) => (onLogA2Entered = r))
+      const logA2Gate = new Promise((r) => (releaseLogA = r))
+      gitGate = async (input) => {
+        if (holdLogA2 && input?.op === 'log' && input?.repo === o1RepoA) {
+          holdLogA2 = false
+          onLogA2Entered()
+          await logA2Gate
+        }
+      }
+      activeO1 = o1RepoA
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-a').catch(() => false), 'O1 back on A snapshot (reachable)', 4000)
+      await withDeadline(logA2Entered, 'O1 second fresh log entered', 4000)
+      await until(() => tabPage.$eval('.sheet.dock', (s) => s.textContent.includes('O1 Commit 215')).catch(() => false), 'O1 reachable dock restored on snapshot', 3000)
+      const snapScroll = await tabPage.evaluate(() => Math.round(document.querySelector('#main')?.scrollTop || 0))
+      if (Math.abs(snapScroll - nearScroll) > 30) {
+        failures.push(`(reachable) scroll not restored on snapshot: got ${snapScroll}, expected ~${nearScroll}`)
+      }
+      releaseLogA()
+      releaseLogA = null
+      gitGate = null
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseLogA?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      await tabPage?.close().catch(() => {})
+    }
+  })
+
+  await step('O2 stale snapshot eviction: deleted or non-git folder drops stored snapshot while transient timeout and SSH unreachable keep it', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const o2Base = path.join(root, 'o2-base')
+    const o2Deleted = path.join(root, 'o2-deleted')
+    const o2NotGit = path.join(root, 'o2-nongit')
+    const o2Timeout = path.join(root, 'o2-timeout')
+    const o2SshDir = path.join(root, 'o2-ssh-dir')
+    const o2Ssh = 'ssh://srv-o2/work/repo'
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    for (const [d, br] of [[o2Base, 'main'], [o2Deleted, 'o2-del-br'], [o2NotGit, 'o2-ng-br'], [o2Timeout, 'o2-to-br'], [o2SshDir, 'o2-ssh-br']]) {
+      mkdirSync(d, { recursive: true })
+      gIn(d, 'init', '-q', '-b', br)
+      writeFileSync(path.join(d, 'f.txt'), br + '\n')
+      gIn(d, 'add', '.')
+      gIn(d, 'commit', '-qm', 'init ' + br)
+    }
+
+    let activeO2 = o2Base
+    let failTimeout = false
+    let failSsh = false
+    let releaseHoldStatus = null
+    const savedGit = handlers['git']
+    const savedInside = handlers['repo.inside']
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    await page.evaluate(() => {
+      window.__o2Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__o2Paused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeO2,
+        workspaces: [
+          { name: 'o2-base', branch: 'main', path: o2Base, kind: 'worktree' },
+          { name: 'o2-deleted', branch: 'o2-del-br', path: o2Deleted, kind: 'worktree' },
+          { name: 'o2-nongit', branch: 'o2-ng-br', path: o2NotGit, kind: 'worktree' },
+          { name: 'o2-timeout', branch: 'o2-to-br', path: o2Timeout, kind: 'worktree' },
+          { name: 'repo', branch: 'o2-ssh-br', path: o2Ssh, host: 'srv-o2', kind: 'worktree' }
+        ]
+      })
+      handlers['repo.inside'] = async (input) => {
+        if (input?.path === o2Ssh) return { path: o2Ssh, isRepo: true, children: [] }
+        return savedInside(input)
+      }
+      handlers['git'] = async (input) => {
+        if (failTimeout && input?.op === 'status' && input?.repo === o2Timeout) throw new Error('git status timed out after 30 s')
+        if (failSsh && input?.op === 'status' && input?.repo === o2Ssh) throw new Error('Could not reach srv-o2 over SSH (Connection timed out).')
+        if (input?.repo === o2Ssh) {
+          const out = await savedGit({ ...input, repo: o2SshDir })
+          if (input.op === 'status' && out) return { ...out, toplevel: o2Ssh }
+          return out
+        }
+        return savedGit(input)
+      }
+
+      // Seed snapshots for all 4 test repos and o2Base
+      for (const [p, name] of [[o2Deleted, 'o2-deleted'], [o2NotGit, 'o2-nongit'], [o2Timeout, 'o2-timeout'], [o2Ssh, 'repo'], [o2Base, 'o2-base']]) {
+        activeO2 = p
+        await page.evaluate(() => window.__emitOrca('workspace.changed'))
+        await until(() => page.$eval('#repoName', (e, w) => e.textContent === w, name).catch(() => false), `O2 seed ${name}`, 4000)
+        await until(() => page.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.status), snapKey(p)), `O2 snap ${name}`, 4000)
+      }
+
+      // (1) Deleted folder on disk -> snapshot removed; next visit shows skeleton then error
+      rmSync(o2Deleted, { recursive: true, force: true })
+      activeO2 = o2Deleted
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main .empty', (e) => /Could not read this repository|Not a Git repository/.test(e.textContent)).catch(() => false), 'O2 deleted error drawn', 4000)
+      const delSnapLeft = await page.evaluate((k) => localStorage.getItem(k) !== null, snapKey(o2Deleted))
+      if (delSnapLeft) failures.push('(deleted) snapshot was not removed after deleted folder failed')
+
+      activeO2 = o2Base
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'o2-base').catch(() => false), 'O2 back to base after deleted', 4000)
+
+      let holdDel = true
+      let onDelEntered
+      const delEntered = new Promise((r) => (onDelEntered = r))
+      const delGate = new Promise((r) => (releaseHoldStatus = r))
+      gitGate = async (input) => {
+        if (holdDel && input?.op === 'status' && input?.repo === o2Deleted) {
+          holdDel = false
+          onDelEntered()
+          await delGate
+        }
+      }
+      activeO2 = o2Deleted
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(delEntered, 'O2 deleted revisit status entered', 4000)
+      const delRevisit = await page.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#main .repo-loading')),
+        hasOldBranch: document.body.textContent.includes('o2-del-br')
+      }))
+      if (!delRevisit.hasSkel || delRevisit.hasOldBranch) {
+        failures.push(`(deleted) revisit painted stale snapshot instead of skeleton: ${JSON.stringify(delRevisit)}`)
+      }
+      releaseHoldStatus()
+      releaseHoldStatus = null
+      gitGate = null
+      await until(() => page.$eval('#main .empty', (e) => /Could not read this repository|Not a Git repository/.test(e.textContent)).catch(() => false), 'O2 deleted revisit error', 4000)
+
+      // (2) Folder exists but .git removed -> "Not a Git repository" -> snapshot removed
+      rmSync(path.join(o2NotGit, '.git'), { recursive: true, force: true })
+      activeO2 = o2NotGit
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main .empty', (e) => e.textContent.includes('Not a Git repository')).catch(() => false), 'O2 non-git error drawn', 4000)
+      const ngSnapLeft = await page.evaluate((k) => localStorage.getItem(k) !== null, snapKey(o2NotGit))
+      if (ngSnapLeft) failures.push('(non-git) snapshot was not removed after not-a-git-repository error')
+
+      // (3) Transient timeout -> snapshot kept
+      activeO2 = o2Base
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'o2-base').catch(() => false), 'O2 base before timeout', 4000)
+      failTimeout = true
+      activeO2 = o2Timeout
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main .empty', (e) => e.textContent.includes('Could not read this repository')).catch(() => false), 'O2 timeout error drawn', 4000)
+      const toSnapKept = await page.evaluate((k) => localStorage.getItem(k) !== null, snapKey(o2Timeout))
+      if (!toSnapKept) failures.push('(timeout) snapshot was wrongly removed on transient timeout')
+
+      // (4) Transient SSH unreachable -> snapshot kept
+      failSsh = true
+      activeO2 = o2Ssh
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#main .empty', (e) => e.textContent.includes('Could not read this repository')).catch(() => false), 'O2 SSH unreachable error drawn', 4000)
+      const sshSnapKept = await page.evaluate((k) => localStorage.getItem(k) !== null, snapKey(o2Ssh))
+      if (!sshSnapKept) failures.push('(ssh) snapshot was wrongly removed on unreachable remote')
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseHoldStatus?.()
+      gitGate = null
+      handlers['git'] = savedGit
+      handlers['repo.inside'] = savedInside
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        for (const it of window.__o2Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__o2Paused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [o2Base, o2Deleted, o2NotGit, o2Timeout, o2Ssh].flatMap((p) => [snapKey(p), viewKey(p)])).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'O2 restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('O3a pinned panel: workspace.changed while pinned changes nothing and queues nothing for later unpin', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const o3A = path.join(root, 'o3a-repo-a')
+    const o3B = path.join(root, 'o3a-repo-b')
+    const o3C = path.join(root, 'o3a-repo-c')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    for (const [d, br] of [[o3A, 'o3a-br-a'], [o3B, 'o3a-br-b'], [o3C, 'o3a-br-c']]) {
+      mkdirSync(d, { recursive: true })
+      gIn(d, 'init', '-q', '-b', br)
+      writeFileSync(path.join(d, 'f.txt'), br + '\n')
+      gIn(d, 'add', '.')
+      gIn(d, 'commit', '-qm', 'init ' + br)
+    }
+
+    let activeO3 = o3A
+    let resolveCalls = 0
+    let holdResolve = false
+    let onResolveEntered = null
+    let releaseResolve = null
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    await page.evaluate(() => {
+      window.__o3aPaused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__o3aPaused5s.push(it)
+        }
+      }
+    })
+    try {
+      handlers['repo.resolve'] = async () => {
+        resolveCalls++
+        if (holdResolve) {
+          holdResolve = false
+          onResolveEntered?.()
+          await new Promise((r) => (releaseResolve = r))
+        }
+        return {
+          focused: activeO3,
+          workspaces: [
+            { name: 'o3a-repo-a', branch: 'o3a-br-a', path: o3A, kind: 'worktree' },
+            { name: 'o3a-repo-b', branch: 'o3a-br-b', path: o3B, kind: 'worktree' },
+            { name: 'o3a-repo-c', branch: 'o3a-br-c', path: o3C, kind: 'worktree' }
+          ]
+        }
+      }
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'o3a-repo-a').catch(() => false), 'O3a A loaded', 4000)
+
+      // Pin A via repository menu
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'O3a repo menu opened', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('o3a-br-a'))?.click())
+      await until(() => page.$('.menu').then((x) => !x), 'O3a pin menu closed', 2000)
+      await syncBridge('O3a pinned A')
+
+      // workspace.changed to B while pinned: must not call repo.resolve and must stay on A
+      const callsBefore = resolveCalls
+      activeO3 = o3B
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await syncBridge('O3a after pinned workspace.changed')
+      await twoFrames()
+      if (resolveCalls !== callsBefore) failures.push(`pinned panel called repo.resolve ${resolveCalls - callsBefore} time(s) on workspace.changed`)
+      if ((await page.$eval('#repoName', (e) => e.textContent)) !== 'o3a-repo-a') failures.push('pinned panel switched away from A')
+
+      // Also test with overlay open + closed while pinned: still queues nothing
+      await page.keyboard.down('Control')
+      await page.keyboard.press('Period')
+      await page.keyboard.up('Control')
+      await until(() => page.$('.overlay').then(Boolean), 'O3a overlay opened', 2000)
+      await page.evaluate(() => window.__emitOrca('workspace.changed'))
+      await page.keyboard.press('Escape')
+      await until(() => page.$('.overlay').then((x) => !x), 'O3a overlay closed', 2000)
+      await syncBridge('O3a after pinned overlay close')
+      await twoFrames()
+      if (resolveCalls !== callsBefore) failures.push('pinned panel triggered repo.resolve after overlay closed')
+
+      // Unpin later with focus now on C (not stale B): must do a fresh lookup and never jump to B before lookup returns
+      activeO3 = o3C
+      holdResolve = true
+      const unpinEntered = new Promise((r) => (onResolveEntered = r))
+      await page.evaluate(() => document.querySelector('#repoBtn')?.click())
+      await until(() => page.$('.menu').then(Boolean), 'O3a unpin menu', 2000)
+      await page.evaluate(() => [...document.querySelectorAll('.menu button')].find((b) => b.textContent.includes('Follow focused workspace'))?.click())
+      await withDeadline(unpinEntered, 'O3a unpin fresh repo.resolve entered', 3000)
+      const repoWhileHolding = await page.$eval('#repoName', (e) => e.textContent)
+      if (repoWhileHolding !== 'o3a-repo-a') failures.push(`unpin jumped to ${repoWhileHolding} before fresh lookup returned`)
+      releaseResolve()
+      releaseResolve = null
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'o3a-repo-c').catch(() => false), 'O3a landed on C after unpin', 4000)
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseResolve?.()
+      handlers['repo.resolve'] = realResolve
+      focusedRepo = repo
+      await page.evaluate((keys) => {
+        document.querySelectorAll('.overlay, .menu').forEach((e) => (e.dispose?.(), e.remove()))
+        localStorage.removeItem('gitx.pinnedRepo')
+        for (const it of window.__o3aPaused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__o3aPaused5s
+        for (const k of keys) localStorage.removeItem(k)
+      }, [o3A, o3B, o3C].flatMap((p) => [snapKey(p), viewKey(p)])).catch(() => {})
+      await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'app').catch(() => false), 'O3a restored app', 5000).catch(() => {})
+    }
+  })
+
+  await step('O3c graph.html tab switch: switching repositories paints side list of new repo with nothing of old', async () => {
+    const withDeadline = (p, label, ms = 5000) =>
+      Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
+    const o3cA = path.join(root, 'o3c-repo-a')
+    const o3cB = path.join(root, 'o3c-repo-b')
+    const o3cC = path.join(root, 'o3c-repo-c')
+    const gIn = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+    for (const [d, br] of [[o3cA, 'side-only-a'], [o3cB, 'side-only-b'], [o3cC, 'side-only-c']]) {
+      mkdirSync(d, { recursive: true })
+      gIn(d, 'init', '-q', '-b', br)
+      writeFileSync(path.join(d, 'f.txt'), br + '\n')
+      gIn(d, 'add', '.')
+      gIn(d, 'commit', '-qm', 'init ' + br)
+    }
+
+    let activeO3c = o3cB
+    let releaseGate = null
+    let tabPage = null
+    const graphHtml = readFileSync(path.join(PLUGIN, 'panel/graph.html'), 'utf8')
+    const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
+    const failures = []
+    try {
+      handlers['repo.resolve'] = async () => ({
+        focused: activeO3c,
+        workspaces: [
+          { name: 'o3c-repo-a', branch: 'side-only-a', path: o3cA, kind: 'worktree' },
+          { name: 'o3c-repo-b', branch: 'side-only-b', path: o3cB, kind: 'worktree' },
+          { name: 'o3c-repo-c', branch: 'side-only-c', path: o3cC, kind: 'worktree' }
+        ]
+      })
+      tabPage = await browser.newPage()
+      await tabPage.setViewport({ width: 1280, height: 820 })
+      tabPage.on('pageerror', (e) => errors.push('O3c tabPage: ' + String(e)))
+      await tabPage.exposeFunction('__orcaRequest', async (name, input) => {
+        try {
+          if (name === '__ping') return { out: true }
+          if (name === 'git' && gitGate) await gitGate(input)
+          return { out: await handlers[name](input) }
+        } catch (e) {
+          return { error: e.message }
+        }
+      })
+      await tabPage.evaluateOnNewDocument(() => {
+        document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
+        const nativeSI = window.setInterval.bind(window)
+        const hostListeners = new Map()
+        window.setInterval = (fn, ms, ...a) => (ms === 5000 ? 0 : nativeSI(fn, ms, ...a))
+        window.__emitOrca = (name, data) => {
+          for (const fn of hostListeners.get(name) || []) fn(data)
+        }
+        window.orca = Object.freeze({
+          api: { major: 1, minor: 3 },
+          locale: 'en',
+          plugin: {
+            request: async (name, input) => {
+              const r = await window.__orcaRequest(name, input ?? null)
+              if (r.error) throw new Error(r.error)
+              return r.out
+            },
+            on: () => ({ dispose() {} })
+          },
+          document: { get: async () => ({ version: 1, readOnly: false, content: { kind: 'text', text: '{}' } }), onDidChange() {} },
+          host: { has: () => false, call: async () => ({}) },
+          on: (name, fn) => {
+            if (!hostListeners.has(name)) hostListeners.set(name, new Set())
+            hostListeners.get(name).add(fn)
+            return { dispose: () => hostListeners.get(name)?.delete(fn) }
+          }
+        })
+      })
+      await tabPage.setRequestInterception(true)
+      tabPage.on('request', (req) => (new URL(req.url()).hostname === 'gitx.test' ? req.respond({ status: 200, contentType: 'text/html', body: graphHtml }) : req.respond({ status: 404, body: '' })))
+      await tabPage.goto('http://gitx.test/graph.html', { waitUntil: 'domcontentloaded' })
+
+      // Seed snapshot for B then load A
+      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-b')).catch(() => false), 'O3c B side seeded', 5000)
+      await until(() => tabPage.evaluate((k) => Boolean(JSON.parse(localStorage.getItem(k) || 'null')?.refs), snapKey(o3cB)), 'O3c B snap saved', 4000)
+
+      activeO3c = o3cA
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-a') && !s.textContent.includes('side-only-b')).catch(() => false), 'O3c A side shown', 5000)
+
+      // Switch A -> B with B's status/refs held: side list paints B's branches immediately with nothing of A
+      let holdB = true
+      let onBEntered
+      const bEntered = new Promise((r) => (onBEntered = r))
+      const bGate = new Promise((r) => (releaseGate = r))
+      gitGate = async (input) => {
+        if (holdB && input?.repo === o3cB && (input?.op === 'status' || input?.op === 'refs')) {
+          onBEntered()
+          await bGate
+        }
+      }
+      activeO3c = o3cB
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(bEntered, 'O3c B worker read entered', 4000)
+      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-b')).catch(() => false), 'O3c B side painted from snapshot', 3000)
+      const sideSnapB = await tabPage.$eval('#side', (s) => s.textContent)
+      if (sideSnapB.includes('side-only-a')) failures.push('O3c B snapshot side list kept A branch')
+      holdB = false
+      releaseGate()
+      releaseGate = null
+      gitGate = null
+
+      // Switch B -> uncached C with C's status held: side list shows skeleton with nothing of B
+      await tabPage.evaluate((k) => localStorage.removeItem(k), snapKey(o3cC))
+      let holdC = true
+      let onCEntered
+      const cEntered = new Promise((r) => (onCEntered = r))
+      const cGate = new Promise((r) => (releaseGate = r))
+      gitGate = async (input) => {
+        if (holdC && input?.repo === o3cC && input?.op === 'status') {
+          holdC = false
+          onCEntered()
+          await cGate
+        }
+      }
+      activeO3c = o3cC
+      await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
+      await withDeadline(cEntered, 'O3c C status entered', 4000)
+      const sideUncachedC = await tabPage.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#side .side-skel')),
+        hasOldB: document.querySelector('#side')?.textContent.includes('side-only-b') || false
+      }))
+      if (!sideUncachedC.hasSkel || sideUncachedC.hasOldB) {
+        failures.push(`O3c uncached C side list wrong: ${JSON.stringify(sideUncachedC)}`)
+      }
+      releaseGate()
+      releaseGate = null
+      gitGate = null
+      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-c') && !s.textContent.includes('side-only-b')).catch(() => false), 'O3c C side loaded', 4000)
+
+      if (failures.length) throw new Error(failures.join(' | '))
+    } finally {
+      releaseGate?.()
+      gitGate = null
+      handlers['repo.resolve'] = realResolve
+      await tabPage?.close().catch(() => {})
     }
   })
 
