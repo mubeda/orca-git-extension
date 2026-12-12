@@ -9,19 +9,20 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import http from 'node:http'
 import puppeteer from 'puppeteer-core'
+import { cleanPathWithoutForgeCli, findChrome } from './hide-forge-cli.mjs'
 
 const PLUGIN = process.argv[2]
 const OUT = process.argv[3]
 mkdirSync(OUT, { recursive: true })
 // Chrome where each OS puts it (or CHROME=/path/to/chrome)
-const CHROME = process.env.CHROME || { win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe', darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }[process.platform] || '/usr/bin/google-chrome'
+const CHROME = findChrome()
 
 const root = mkdtempSync(path.join(tmpdir(), 'gitx-shots-'))
 process.env.GIT_CONFIG_GLOBAL = path.join(root, 'global.gitconfig') // never the person's real config
 writeFileSync(process.env.GIT_CONFIG_GLOBAL, '[user]\n\tname = Satang B.\n\temail = satang@acme.example\n')
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 // Hide gh/glab: nothing may reach a real GitHub/GitLab account.
-process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
+process.env.PATH = cleanPathWithoutForgeCli()
 process.env.GITX_NO_BROWSER = '1'
 process.env.GITX_CACHE = 'off'
 

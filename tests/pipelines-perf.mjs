@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { cleanPathWithoutForgeCli } from './hide-forge-cli.mjs'
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')))
 const LATENCY = 120
@@ -21,7 +22,7 @@ process.env.GITX_NO_BROWSER = '1'
 process.env.GITX_CACHE = 'off'
 process.env.GITX_API_KIND = 'gitlab'
 // gh/glab hidden: only the saved Git login is used
-process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b)))).join(path.delimiter)
+process.env.PATH = cleanPathWithoutForgeCli()
 
 // 50 pipelines; the first 3 still running
 const now = Date.now()

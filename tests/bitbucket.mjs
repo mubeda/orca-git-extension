@@ -15,11 +15,12 @@ import path from 'node:path'
 import http from 'node:http'
 import { pathToFileURL } from 'node:url'
 import puppeteer from 'puppeteer-core'
+import { cleanPathWithoutForgeCli, findChrome } from './hide-forge-cli.mjs'
 
 const PLUGIN = path.resolve(process.argv[2] || '..')
 const SHOTS = path.resolve(process.argv[3] || '../.orca/e2e')
 mkdirSync(SHOTS, { recursive: true })
-const CHROME = process.env.CHROME || { win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe', darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }[process.platform] || '/usr/bin/google-chrome'
+const CHROME = findChrome()
 const HOST = 'bitbucket.example.test'
 const WEB = `http://${HOST}/ws/app`
 
@@ -194,7 +195,7 @@ process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_TERMINAL_PROMPT = '0'
 process.env.GITX_CACHE_DIR = path.join(root, 'cache')
 // gh and glab out of PATH: never the person's real accounts
-process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
+process.env.PATH = cleanPathWithoutForgeCli()
 const repo = path.join(root, 'app')
 const bare = path.join(root, 'origin.git')
 const g = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim()

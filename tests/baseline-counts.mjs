@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { cleanPathWithoutForgeCli } from './hide-forge-cli.mjs'
 
 const THIS_FILE = fileURLToPath(import.meta.url)
 const ROOT = path.resolve(path.dirname(THIS_FILE))
@@ -93,10 +94,7 @@ const VERBOSE = args.includes('--verbose')
 const PROVIDERS = ['github', 'gitlab', 'bitbucket']
 const FIXED_TIME = '2026-12-01T10:00:00Z'
 
-const CLEAN_PATH = process.env.PATH
-  .split(path.delimiter)
-  .filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b))))
-  .join(path.delimiter)
+const CLEAN_PATH = cleanPathWithoutForgeCli()
 
 function createFakeServer(kind) {
   let currentPhase = 'init'

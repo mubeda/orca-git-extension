@@ -3,6 +3,7 @@ import { readFileSync, mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import puppeteer from 'puppeteer-core'
+import { findChrome } from './hide-forge-cli.mjs'
 const PLUGIN = process.argv[2]
 const SHOTS = process.argv[3]
 if (!PLUGIN || !SHOTS || !process.argv[4]) {
@@ -16,7 +17,7 @@ process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_OPTIONAL_LOCKS = '0'
 process.env.GITX_CACHE = 'off'
 // Chrome where each OS puts it (or CHROME=/path/to/chrome)
-const CHROME = process.env.CHROME || { win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe', darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }[process.platform] || '/usr/bin/google-chrome'
+const CHROME = findChrome()
 const REPO = process.argv[4]
 const repo = REPO
 const g = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }).trim()

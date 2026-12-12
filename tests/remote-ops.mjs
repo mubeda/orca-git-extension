@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { cleanPathWithoutForgeCli } from './hide-forge-cli.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url)) // works on Windows too
 // Windows: not under Temp, which Git's sh shows as /tmp (git itself as C:/…/Temp): the paths would differ
@@ -490,7 +491,7 @@ try {
     g(srvApp, 'config', 'gitcontrol.provider', 'gitlab')
     // Hide real gh/glab and configure the server home's Git login for this fake GitLab host
     const savedPath = process.env.PATH
-    process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b)))).join(path.delimiter)
+    process.env.PATH = cleanPathWithoutForgeCli()
     fs.writeFileSync(path.join(W, 'home', '.gitconfig'), `[user]\n\tname = T\n\temail = t@e\n[init]\n\tdefaultBranch = main\n[credential "http://${glHost}"]\n\thelper = "!f() { echo username=me; echo password=shared-token; }; f"\n`)
 
     const prevCache = process.env.GITX_CACHE

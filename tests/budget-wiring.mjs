@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { cleanPathWithoutForgeCli } from './hide-forge-cli.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const W = fs.mkdtempSync(path.join(os.tmpdir(), 'gitx-budget-wiring-'))
@@ -23,9 +24,7 @@ process.env.GITX_CACHE = 'off'
 process.env.GIT_CONTROL_ORCA_BIN = path.join(ROOT, 'fake-orca.mjs')
 delete process.env.GIT_CONTROL_GH_BIN
 delete process.env.GIT_CONTROL_GLAB_BIN
-const CLEAN_PATH = process.env.PATH.split(path.delimiter)
-  .filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b))))
-  .join(path.delimiter)
+const CLEAN_PATH = cleanPathWithoutForgeCli()
 process.env.PATH = CLEAN_PATH
 
 const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()

@@ -1416,7 +1416,7 @@ function parseRemote(url) {
   return { host, hostname, path: p, kind, protocol, web: `${protocol}://${host}/${p}` }
 }
 
-const toolOk = (bin, args, env) => runProc(bin, args, { timeout: 15_000, env }).then((r) => r.code === 0, () => false)
+const toolOk = (cmd, args, env) => runProc(cmd, args, { timeout: 15_000, env }).then((r) => r.code === 0, () => false)
 // Tool and sign-in checks are slow (a process each) and rarely change: remember them for a minute.
 const toolMemo = new Map()
 const slow = (key, fn, ms = 60_000) => cached(toolMemo, key, ms, fn)
@@ -2049,14 +2049,14 @@ function mrWebUrl(info, { title, body, assignees = [], reviewers = [], removeSou
 function openInBrowser(url) {
   // https, and http too: self-hosted GitLab often runs on plain http inside a company network
   if (!/^https?:\/\/[^\s"]+$/.test(url) || process.env.GITX_NO_BROWSER) return Promise.resolve(false) // tests keep the browser closed
-  const [bin, args] =
+  const [opener, args] =
     process.platform === 'win32'
       ? ['rundll32', ['url.dll,FileProtocolHandler', url]] // no shell, so "&" in the URL is safe
       : process.platform === 'darwin'
         ? ['open', [url]]
         : ['xdg-open', [url]]
   const ok = (r) => r.code === 0 || r.code === null
-  return runProc(bin, args, { timeout: 10_000 }).then(
+  return runProc(opener, args, { timeout: 10_000 }).then(
     async (r) => {
       if (ok(r) || process.platform !== 'win32') return ok(r)
       // Windows fallback: the URL travels in an environment variable, never through a command line
@@ -7724,8 +7724,8 @@ async function ghConfigUser(host) {
   const h = serviceHost(host)
   const isDotComOrCloud = h === 'github.com' || h === 'github.localhost' || h.endsWith('.ghe.com')
   if (isDotComOrCloud ? process.env.GH_TOKEN || process.env.GITHUB_TOKEN : process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN) return null
-  const bin = cliFor('github')
-  const r = await runProc(bin, ['config', 'get', 'user', '-h', host], { timeout: 10_000 })
+  const tool = cliFor('github')
+  const r = await runProc(tool, ['config', 'get', 'user', '-h', host], { timeout: 10_000 })
   if (r.code !== 0) return null
   const u = r.stdout.trim().split(/\r?\n/)[0]?.trim()
   return u ? `cli:${u}` : null

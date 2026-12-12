@@ -9,13 +9,14 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, mkdirSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { findChrome } from './hide-forge-cli.mjs'
 const { default: puppeteer } = await import('puppeteer-core')
 
 const PLUGIN = path.resolve(process.argv[2] || '..')
 const SHOTS = process.argv[3] ? path.resolve(process.argv[3]) : null
 if (SHOTS) mkdirSync(SHOTS, { recursive: true })
 // Chrome where each OS puts it (or CHROME=/path/to/chrome)
-const CHROME = process.env.CHROME || { win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe', darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }[process.platform] || '/usr/bin/google-chrome'
+const CHROME = findChrome()
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1'))
 const W = mkdtempSync(path.join(process.platform === 'win32' ? HERE : tmpdir(), process.platform === 'win32' ? '.tmp-servers-ui-' : 'gitx-servers-ui-'))

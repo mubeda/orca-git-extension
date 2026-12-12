@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { cleanPathWithoutForgeCli } from './hide-forge-cli.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const FAKE_CLI = path.join(ROOT, 'fake-forge-cli.mjs')
@@ -14,9 +15,7 @@ const FAKE_ORCA = path.join(ROOT, 'fake-orca.mjs')
 const W = fs.mkdtempSync(path.join(os.tmpdir(), 'gitx-inbox-cache-'))
 const gcfg = path.join(W, 'global.gitconfig')
 
-const CLEAN_PATH = process.env.PATH.split(path.delimiter)
-  .filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => fs.existsSync(path.join(d, b))))
-  .join(path.delimiter)
+const CLEAN_PATH = cleanPathWithoutForgeCli()
 
 process.env.PATH = CLEAN_PATH
 process.env.GIT_CONFIG_GLOBAL = gcfg

@@ -8,12 +8,13 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import http from 'node:http'
 import puppeteer from 'puppeteer-core'
+import { cleanPathWithoutForgeCli, findChrome } from './hide-forge-cli.mjs'
 
 const PLUGIN = process.argv[2]
 const SHOTS = process.argv[3]
 mkdirSync(SHOTS, { recursive: true })
 // Chrome where each OS puts it (or CHROME=/path/to/chrome)
-const CHROME = process.env.CHROME || { win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe', darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }[process.platform] || '/usr/bin/google-chrome'
+const CHROME = findChrome()
 
 // ---------- fixture: a repo with a remote, branches, and a diverged sandbox ----------
 const root = mkdtempSync(path.join(tmpdir(), 'gitx-e2e-'))
@@ -24,7 +25,7 @@ process.env.GIT_CONFIG_GLOBAL = GLOBAL_CFG
 process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_CONTROL_ORCA_BIN = fileURLToPath(new URL('./fake-orca.mjs', import.meta.url)) // never the person's real Orca (paired servers)
 // Hide gh/glab: the test must never reach the person's real GitHub/GitLab accounts.
-process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
+process.env.PATH = cleanPathWithoutForgeCli()
 process.env.GITX_NO_BROWSER = '1' // the merge request step must not open a real browser
 process.env.GITX_CACHE = 'off'
 delete process.env.GITX_CACHE_DIR
