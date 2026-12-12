@@ -2979,13 +2979,14 @@ const repoDraftKey = (p) => {
 }
 const repoDrafts = new Map()
 
-/** Point the view at another repository, showing its last snapshot right away when there is one. */
-function setRepo(p, { paint = true } = {}) {
-  const changed = p !== state.repo
-  if (!changed) return
-  if (state.repo) {
-    if (state.commitDraft || state.amend) repoDrafts.set(repoDraftKey(state.repo), { text: state.commitDraft, amend: state.amend })
-    else repoDrafts.delete(repoDraftKey(state.repo))
+/** Point the view at another repository. */
+function setRepo(p) {
+  const prev = state.repo
+  if (p === prev) return
+  const switching = Boolean(prev && p)
+  if (prev) {
+    if (state.commitDraft.trim()) repoDrafts.set(repoDraftKey(prev), { text: state.commitDraft, amend: state.amend })
+    else repoDrafts.delete(repoDraftKey(prev))
   }
   renderSeq++
   closeOverlays()
@@ -3005,10 +3006,8 @@ function setRepo(p, { paint = true } = {}) {
   state.amend = Boolean(draft?.amend)
   state.branchMr = { key: '', at: 0, seq: state.branchMr.seq + 1, pending: false, answer: null }
   state.repo = p
-  const s = p && snap.load(p)
-  const hasSnap = Boolean(s?.status)
-  // a repository without a snapshot: show the loading skeleton until the worker answers
-  state.loadingRepo = Boolean(p) && !hasSnap
+  // switching projects: show a skeleton until the new one loads, rather than keeping the old one on screen
+  state.loadingRepo = switching
   state.status = null
   state.refs = null
   resetHistory()
@@ -3024,24 +3023,9 @@ function setRepo(p, { paint = true } = {}) {
     viewRestore = m.scroll || m.open ? { ...m } : null
   }
   syncPipeWatch()
-  if (state.loadingRepo) {
-    if (paint) {
-      renderTabs()
-      showLoadingSkeleton()
-    }
-    return
-  }
-  document.body.classList.remove('is-loading-repo')
-  const main = $('#main')
-  if (main) {
-    main.querySelector('.view')?.remove()
-    main.classList.remove('stale')
-    clearTimeout(staleTimer)
-    main.scrollTop = 0
-  }
-  const side = document.getElementById('side')
-  if (side) clear(side)
-  if (hasSnap) {
+  if (switching) return showLoadingSkeleton()
+  const s = p && snap.load(p)
+  if (s?.status) {
     state.status = s.status
     state.refs = s.refs
     if (s.all === state.history.all && s.commits?.length && !state.history.search) {
@@ -3049,8 +3033,10 @@ function setRepo(p, { paint = true } = {}) {
       state.history.stale = true
       state.history.fromSnap = true
     }
+  } else if (p) {
+    state.loadingRepo = true
+    return showLoadingSkeleton()
   }
-  if (paint && (hasSnap || !p)) renderAll()
 }
 
 /** What each repository's view looked like when it was left (tab, scroll, open commit). */
@@ -4530,6 +4516,7 @@ async function renderView({ force = false } = {}) {
   const typing = document.activeElement?.matches?.('input, textarea') ? document.activeElement : null
   const loading = main.querySelector('.loading')
   if (!state.repo) {
+    document.body.classList.remove('is-loading-repo')
     clear(main).append(emptyRepo())
     return
   }
@@ -4635,9 +4622,13 @@ function showLoadingSkeleton() {
   const main = $('#main')
   if (!main) return
   renderHeader()
+  renderTabs()
   const rn = document.getElementById('repoName')
   if (rn) clear(rn).append(h('span', { class: 'skeleton-chip', style: { height: '14px', width: '80px' } }))
   const rows = (n, w0 = 35) => Array.from({ length: n }, (_, i) => h('div', { class: 'skeleton-row', style: { animationDelay: `${i * 40}ms` } }, h('span', { class: 'dot' }), h('span', { class: 'bar', style: { width: `${w0 + ((i * 37) % 45)}%` } })))
+  main.classList.remove('stale')
+  clearTimeout(staleTimer)
+  main.scrollTop = 0
   clear(main).append(h('div', { class: 'view skeleton-list repo-loading' }, h('div', { class: 'skeleton-bar-row' }, h('span', { class: 'bar wide' }), h('span', { class: 'bar short' })), rows(16)))
   const side = document.getElementById('side')
   if (side) clear(side).append(h('div', { class: 'skeleton-list side-skel' }, rows(6, 40)))
@@ -5247,24 +5238,25 @@ async function viewChanges() {
     }
   })
   ta.value = state.commitDraft
+  const fillLastMessage = async () => {
+    const last = await call('lastMessage', {}, repo).catch(() => '')
+    if (state.repo !== repo || !state.amend || state.commitDraft.trim()) return
+    const text = (last || '').trim()
+    if (!text) return
+    state.commitDraft = text
+    const curTa = ta.isConnected ? ta : document.querySelector('#main .commit-box textarea')
+    if (curTa) {
+      curTa.value = text
+      curTa.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  }
   const amend = h('input', {
     type: 'checkbox',
     checked: state.amend,
-    onChange: async (e) => {
-      const repo = state.repo
-      const checked = e.target.checked
-      if (checked && !state.commitDraft.trim()) {
-        const last = await call('lastMessage', {}, repo).catch(() => '')
-        if (state.repo !== repo || !e.target.checked) return
-        state.amend = true
-        if (!state.commitDraft.trim()) {
-          state.commitDraft = (last || '').trim()
-          ta.value = state.commitDraft
-        }
-      } else {
-        state.amend = checked
-      }
+    onChange: (e) => {
+      state.amend = e.target.checked
       updateCommitBtn()
+      if (state.amend && !state.commitDraft.trim()) fillLastMessage()
     }
   })
   let pushMode = null // 'push' | 'publish' when there is nothing to commit but something to send
@@ -5310,16 +5302,9 @@ async function viewChanges() {
           label: t('Amend'),
           run: () => {
             if (state.repo !== repo) return
-            call('lastMessage', {}, repo).then(
-              (m) => {
-                if (state.repo !== repo) return
-                state.amend = true
-                state.commitDraft = m || ''
-                setTab('changes')
-                renderView({ force: true })
-              },
-              () => state.repo === repo && setTab('changes')
-            )
+            state.amend = true
+            setTab('changes')
+            if (!state.commitDraft.trim()) fillLastMessage()
           }
         })
       if (extra.push && out !== undefined) out?.pushError ? toast(t('Committed, but the push failed: {error}', { error: out.pushError }), 'error') : toast(t('Committed and pushed'))
@@ -12705,7 +12690,7 @@ if (hasOrca) request('ui.language', {}, 10000).then((r) => r?.lang && applyLang(
   }
   const start = state.pinned || (IN_TAB ? docRepo : store.get('lastRepo', null))
   if (start) {
-    setRepo(start, { paint: false })
+    setRepo(start)
     if (pending?.tab && TABS.some(([id]) => id === pending.tab)) state.tab = pending.tab
     if (pending?.overview) state.tab = 'repos'
     // kept as this repository's tab, so restoring it later does not go back to the one before

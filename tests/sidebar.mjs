@@ -21,6 +21,8 @@ process.env.GIT_CONFIG_NOSYSTEM = '1'
 process.env.GIT_CONTROL_ORCA_BIN = fileURLToPath(new URL('./fake-orca.mjs', import.meta.url)) // never the person's real Orca (paired servers)
 // Hide gh/glab: the test must never reach the person's real GitHub/GitLab accounts.
 process.env.PATH = process.env.PATH.split(path.delimiter).filter((d) => !['gh.exe', 'glab.exe', 'gh', 'glab'].some((b) => { try { return statSync(path.join(d, b)).isFile() } catch { return false } })).join(path.delimiter)
+delete process.env.GIT_CONTROL_GH_BIN
+delete process.env.GIT_CONTROL_GLAB_BIN
 process.env.GITX_NO_BROWSER = '1'
 process.env.GITX_CACHE = 'off'
 delete process.env.GITX_CACHE_DIR
@@ -96,7 +98,18 @@ try {
     repoPath: null,
     repoHost: null
   }
-  await page.exposeFunction('__orcaRequest', async (name, input) => {
+  const realMoreMerged = handlers['reviews.moreMerged']
+  const fakeMoreMerged = { items: [], moreMerged: false }
+  const fakePipelines = {
+    kind: 'gitlab',
+    host: 'gitlab.example.test',
+    branch: null,
+    web: 'https://gitlab.example.test/a/b/-/pipelines',
+    items: [],
+    cache: { at: Date.now(), interval: null, failed: false, fromCache: true },
+    holds: []
+  }
+  const dispatchRequest = async (name, input) => {
     try {
       if (name === '__ping') return { out: true }
       if (name === 'reviews.list') {
@@ -106,9 +119,18 @@ try {
         }
         return (slowReviews && (await new Promise((res) => setTimeout(res, slowReviews))), { out: fakeReviews })
       }
-      if (name === 'git' && input?.op === 'pipelines' && pipelinesOverride) {
-        const out = typeof pipelinesOverride === 'function' ? await pipelinesOverride(input) : pipelinesOverride
-        return { out }
+      if (name === 'reviews.moreMerged' && handlers['reviews.moreMerged'] === realMoreMerged) {
+        return { out: fakeMoreMerged }
+      }
+      if (name === 'git' && input?.op === 'pipelines') {
+        if (pipelinesOverride) {
+          const out = typeof pipelinesOverride === 'function' ? await pipelinesOverride(input) : pipelinesOverride
+          return { out }
+        }
+        return { out: fakePipelines }
+      }
+      if (name === 'git' && input?.op === 'ciStatus') {
+        return { out: { state: null } }
       }
       if (name === 'git' && input?.op === 'configList' && holdConfigList) {
         await holdConfigList()
@@ -124,7 +146,8 @@ try {
     } catch (e) {
       return { error: e.message }
     }
-  })
+  }
+  await page.exposeFunction('__orcaRequest', dispatchRequest)
   await page.evaluateOnNewDocument(() => {
     document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
     const nativeSI = window.setInterval.bind(window)
@@ -5699,7 +5722,7 @@ try {
     }
   })
 
-  await step('Y1 repo switch: paints snapshot at once while worker answers are held, isolates A from B, restores tab/scroll/open commit, keeps skeleton without snapshot and worker-cached tabs', async () => {
+  await step('Y1 repo switch: shows loading skeleton until worker answers, isolates A from B, restores tab/scroll/open commit after answer, and refreshes worker-cached tabs', async () => {
     const withDeadline = (p, label, ms = 5000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
     const repoA = path.join(root, 'y1-repo-a')
@@ -5742,6 +5765,15 @@ try {
     let bDelayTimer = null
     const snapKey = (p) => 'gitx.snap.' + p.replace(/\\/g, '/').toLowerCase()
     const viewKey = (p) => 'gitx.view.' + p.replace(/\\/g, '/').toLowerCase()
+    await page.evaluate(() => {
+      window.__y1Paused5s = []
+      for (const it of window.__allIntervals) {
+        if (it.ms === 5000 && !it.cleared) {
+          clearInterval(it.id)
+          window.__y1Paused5s.push(it)
+        }
+      }
+    })
     try {
       handlers['repo.resolve'] = async () => ({
         focused: activeY1,
@@ -5798,24 +5830,68 @@ try {
       gIn(repoB, 'add', 'b26.txt')
       gIn(repoB, 'commit', '-qm', 'Y1-B fresh after snap')
 
-      // Hold B's status, refs and log behind a controlled gate (1.5 s fallback timer to measure pre-fix delay)
+      // Hold B's status and refs behind a controlled gate
       let gateReleased = false
-      const entered = { status: false, refs: false, log: false }
-      let onAllEntered
-      const allEntered = new Promise((r) => (onAllEntered = r))
+      const entered = { status: false, refs: false }
+      let onBothEntered
+      const bothEntered = new Promise((r) => (onBothEntered = r))
       const bGate = new Promise((r) => (releaseB = () => ((gateReleased = true), r())))
       gitGate = async (input) => {
-        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs' || input.op === 'log')) {
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) {
           entered[input.op] = true
-          if (entered.status && entered.refs && entered.log) onAllEntered()
+          if (entered.status && entered.refs) onBothEntered()
           await bGate
         }
       }
 
-      // Switch to B via workspace.changed and measure first paint frame-by-frame
+      // Switch to B via workspace.changed and measure time to skeleton while reads are held
       activeY1 = repoB
-      bDelayTimer = setTimeout(() => releaseB?.(), 1500)
-      const measured = await page.evaluate(() => new Promise((resolve) => {
+      const skelMeasured = await page.evaluate(() => new Promise((resolve) => {
+        const t0 = performance.now()
+        let paintedSnap = null
+        let leakedFrame = null
+        let done = false
+        const inspect = () => {
+          const repoName = document.querySelector('#repoName')?.textContent || ''
+          const branch = document.querySelector('#branchLine .branch-chip .ellipsis')?.textContent || ''
+          const mainText = document.querySelector('#main')?.textContent || ''
+          const changesBadge = document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
+          const stashBadge = document.querySelector('.badge.tb-stash')?.textContent?.trim() || null
+          const hasSkel = Boolean(document.querySelector('#main .repo-loading'))
+          const loadingBody = document.body.classList.contains('is-loading-repo')
+          const hasB = repoName === 'y1-repo-b' || branch === 'branch-b-y1' || mainText.includes('Y1-B commit')
+          const hasA = repoName === 'y1-repo-a' || branch === 'branch-a-y1' || mainText.includes('Y1-A commit') || stashBadge !== null || changesBadge === '2'
+          if (hasB) paintedSnap ||= { repoName, branch, hasSkel, changesBadge }
+          if (hasSkel && (hasA || hasB || changesBadge !== null || stashBadge !== null)) {
+            leakedFrame ||= { repoName, branch, hasA, hasB, changesBadge, stashBadge }
+          }
+          if (hasSkel && loadingBody) {
+            done = true
+            resolve({ toSkeletonMs: Math.round(performance.now() - t0), paintedSnap, leakedFrame, repoName, branch, hasA, hasB, changesBadge, stashBadge })
+            return
+          }
+          if (hasB || performance.now() - t0 >= 2000) {
+            done = true
+            resolve({ timedOut: !hasSkel, toSkeletonMs: Math.round(performance.now() - t0), paintedSnap, leakedFrame, repoName, branch, hasA, hasB, changesBadge, stashBadge })
+            return
+          }
+          requestAnimationFrame(inspect)
+        }
+        window.__emitOrca('workspace.changed')
+        requestAnimationFrame(inspect)
+      }))
+      if (skelMeasured.paintedSnap) throw new Error('Y1 painted B snapshot on switch instead of skeleton: ' + JSON.stringify(skelMeasured.paintedSnap))
+      if (skelMeasured.timedOut) throw new Error('Y1 did not show loading skeleton on switch: ' + JSON.stringify(skelMeasured))
+      if (gateReleased) throw new Error('Y1 gate released before skeleton appeared')
+      if (skelMeasured.leakedFrame || skelMeasured.hasA || skelMeasured.hasB || skelMeasured.changesBadge !== null || skelMeasured.stashBadge !== null) {
+        throw new Error('Y1 skeleton leaked A or B data while held: ' + JSON.stringify(skelMeasured))
+      }
+
+      // While B's answers are still held, status and refs entered the worker
+      await withDeadline(bothEntered, 'Y1 background refresh started status and refs for B', 3000)
+
+      // Release B's gate and measure time from release to B's first fresh paint
+      const freshPromise = page.evaluate(() => new Promise((resolve) => {
         const t0 = performance.now()
         let leakedFrame = null
         let done = false
@@ -5826,18 +5902,19 @@ try {
           const mainText = main?.textContent || ''
           const changesBadge = document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
           const stashBadge = document.querySelector('.badge.tb-stash')?.textContent?.trim() || null
-          const hasBHeader = repoName === 'y1-repo-b'
-          const hasBBranch = branch === 'branch-b-y1'
-          const hasBCommit = mainText.includes('Y1-B commit 25')
+          const hasSkel = Boolean(document.querySelector('#main .repo-loading'))
           const hasABranch = branch === 'branch-a-y1'
           const hasACommit = mainText.includes('Y1-A commit')
-          if ((hasBHeader || hasBBranch || hasBCommit) && (hasABranch || hasACommit || stashBadge !== null || changesBadge === '2')) {
+          const hasBHeader = repoName === 'y1-repo-b'
+          const hasBBranch = branch === 'branch-b-y1'
+          const hasBFresh = mainText.includes('Y1-B fresh after snap')
+          if ((hasBHeader || hasBBranch || hasBFresh) && (hasABranch || hasACommit || stashBadge !== null || changesBadge === '2')) {
             leakedFrame ||= { repoName, branch, hasABranch, hasACommit, changesBadge, stashBadge }
           }
-          if (hasBBranch && hasBCommit) {
+          if (hasBHeader && hasBBranch && hasBFresh && !hasSkel) {
             done = true
             resolve({
-              firstPaintMs: Math.round(performance.now() - t0),
+              freshPaintMs: Math.round(performance.now() - t0),
               leakedFrame,
               repoName,
               branch,
@@ -5853,41 +5930,30 @@ try {
             return
           }
           if (!done && performance.now() - t0 < 5000) requestAnimationFrame(inspect)
-          else if (!done) resolve({ timedOut: true, firstPaintMs: Math.round(performance.now() - t0), leakedFrame })
+          else if (!done) resolve({ timedOut: true, freshPaintMs: Math.round(performance.now() - t0), leakedFrame })
         }
-        window.__emitOrca('workspace.changed')
         requestAnimationFrame(inspect)
       }))
-      clearTimeout(bDelayTimer)
-      bDelayTimer = null
-      console.log(`      Y1 measured first paint: ${measured.firstPaintMs} ms (gateReleased=${gateReleased})`)
-      if (measured.timedOut) throw new Error('Y1 timed out waiting for B to paint')
-      if (gateReleased) throw new Error(`Y1 B did not paint from snapshot before worker gate released (firstPaintMs=${measured.firstPaintMs})`)
-      if (measured.leakedFrame) throw new Error('Y1 A leaked under B in a frame: ' + JSON.stringify(measured.leakedFrame))
-      if (measured.hasABranch || measured.hasACommit || measured.stashBadge !== null || measured.changesBadge !== '1') {
-        throw new Error('Y1 bad isolation on first paint frame: ' + JSON.stringify(measured))
-      }
-      if (!measured.activeTab.includes('History') || measured.scrollTop < 100 || !measured.openSelected || !measured.hasInline) {
-        throw new Error('Y1 remembered tab/scroll/open commit not restored: ' + JSON.stringify(measured))
-      }
-
-      // While B's answers are still held, background refresh started for status, refs and log
-      await withDeadline(allEntered, 'Y1 background refresh started status/refs/log for B', 3000)
-
-      // Action started on the snapshot before fresh answers arrive: quickSwitch waits for B's real refs
-      await page.evaluate(() => document.querySelector('#branchLine .branch-chip')?.click())
-      await twoFrames()
-      if (await page.$('.menu')) throw new Error('Y1 quickSwitch opened from stale snapshot instead of waiting for real refs')
-
-      // Release B's gate: quickSwitch opens with B's real branch (fresh-branch-b) and fresh commit appears
       releaseB()
       releaseB = null
       gitGate = null
+      const freshMeasured = await freshPromise
+      console.log(`      Y1 measured: toSkeleton=${skelMeasured.toSkeletonMs} ms, releaseToFreshPaint=${freshMeasured.freshPaintMs} ms`)
+      if (freshMeasured.timedOut) throw new Error('Y1 timed out waiting for B fresh paint')
+      if (freshMeasured.leakedFrame) throw new Error('Y1 A leaked under B in a frame: ' + JSON.stringify(freshMeasured.leakedFrame))
+      if (freshMeasured.hasABranch || freshMeasured.hasACommit || freshMeasured.stashBadge !== null || freshMeasured.changesBadge !== '1') {
+        throw new Error('Y1 bad isolation on fresh paint: ' + JSON.stringify(freshMeasured))
+      }
+      if (!freshMeasured.activeTab.includes('History') || freshMeasured.scrollTop < 100 || !freshMeasured.openSelected || !freshMeasured.hasInline) {
+        throw new Error('Y1 remembered tab/scroll/open commit not restored after answer: ' + JSON.stringify(freshMeasured))
+      }
+
+      // quickSwitch after fresh load shows B's real fresh branch
+      await page.evaluate(() => document.querySelector('#branchLine .branch-chip')?.click())
       await until(() => page.$eval('.menu', (m) => m.textContent.includes('fresh-branch-b')).catch(() => false), 'Y1 quickSwitch showed B real fresh branch', 4000)
       await page.keyboard.press('Escape')
-      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1-B fresh after snap')).catch(() => false), 'Y1 fresh commit updated after gate release', 5000)
 
-      // Write action started on B's snapshot before fresh status arrives acts on B's real repo (not A)
+      // Switch to B's Changes tab: skeleton while status held, then B's own file stages in B (not A)
       await clickTab('Changes')
       await until(() => page.$eval('#main', (e) => e.textContent.includes('b1.txt')).catch(() => false), 'Y1 B Changes shown')
       activeY1 = repoA
@@ -5904,17 +5970,22 @@ try {
       }
       activeY1 = repoB
       await page.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => page.$eval('#main', (e) => e.textContent.includes('b1.txt') && !e.textContent.includes('a1.txt')).catch(() => false), 'Y1 B Changes painted from snapshot')
-      await withDeadline(b2StatusEntered, 'Y1 B status held during stage action', 3000)
+      await withDeadline(b2StatusEntered, 'Y1 B status held before Changes load', 3000)
+      await until(() => page.$('#main .repo-loading').then(Boolean), 'Y1 skeleton shown before B Changes answers', 3000)
+      const heldChangesText = await page.$eval('#main', (e) => e.textContent || '')
+      if (heldChangesText.includes('a1.txt') || heldChangesText.includes('b1.txt')) {
+        throw new Error('Y1 Changes leaked A or B snapshot while held: ' + heldChangesText.slice(0, 120))
+      }
+      releaseB2()
+      releaseB2 = null
+      gitGate = null
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('b1.txt') && !e.textContent.includes('a1.txt')).catch(() => false), 'Y1 B Changes loaded after release', 4000)
       await page.evaluate(() => {
         const row = [...document.querySelectorAll('#main .item')].find((r) => r.textContent.includes('b1.txt'))
         row?.querySelector('button[title="Stage"], button[aria-label="Stage"]')?.click()
       })
-      await until(() => gIn(repoB, 'diff', '--cached', '--name-only').includes('b1.txt'), 'Y1 stage acted on B real repo while status held', 4000)
+      await until(() => gIn(repoB, 'diff', '--cached', '--name-only').includes('b1.txt'), 'Y1 stage acted on B real repo', 4000)
       if (gIn(repoA, 'diff', '--cached', '--name-only')) throw new Error('Y1 stage touched repo A')
-      releaseB2()
-      releaseB2 = null
-      gitGate = null
       await until(() => page.evaluate(() => !document.querySelector('.loading')), 'Y1 stage finished', 4000)
 
       // Repository without a snapshot still shows the loading skeleton
@@ -5937,7 +6008,7 @@ try {
       await until(() => page.$eval('#repoName', (e) => e.textContent === 'y1-repo-c').catch(() => false), 'Y1 C loaded after gate release', 4000)
       if (await page.$('.repo-loading')) throw new Error('Y1 skeleton remained after C loaded')
 
-      // Pipelines and MR / PR tabs draw from worker's cached answer on switch, not from snapshot, and never keep A's rows
+      // Pipelines and MR / PR tabs show skeleton while git is held, then draw from worker's cached answer with nothing of A
       let pipeCallsY1 = 0
       let pipeTitleY1 = 'Y1 worker pipe v1'
       pipelinesOverride = () => (pipeCallsY1++, pipeAnswer([pipeItem(9981, { title: pipeTitleY1 })], { cache: { at: Date.now() - 1000, interval: 15000, failed: false, fromCache: true, stored: true } }))
@@ -5953,17 +6024,24 @@ try {
 
       pipeTitleY1 = 'Y1 worker pipe v2'
       const beforePipeCalls = pipeCallsY1
+      let onB3Status
+      const b3StatusEntered = new Promise((r) => (onB3Status = r))
       const b3Gate = new Promise((r) => (releaseB3 = r))
       gitGate = async (input) => {
-        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) await b3Gate
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) {
+          if (input.op === 'status') onB3Status()
+          await b3Gate
+        }
       }
       activeY1 = repoB
       await page.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker pipe v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B pipelines drawn from worker while git held', 3000)
-      if (pipeCallsY1 <= beforePipeCalls) throw new Error('Y1 Pipelines did not ask worker on switch')
+      await withDeadline(b3StatusEntered, 'Y1 B3 status entered', 3000)
+      await until(() => page.$('#main .repo-loading').then(Boolean), 'Y1 B pipelines skeleton while git held', 3000)
       releaseB3()
       releaseB3 = null
       gitGate = null
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker pipe v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B pipelines drawn from worker after git answered', 3000)
+      if (pipeCallsY1 <= beforePipeCalls) throw new Error('Y1 Pipelines did not ask worker on switch')
 
       let rvCallsY1 = 0
       let rvTitleY1 = 'Y1 worker MR v1'
@@ -5976,17 +6054,24 @@ try {
 
       rvTitleY1 = 'Y1 worker MR v2'
       const beforeRvCalls = rvCallsY1
+      let onB4Status
+      const b4StatusEntered = new Promise((r) => (onB4Status = r))
       const b4Gate = new Promise((r) => (releaseB4 = r))
       gitGate = async (input) => {
-        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) await b4Gate
+        if (input?.repo === repoB && (input.op === 'status' || input.op === 'refs')) {
+          if (input.op === 'status') onB4Status()
+          await b4Gate
+        }
       }
       activeY1 = repoB
       await page.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker MR v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B reviews drawn from worker while git held', 3000)
-      if (rvCallsY1 <= beforeRvCalls) throw new Error('Y1 MR / PR did not ask worker on switch')
+      await withDeadline(b4StatusEntered, 'Y1 B4 status entered', 3000)
+      await until(() => page.$('#main .repo-loading').then(Boolean), 'Y1 B reviews skeleton while git held', 3000)
       releaseB4()
       releaseB4 = null
       gitGate = null
+      await until(() => page.$eval('#main', (e) => e.textContent.includes('Y1 worker MR v2') && !e.textContent.includes('Y1-A commit')).catch(() => false), 'Y1 B reviews drawn from worker after git answered', 3000)
+      if (rvCallsY1 <= beforeRvCalls) throw new Error('Y1 MR / PR did not ask worker on switch')
     } finally {
       clearTimeout(bDelayTimer)
       releaseB?.()
@@ -6001,6 +6086,8 @@ try {
       handlers['repo.resolve'] = realResolve
       focusedRepo = repo
       await page.evaluate((keys) => {
+        for (const it of window.__y1Paused5s || []) window.setInterval(it.fn, it.ms)
+        delete window.__y1Paused5s
         for (const k of keys) localStorage.removeItem(k)
       }, [snapKey(repoA), snapKey(repoB), snapKey(repoC), viewKey(repoA), viewKey(repoB), viewKey(repoC)]).catch(() => {})
       await page.evaluate(() => window.__emitOrca('workspace.changed')).catch(() => {})
@@ -6053,16 +6140,25 @@ try {
         const domMutated = page.evaluate(
           (want, ms) =>
             new Promise((resolve, reject) => {
+              const tStart = performance.now()
+              let skelMs = null
               const el = document.querySelector('#repoName')
-              if (!el) return reject(new Error('missing #repoName'))
-              if (el.textContent === want) return resolve(true)
-              const timer = setTimeout(() => (obs.disconnect(), reject(new Error('timeout'))), ms)
+              const main = document.querySelector('#main')
+              if (!el || !main) return reject(new Error('missing #repoName or #main'))
+              if (el.textContent === want) return resolve({ skelMs: 0 })
+              const finish = () => {
+                clearTimeout(timer)
+                obs.disconnect()
+                mainObs.disconnect()
+                resolve({ skelMs })
+              }
+              const timer = setTimeout(() => (obs.disconnect(), mainObs.disconnect(), reject(new Error('timeout'))), ms)
+              const mainObs = new MutationObserver(() => {
+                if (skelMs === null && main.querySelector('.repo-loading')) skelMs = Math.round(performance.now() - tStart)
+              })
+              mainObs.observe(main, { childList: true })
               const obs = new MutationObserver(() => {
-                if (el.textContent === want) {
-                  clearTimeout(timer)
-                  obs.disconnect()
-                  resolve(true)
-                }
+                if (el.textContent === want) finish()
               })
               obs.observe(el, { childList: true, characterData: true, subtree: true })
             }),
@@ -6071,12 +6167,12 @@ try {
         )
         try {
           await trigger()
-          await withDeadline(Promise.all([resolveArrived, domMutated]), `Y2 follow ${expectedName}`, deadlineMs)
-          return { ok: true, ms: Date.now() - t0 }
+          const [, dom] = await withDeadline(Promise.all([resolveArrived, domMutated]), `Y2 follow ${expectedName}`, deadlineMs)
+          return { ok: true, skelMs: dom.skelMs, ms: Date.now() - t0 }
         } catch {
           domMutated.catch(() => {})
           onY2Resolve = null
-          return { ok: false, ms: Date.now() - t0 }
+          return { ok: false, skelMs: null, ms: Date.now() - t0 }
         }
       }
 
@@ -6625,7 +6721,7 @@ try {
     }
   })
 
-  await step('N3 Follow focused workspace: paints target snapshot immediately with nothing of A left, and paints clean skeleton without snapshot', async () => {
+  await step('N3 Follow focused workspace: paints clean loading skeleton with nothing of A left, then target repo after worker answers', async () => {
     const withDeadline = (p, label, ms = 5000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
     const n3RepoA = path.join(root, 'n3-repo-a')
@@ -6696,12 +6792,12 @@ try {
       await pinMenuRepo('branch-a-n3')
       await until(() => page.evaluate(() => Boolean(JSON.parse(localStorage.getItem('gitx.pinnedRepo') || 'null'))), 'N3 pinned A')
 
-      // Focus B while B's status/refs/log are held, then choose "Follow focused workspace"
+      // Focus B (which has a snapshot) while B's status/refs are held, then choose "Follow focused workspace"
       let onStatusB
       const statusBEntered = new Promise((r) => (onStatusB = r))
       const gateB = new Promise((r) => (releaseB = r))
       gitGate = async (input) => {
-        if (input?.repo === n3RepoB && (input.op === 'status' || input.op === 'refs' || input.op === 'log')) {
+        if (input?.repo === n3RepoB && (input.op === 'status' || input.op === 'refs')) {
           if (input.op === 'status') onStatusB()
           await gateB
         }
@@ -6710,19 +6806,38 @@ try {
       await pinMenuRepo('Follow focused workspace')
       await withDeadline(statusBEntered, 'N3 B status entered', 3000)
       await twoFrames()
-      const snapView = await page.evaluate(() => ({
+      const skelViewB = await page.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#main .repo-loading')),
         repoName: document.querySelector('#repoName')?.textContent || '',
-        branch: document.querySelector('#branchLine .branch-chip .ellipsis')?.textContent || '',
+        branch: document.querySelector('#branchLine')?.textContent || '',
         mainText: document.querySelector('#main')?.textContent || '',
         changesBadge: document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
       }))
-      if (snapView.repoName !== 'n3-repo-b' || snapView.branch !== 'branch-b-n3' || !snapView.mainText.includes('N3-B commit 1') || snapView.mainText.includes('N3-A commit') || snapView.changesBadge !== null) {
-        throw new Error('N3 Follow focused did not paint B snapshot cleanly while held: ' + JSON.stringify(snapView))
+      if (
+        !skelViewB.hasSkel ||
+        skelViewB.repoName.includes('n3-repo-a') ||
+        skelViewB.repoName.includes('n3-repo-b') ||
+        skelViewB.branch.includes('branch-a-n3') ||
+        skelViewB.branch.includes('branch-b-n3') ||
+        skelViewB.mainText.includes('N3-A commit') ||
+        skelViewB.mainText.includes('N3-B commit') ||
+        skelViewB.changesBadge !== null
+      ) {
+        throw new Error('N3 Follow focused did not show clean loading skeleton while held: ' + JSON.stringify(skelViewB))
       }
       releaseB()
       releaseB = null
       gitGate = null
-      await syncBridge('N3 after B release')
+      await until(() => page.$eval('#repoName', (e) => e.textContent === 'n3-repo-b').catch(() => false), 'N3 B loaded after release', 4000)
+      const freshB = await page.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#main .repo-loading')),
+        branch: document.querySelector('#branchLine .branch-chip .ellipsis')?.textContent || '',
+        mainText: document.querySelector('#main')?.textContent || '',
+        changesBadge: document.querySelector('.badge.tb-changes')?.textContent?.trim() || null
+      }))
+      if (freshB.hasSkel || freshB.branch !== 'branch-b-n3' || !freshB.mainText.includes('N3-B commit 1') || freshB.mainText.includes('N3-A commit') || freshB.changesBadge !== null) {
+        throw new Error('N3 B did not load cleanly after release: ' + JSON.stringify(freshB))
+      }
 
       // Pin A again, focus C (no snapshot) with status held, choose "Follow focused workspace": clean skeleton, nothing of A
       await pinMenuRepo('branch-a-n3')
@@ -7482,7 +7597,7 @@ try {
     }
   })
 
-  await step('S4a amend draft: switching away while lastMessage is held does not store amend flag over an empty message', async () => {
+  await step('S4a amend draft: state.amend follows box at once, empty draft drops amend on leave, and late lastMessage updates live textarea only when still amending', async () => {
     const withDeadline = (p, label, ms = 5000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
     const s4aA = path.join(root, 's4a-repo-a')
@@ -7568,7 +7683,6 @@ try {
       }))
       if (box1.checked && !box1.text) failures.push('(checkbox) amend flag stored over empty draft on A')
 
-      // Reset checkbox state on A if the red case ticked it, so we test toast Amend independently
       if (box1.checked) {
         await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
         await twoFrames()
@@ -7619,6 +7733,137 @@ try {
         text: document.querySelector('#main .commit-box textarea')?.value || ''
       }))
       if (box2.checked && !box2.text) failures.push('(toast) amend flag stored over empty draft on A')
+
+      if (box2.checked) {
+        await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+        await twoFrames()
+      }
+
+      // (3) Tick Amend with lastMessage held, type a message, commit: request must carry amend: true
+      writeFileSync(path.join(s4aA, 'a.txt'), 'A3\n')
+      gIn(s4aA, 'add', 'a.txt')
+      await page.keyboard.press('F5')
+      await until(() => page.evaluate(() => document.querySelector('#main')?.textContent.includes('a.txt')), 'S4a staged A3 shown', 3000)
+
+      let holdLm3 = true
+      let onLm3Entered
+      const lmEntered3 = new Promise((r) => (onLm3Entered = r))
+      const lmGate3 = new Promise((r) => (releaseLm = r))
+      const commitReqs3 = []
+      gitGate = async (input) => {
+        if (holdLm3 && input?.op === 'lastMessage' && input?.repo === s4aA) {
+          holdLm3 = false
+          onLm3Entered()
+          await lmGate3
+        } else if (input?.op === 'commit' && input?.repo === s4aA) {
+          commitReqs3.push({ message: input.args?.message, amend: input.args?.amend })
+        }
+      }
+      await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+      await withDeadline(lmEntered3, 'S4a held lastMessage before typing', 3000)
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        ta.value = 'S4a typed while held'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector('#main .commit-box .btn.primary')?.click()
+      })
+      await until(() => commitReqs3.length > 0, 'S4a commit request sent while lastMessage held', 4000)
+      releaseLm()
+      releaseLm = null
+      gitGate = null
+      await syncBridge('S4a after held-lastMessage commit')
+      if (commitReqs3[0].amend !== true || commitReqs3[0].message !== 'S4a typed while held') {
+        failures.push('(held-commit) commit request did not carry amend: true: ' + JSON.stringify(commitReqs3[0]))
+      }
+
+      // Reset cleanly (F5 exposes any leaked state.amend/commitDraft from the buggy case above)
+      await page.keyboard.press('F5')
+      await syncBridge('S4a reset before redraw checks')
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        if (ta) (ta.value = ''), ta.dispatchEvent(new Event('input', { bubbles: true }))
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (cb?.checked) cb.click()
+      })
+      await twoFrames()
+
+      // (4a) Redraw while lastMessage is held, untick the redrawn box: state.amend stays false and draft stays empty
+      let holdLm4 = true
+      let onLm4Entered
+      const lmEntered4 = new Promise((r) => (onLm4Entered = r))
+      const lmGate4 = new Promise((r) => (releaseLm = r))
+      gitGate = async (input) => {
+        if (holdLm4 && input?.op === 'lastMessage' && input?.repo === s4aA) {
+          holdLm4 = false
+          onLm4Entered()
+          await lmGate4
+        }
+      }
+      await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+      await withDeadline(lmEntered4, 'S4a redraw-untick lastMessage entered', 3000)
+      await clickTab('History')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('History')), 'S4a left to History (4a)')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box input[type="checkbox"]').then(Boolean), 'S4a redrawn Changes (4a)')
+      await page.evaluate(() => {
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (cb?.checked) cb.click()
+      })
+      releaseLm()
+      releaseLm = null
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S4a after redraw-untick lastMessage released')
+      await clickTab('History')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('History')), 'S4a left to History (4a verify)')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box input[type="checkbox"]').then(Boolean), 'S4a redrawn Changes (4a verify)')
+      const box4a = await page.evaluate(() => ({
+        checked: Boolean(document.querySelector('#main .commit-box input[type="checkbox"]')?.checked),
+        text: document.querySelector('#main .commit-box textarea')?.value || ''
+      }))
+      if (box4a.checked || box4a.text) {
+        failures.push('(redraw-untick) stale lastMessage re-ticked amend or filled draft: ' + JSON.stringify(box4a))
+      }
+      await page.evaluate(() => {
+        const ta = document.querySelector('#main .commit-box textarea')
+        if (ta) (ta.value = ''), ta.dispatchEvent(new Event('input', { bubbles: true }))
+        const cb = document.querySelector('#main .commit-box input[type="checkbox"]')
+        if (cb?.checked) cb.click()
+      })
+      await twoFrames()
+
+      // (4b) Redraw while lastMessage is held, staying ticked: fills the live textarea in the page, not the detached one
+      let holdLm5 = true
+      let onLm5Entered
+      const lmEntered5 = new Promise((r) => (onLm5Entered = r))
+      const lmGate5 = new Promise((r) => (releaseLm = r))
+      gitGate = async (input) => {
+        if (holdLm5 && input?.op === 'lastMessage' && input?.repo === s4aA) {
+          holdLm5 = false
+          onLm5Entered()
+          await lmGate5
+        }
+      }
+      await page.evaluate(() => document.querySelector('#main .commit-box input[type="checkbox"]')?.click())
+      await withDeadline(lmEntered5, 'S4a redraw-live-ta lastMessage entered', 3000)
+      await clickTab('History')
+      await until(() => page.$eval('.tab.active', (t) => t.textContent.includes('History')), 'S4a left to History (4b)')
+      await clickTab('Changes')
+      await until(() => page.$('#main .commit-box textarea').then(Boolean), 'S4a redrawn Changes (4b)')
+      releaseLm()
+      releaseLm = null
+      gitGate = null
+      await twoFrames()
+      await syncBridge('S4a after redraw-live-ta lastMessage released')
+      const box4b = await page.evaluate(() => ({
+        checked: Boolean(document.querySelector('#main .commit-box input[type="checkbox"]')?.checked),
+        text: document.querySelector('#main .commit-box textarea')?.value || '',
+        btnDisabled: Boolean(document.querySelector('#main .commit-box .btn.primary')?.disabled)
+      }))
+      if (!box4b.checked || box4b.text !== 'S4a typed while held' || box4b.btnDisabled) {
+        failures.push('(redraw-live-ta) lastMessage did not fill live textarea and enable button: ' + JSON.stringify(box4b))
+      }
 
       if (failures.length) throw new Error(failures.join(' | '))
     } finally {
@@ -7749,7 +7994,7 @@ try {
     }
   })
 
-  await step('O1 history restore beyond snapshot: scroll around row 200 and docked commit reopen after fresh first page lands, while reachable target restores on snapshot', async () => {
+  await step('O1 history restore on switch: shows loading skeleton until worker answers, then restores scroll and docked commit at row 200 and row 5', async () => {
     const withDeadline = (p, label, ms = 5000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
     const o1RepoA = path.join(root, 'o1-repo-a')
@@ -7778,6 +8023,7 @@ try {
     gIn(o1RepoB, 'commit', '-qm', 'O1 B init')
 
     let activeO1 = o1RepoA
+    let releaseStatusA = null
     let releaseLogA = null
     let tabPage = null
     const graphHtml = readFileSync(path.join(PLUGIN, 'panel/graph.html'), 'utf8')
@@ -7795,15 +8041,7 @@ try {
       tabPage = await browser.newPage()
       await tabPage.setViewport({ width: 1280, height: 820 })
       tabPage.on('pageerror', (e) => errors.push('O1 tabPage: ' + String(e)))
-      await tabPage.exposeFunction('__orcaRequest', async (name, input) => {
-        try {
-          if (name === '__ping') return { out: true }
-          if (name === 'git' && gitGate) await gitGate(input)
-          return { out: await handlers[name](input) }
-        } catch (e) {
-          return { error: e.message }
-        }
-      })
+      await tabPage.exposeFunction('__orcaRequest', dispatchRequest)
       await tabPage.evaluateOnNewDocument(() => {
         document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
         const nativeSI = window.setInterval.bind(window)
@@ -7858,17 +8096,25 @@ try {
         4000
       )
 
-      // Switch to B, then back to A with log held so snapshot (150 rows) renders first
+      // Switch to B, then back to A with status and log held: skeleton first (no snapshot), then restore after fresh log lands
       activeO1 = o1RepoB
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
       await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-b').catch(() => false), 'O1 switched to B', 4000)
 
+      let holdStatusA = true
+      let onStatusAEntered
+      const statusAEntered = new Promise((r) => (onStatusAEntered = r))
+      const statusAGate = new Promise((r) => (releaseStatusA = r))
       let holdLogA = true
       let onLogAEntered
       const logAEntered = new Promise((r) => (onLogAEntered = r))
       const logAGate = new Promise((r) => (releaseLogA = r))
       gitGate = async (input) => {
-        if (holdLogA && input?.op === 'log' && input?.repo === o1RepoA) {
+        if (holdStatusA && input?.op === 'status' && input?.repo === o1RepoA) {
+          holdStatusA = false
+          onStatusAEntered()
+          await statusAGate
+        } else if (holdLogA && input?.op === 'log' && input?.repo === o1RepoA) {
           holdLogA = false
           onLogAEntered()
           await logAGate
@@ -7876,8 +8122,21 @@ try {
       }
       activeO1 = o1RepoA
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-a').catch(() => false), 'O1 back on A snapshot', 4000)
+      await withDeadline(statusAEntered, 'O1 A status entered', 4000)
+      await tabPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const heldBeyond = await tabPage.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#main .repo-loading')),
+        rows: document.querySelectorAll('#main .commit-row').length,
+        repoName: document.querySelector('#repoName')?.textContent || ''
+      }))
+      if (!heldBeyond.hasSkel || heldBeyond.rows > 0 || heldBeyond.repoName === 'o1-repo-a' || heldBeyond.repoName === 'o1-repo-b') {
+        failures.push(`(beyond) switch did not show clean skeleton while status held: ${JSON.stringify(heldBeyond)}`)
+      }
+      releaseStatusA()
+      releaseStatusA = null
       await withDeadline(logAEntered, 'O1 fresh log entered', 4000)
+      const rowsDuringLog = await tabPage.evaluate(() => document.querySelectorAll('#main .commit-row').length)
+      if (rowsDuringLog > 0) failures.push(`(beyond) snapshot commit rows (${rowsDuringLog}) painted on switch while log held`)
 
       releaseLogA()
       releaseLogA = null
@@ -7898,7 +8157,7 @@ try {
         failures.push(`(beyond) docked commit at row 200 did not reopen: selected=${afterBeyond.selected} dock="${afterBeyond.dockText.slice(0, 60)}"`)
       }
 
-      // Reachable-in-snapshot case: row 5 restores immediately while fresh log is still held
+      // Row 5 case: no snapshot dock painted while log is held, restores after fresh log lands
       const nearScroll = await tabPage.evaluate((h) => {
         const main = document.querySelector('#main')
         main.scrollTop = 120
@@ -7918,7 +8177,7 @@ try {
       )
       activeO1 = o1RepoB
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-b').catch(() => false), 'O1 switched to B for reachable check', 4000)
+      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-b').catch(() => false), 'O1 switched to B for row 5 check', 4000)
 
       let holdLogA2 = true
       let onLogA2Entered
@@ -7933,19 +8192,27 @@ try {
       }
       activeO1 = o1RepoA
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
-      await until(() => tabPage.$eval('#repoName', (e) => e.textContent === 'o1-repo-a').catch(() => false), 'O1 back on A snapshot (reachable)', 4000)
       await withDeadline(logA2Entered, 'O1 second fresh log entered', 4000)
-      await until(() => tabPage.$eval('.sheet.dock', (s) => s.textContent.includes('O1 Commit 215')).catch(() => false), 'O1 reachable dock restored on snapshot', 3000)
-      const snapScroll = await tabPage.evaluate(() => Math.round(document.querySelector('#main')?.scrollTop || 0))
-      if (Math.abs(snapScroll - nearScroll) > 30) {
-        failures.push(`(reachable) scroll not restored on snapshot: got ${snapScroll}, expected ~${nearScroll}`)
+      await tabPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const heldNear = await tabPage.evaluate(() => ({
+        rows: document.querySelectorAll('#main .commit-row').length,
+        hasDock: Boolean(document.querySelector('.sheet.dock'))
+      }))
+      if (heldNear.rows > 0 || heldNear.hasDock) {
+        failures.push(`(row 5) snapshot painted on switch while log held: ${JSON.stringify(heldNear)}`)
       }
       releaseLogA()
       releaseLogA = null
       gitGate = null
+      await until(() => tabPage.$eval('.sheet.dock', (s) => s.textContent.includes('O1 Commit 215')).catch(() => false), 'O1 row 5 dock restored after fresh log', 4000)
+      const nearRestoredScroll = await tabPage.evaluate(() => Math.round(document.querySelector('#main')?.scrollTop || 0))
+      if (Math.abs(nearRestoredScroll - nearScroll) > 30) {
+        failures.push(`(row 5) scroll not restored after fresh log: got ${nearRestoredScroll}, expected ~${nearScroll}`)
+      }
 
       if (failures.length) throw new Error(failures.join(' | '))
     } finally {
+      releaseStatusA?.()
       releaseLogA?.()
       gitGate = null
       handlers['repo.resolve'] = realResolve
@@ -8217,7 +8484,7 @@ try {
     }
   })
 
-  await step('O3c graph.html tab switch: switching repositories paints side list of new repo with nothing of old', async () => {
+  await step('O3c graph.html tab switch: switching repositories shows side skeleton with nothing of old, then new side list after answer', async () => {
     const withDeadline = (p, label, ms = 5000) =>
       Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out: ' + label)), ms))])
     const o3cA = path.join(root, 'o3c-repo-a')
@@ -8250,15 +8517,7 @@ try {
       tabPage = await browser.newPage()
       await tabPage.setViewport({ width: 1280, height: 820 })
       tabPage.on('pageerror', (e) => errors.push('O3c tabPage: ' + String(e)))
-      await tabPage.exposeFunction('__orcaRequest', async (name, input) => {
-        try {
-          if (name === '__ping') return { out: true }
-          if (name === 'git' && gitGate) await gitGate(input)
-          return { out: await handlers[name](input) }
-        } catch (e) {
-          return { error: e.message }
-        }
-      })
+      await tabPage.exposeFunction('__orcaRequest', dispatchRequest)
       await tabPage.evaluateOnNewDocument(() => {
         document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.add('dark'))
         const nativeSI = window.setInterval.bind(window)
@@ -8299,7 +8558,7 @@ try {
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
       await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-a') && !s.textContent.includes('side-only-b')).catch(() => false), 'O3c A side shown', 5000)
 
-      // Switch A -> B with B's status/refs held: side list paints B's branches immediately with nothing of A
+      // Switch A -> B (B has a snapshot) with B's status/refs held: side list shows skeleton with nothing of A or B snapshot
       let holdB = true
       let onBEntered
       const bEntered = new Promise((r) => (onBEntered = r))
@@ -8313,13 +8572,20 @@ try {
       activeO3c = o3cB
       await tabPage.evaluate(() => window.__emitOrca('workspace.changed'))
       await withDeadline(bEntered, 'O3c B worker read entered', 4000)
-      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-b')).catch(() => false), 'O3c B side painted from snapshot', 3000)
-      const sideSnapB = await tabPage.$eval('#side', (s) => s.textContent)
-      if (sideSnapB.includes('side-only-a')) failures.push('O3c B snapshot side list kept A branch')
+      await tabPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const sideHeldB = await tabPage.evaluate(() => ({
+        hasSkel: Boolean(document.querySelector('#side .side-skel')),
+        hasOldA: document.querySelector('#side')?.textContent.includes('side-only-a') || false,
+        hasSnapB: document.querySelector('#side')?.textContent.includes('side-only-b') || false
+      }))
+      if (!sideHeldB.hasSkel || sideHeldB.hasOldA || sideHeldB.hasSnapB) {
+        failures.push(`O3c B switch did not show clean side skeleton while held: ${JSON.stringify(sideHeldB)}`)
+      }
       holdB = false
       releaseGate()
       releaseGate = null
       gitGate = null
+      await until(() => tabPage.$eval('#side', (s) => s.textContent.includes('side-only-b') && !s.textContent.includes('side-only-a') && !s.querySelector('.side-skel')).catch(() => false), 'O3c B side loaded after release', 4000)
 
       // Switch B -> uncached C with C's status held: side list shows skeleton with nothing of B
       await tabPage.evaluate((k) => localStorage.removeItem(k), snapKey(o3cC))
