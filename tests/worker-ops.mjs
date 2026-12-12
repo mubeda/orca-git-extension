@@ -95,6 +95,25 @@ try {
   g(repo, 'worktree', 'add', wt, 'wtb')
   const wr2 = await op('worktreeRemove', { path: wt, force: true, deleteBranch: true, forceBranch: true })
   ok(wr2.branchDeleted === 'wtb' && !g(repo, 'branch', '--list', 'wtb'), 'forceBranch deletes', JSON.stringify(wr2))
+  // worktree remove through a symlinked folder (e.g. /tmp -> /private/tmp on macOS)
+  const wtDir = path.join(W, 'wt-dir')
+  const wtLink = path.join(W, 'wt-link')
+  fs.mkdirSync(wtDir)
+  let linkedWt = false
+  try {
+    fs.symlinkSync(wtDir, wtLink, 'junction')
+    linkedWt = true
+  } catch (x) {
+    console.log('SKIP worktreeRemove symlink', x.message)
+  }
+  if (linkedWt) {
+    const wtSym = path.join(wtDir, 'wt-sym')
+    g(repo, 'worktree', 'add', '-b', 'wt-sym-b', wtSym)
+    const wrSym = await op('worktreeRemove', { path: path.join(wtLink, 'wt-sym'), deleteBranch: true })
+    ok(wrSym.removed && !wrSym.alreadyGone && !g(repo, 'worktree', 'list').includes('wt-sym') && !g(repo, 'branch', '--list', 'wt-sym-b'), 'worktreeRemove through symlink removes worktree', JSON.stringify(wrSym))
+  }
+  const wrGone = await op('worktreeRemove', { path: path.join(W, 'no-such-wt') })
+  ok(wrGone.removed && wrGone.alreadyGone, 'worktreeRemove reports alreadyGone when really gone', JSON.stringify(wrGone))
   // workPath escape
   ok(await op('readWorkFile', { file: '../global.gitconfig' }).then(() => false, () => true), 'readWorkFile outside rejected')
   try {

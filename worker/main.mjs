@@ -190,6 +190,25 @@ const norm = (p, base) => {
   const n = hpath().resolve(base || '', String(p)).replace(/\\/g, '/').replace(/\/+$/, '')
   return process.platform === 'win32' && !currentHost() ? n.toLowerCase() : n
 }
+/** Find the entry in `list` whose path is `p` (directly, or once symlinks are resolved on the current host). */
+async function findByPath(list, p, base) {
+  const real = async (q, b) => {
+    if (isLocator(String(q))) return norm(q)
+    const resolved = hpath().resolve(b || '', String(q))
+    return norm(await fsx.realpath(resolved).catch(() => resolved))
+  }
+  const items = list.filter((x) => x?.path)
+  const direct = norm(p, base)
+  const hit = items.find((x) => norm(x.path) === direct)
+  if (hit) return hit
+  const target = await real(p, base)
+  if (target !== direct) {
+    const byReal = items.find((x) => norm(x.path) === target)
+    if (byReal) return byReal
+  }
+  const reals = await Promise.all(items.map((x) => real(x.path)))
+  return items[reals.indexOf(target)] || null
+}
 
 let wsCache = null
 async function listWorkspaces(orca) {
@@ -6764,10 +6783,11 @@ const ops = {
   worktreeAdd: (r, a) => worktreeAdd(r, a),
   worktreeRemove: async (r, a) => {
     const p = req(a.path, 'path')
-    const listed = async () => (await worktrees(r)).find((x) => norm(x.path) === norm(p, r)) || null
-    const w = await listed()
+    const w = await findByPath(await worktrees(r), p, r)
     if (!w) return { removed: true, alreadyGone: true } // removed elsewhere meanwhile: nothing to do
     if (w.main) throw new GitError('The main worktree cannot be removed')
+    const key = norm(w.path)
+    const listed = async () => (await worktrees(r)).find((x) => norm(x.path) === key) || null
     const reasons = []
     const done = async (extra = {}) => {
       // Git's own list is the truth: never report success while git still has the worktree.
@@ -6795,8 +6815,9 @@ const ops = {
     // A worktree Orca shows as a workspace: let Orca remove it first. It stops the workspace's
     // terminals (on Windows git cannot delete a folder a terminal is still in) and drops it from the sidebar.
     // (Orca's CLI names worktrees on this machine by path; one on a remote host is removed with git there)
-    if (ORCA && !currentHost() && (await listWorkspaces(ORCA)).some((x) => norm(x.path) === norm(p))) {
-      const cli = ['worktree', 'rm', '--worktree', `path:${p}`, '--json']
+    const ws = ORCA && !currentHost() ? await findByPath(await listWorkspaces(ORCA), w.path) : null
+    if (ws) {
+      const cli = ['worktree', 'rm', '--worktree', `path:${ws.path}`, '--json']
       if (a.force) cli.push('--force')
       const res = await runProc(ORCA_BIN, cli, { timeout: 60_000 })
       forgetFocusCaches()
@@ -6815,7 +6836,7 @@ const ops = {
     if (a.force) args.push('--force')
     if (a.force && w.locked) args.push('--force') // a locked worktree needs it twice
     try {
-      await git(r, [...args, p])
+      await git(r, [...args, w.path])
     } catch (e) {
       if (!a.force && /modified|untracked|use --force/i.test(e.message)) throw e // the panel offers "remove anyway"
       reasons.push(`git: ${e.message}`)
