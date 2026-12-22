@@ -391,7 +391,12 @@ try {
   await until(() => page.$$eval('.changes-list .item', (r) => r.some((x) => x.textContent.includes('work.txt'))), 'work.txt in Changes')
   await clickText('.changes-list .item', 'work.txt')
   await until(() => page.$('.dv .dv-hunk'), 'work.txt diff rendered')
-  const hunkButtons = await page.$$eval('.dv .dv-hunk .hunk-btn', (bs) => bs.map((b) => b.textContent.trim()))
+  // a status refresh can load the diff again, showing placeholders for a moment: read the buttons once they are there
+  const readHunkButtons = () => page.$$eval('.dv .dv-hunk .hunk-btn', (bs) => bs.map((b) => b.textContent.trim()))
+  const hunkButtons = await until(async () => {
+    const bs = await readHunkButtons()
+    return bs.length ? bs : null
+  }, 'work.txt hunk buttons').catch(() => readHunkButtons())
   check(eq(hunkButtons, ['Discard', 'Stage']), 'baseline: unstaged file in Changes tab has per-hunk buttons', JSON.stringify(hunkButtons))
 
   // ---- Task 2.1: Compare button, remembered mode, narrow fallback ----
@@ -1356,16 +1361,18 @@ try {
 
     // Read-only check: focus pane, type a letter, nothing changes
     const beforeTypeText = await page.$eval('.cmp-panes', (el) => el.textContent)
-    const asked = () => requests.filter((r) => r.input?.op !== 'status') // the panel asks for the status by itself every 4 s
-    const reqsBeforeType = asked().length
+    const reqsBeforeType = requests.length
     await page.$eval('.cmp-panes', (el) => el.focus())
     await page.keyboard.type('hello')
     await sleep(50)
     const afterTypeText = await page.$eval('.cmp-panes', (el) => el.textContent)
+    // the panel's own background refreshes may land meanwhile; typing must send nothing else
+    const BACKGROUND = new Set(['status', 'ciStatus', 'refs', 'stashList', 'log', 'mr.branch', 'reviews.list', 'repo.inside'])
+    const typedReqs = requests.slice(reqsBeforeType).map((r) => r.input?.op || r.name).filter((n) => !BACKGROUND.has(n))
     check(
-      rwCheck.editableCount === 0 && beforeTypeText === afterTypeText && asked().length === reqsBeforeType,
+      rwCheck.editableCount === 0 && beforeTypeText === afterTypeText && typedReqs.length === 0,
       '2.3: panes are read-only with no editable controls and typing changes nothing',
-      JSON.stringify({ editableCount: rwCheck.editableCount, textSame: beforeTypeText === afterTypeText, asked: asked().slice(reqsBeforeType) })
+      JSON.stringify({ editableCount: rwCheck.editableCount, textSame: beforeTypeText === afterTypeText, typedReqs, all: requests.slice(reqsBeforeType).map((r) => r.input?.op || r.name) })
     )
 
     // Visual & WCAG AA contrast check in both dark and light themes
@@ -1480,8 +1487,8 @@ try {
     }
     const dragSheetGripTo = async (targetWidth) => {
       await until(() => page.$('.sheet .sheet-grip'), 'sheet grip visible')
-      // a sheet shown again (Back) slides in once more: measured mid-slide, the grip is no longer there when pressed
-      await page.evaluate(() => Promise.all((document.querySelector('.sheet-host > .sheet')?.getAnimations() || []).map((a) => a.finished)))
+      // a sheet put back (Back from a sheet over it) slides in again: grab the grip where it ends up
+      await page.evaluate(() => Promise.all((document.querySelector('.sheet-host > .sheet')?.getAnimations() || []).map((a) => a.finished.catch(() => {}))))
       const geom = await page.evaluate(() => {
         const host = document.querySelector('.sheet-host')
         const sheet = document.querySelector('.sheet-host > .sheet')

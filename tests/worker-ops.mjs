@@ -434,6 +434,42 @@ try {
     const ftColon = await op('fileText', { ref: ':', file: '0:example.txt' })
     ok(ftColon.text === 'colon\n' && ftColon.bytes === 6 && ftColon.id === colonId, 'fileText index reads colon-prefixed filename', JSON.stringify(ftColon))
   }
+  // Orca checkpoint refs stay out of "All branches" (issue #25): no checkpoint-only commits, no
+  // checkpoint labels, in the graph, search, paging and details; other refs as before, refs kept.
+  {
+    const cp = path.join(W, 'checkpoints')
+    const gc = (...a) => g(cp, ...a)
+    const opc = (o, args = {}) => handlers.git({ op: o, repo: cp, args })
+    g(W, 'init', cp)
+    gc('config', 'log.initialDecorationSet', 'all') // labels for every ref, as some users set it
+    gc('commit', '--allow-empty', '-m', 'base')
+    const base = gc('rev-parse', 'HEAD')
+    gc('update-ref', 'refs/orca/checkpoints/s1/t1/a', base) // on a commit that is also on main
+    gc('switch', '-q', '-c', 'feat')
+    gc('commit', '--allow-empty', '-m', 'feature work')
+    gc('switch', '-q', '--detach', 'main')
+    gc('commit', '--allow-empty', '-m', 'orca checkpoint ref=1')
+    const cpOnly = gc('rev-parse', 'HEAD')
+    gc('update-ref', 'refs/orca/checkpoints/s1/t1/b', cpOnly)
+    gc('switch', '-q', 'main')
+    gc('commit', '--allow-empty', '-m', 'main work')
+    gc('update-ref', 'refs/custom/keep', 'HEAD')
+    gc('tag', 'v1', base)
+    const all = await opc('log', { all: true })
+    const subjects = all.map((c) => c.subject)
+    const labels = all.flatMap((c) => c.refs)
+    ok(!subjects.includes('orca checkpoint ref=1') && ['main work', 'feature work', 'base'].every((s) => subjects.includes(s)), 'All branches leaves out checkpoint-only commits', subjects.join('|'))
+    ok(!labels.some((r) => r.includes('refs/orca/')) && labels.includes('feat') && labels.includes('tag: v1') && labels.includes('refs/custom/keep'), 'All branches drops checkpoint labels, keeps the others', labels.join('|'))
+    const found = await opc('log', { all: true, search: 'checkpoint' })
+    ok(!found.some((c) => c.hash === cpOnly), 'search over all branches leaves out checkpoint commits', JSON.stringify(found.map((c) => c.subject)))
+    const page = await opc('log', { all: true, limit: 1, skip: 2 })
+    ok(page.length === 1 && page[0].subject === 'base', 'paging over all branches skips checkpoint commits', JSON.stringify(page.map((c) => c.subject)))
+    const shown = await opc('commitShow', { hash: base })
+    ok(!shown.refs.some((r) => r.includes('refs/orca/')) && shown.refs.includes('tag: v1'), 'commit details drop checkpoint labels', JSON.stringify(shown.refs))
+    const own = await opc('log', { all: false })
+    ok(!own.flatMap((c) => c.refs).some((r) => r.includes('refs/orca/')), 'this branch drops checkpoint labels', JSON.stringify(own.map((c) => c.refs)))
+    ok(gc('for-each-ref', '--format=%(refname)', 'refs/orca').split('\n').length === 2 && gc('rev-parse', 'refs/orca/checkpoints/s1/t1/b') === cpOnly, 'checkpoint refs still exist afterwards')
+  }
 
   // ---------- detached tabs ----------
   {

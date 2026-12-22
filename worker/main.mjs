@@ -154,7 +154,7 @@ async function gitDir(repo) {
 async function stateSides(repo, d, state, branch) {
   const P = hpath()
   const read = async (f) => (await fsx.read(P.join(d, f), 'utf8').catch(() => '')).trim()
-  const nameOf = async (sha) => (sha ? (await git(repo, ['name-rev', '--name-only', '--no-undefined', '--exclude=refs/stash', sha]).catch(() => '')).trim().replace(/^(remotes\/|tags\/)/, '').replace(/\^0$/, '') || sha.slice(0, 7) : '')
+  const nameOf = async (sha) => (sha ? (await git(repo, ['name-rev', '--name-only', '--no-undefined', '--exclude=refs/stash', `--exclude=${CHECKPOINTS}*`, sha]).catch(() => '')).trim().replace(/^(remotes\/|tags\/)/, '').replace(/\^0$/, '') || sha.slice(0, 7) : '')
   const subject = async (sha) => (await git(repo, ['log', '-1', '--format=%s', sha]).catch(() => '')).trim()
   if (state === 'merge') {
     const msg = (await read('MERGE_MSG')).split('\n')[0]
@@ -833,6 +833,13 @@ const devNull = () => (process.platform === 'win32' ? 'NUL' : '/dev/null')
 // ---------- log ----------
 
 const SEP = '\x1f'
+// Orca's own checkpoint snapshots (refs/orca/checkpoints/*) keep its rewind working; in the history
+// they are only noise, as stashes are. "All branches" walks every ref but these (git's --exclude
+// applies to the next --all only, so it comes first), and their labels are dropped from every row.
+// Labels are filtered here rather than with --decorate-refs-exclude, which would also turn off
+// git's default label set and show other custom refs that are hidden today.
+const CHECKPOINTS = 'refs/orca/checkpoints/'
+const ALL_REFS = ['--exclude=refs/stash', `--exclude=${CHECKPOINTS}*`, '--all']
 const REC = '\x1e'
 
 // ---------- shared cache: worktrees of one repository share history ----------
@@ -915,7 +922,7 @@ async function log(repo, opts = {}) {
 
 /** A commit's labels from a full %D, short as the panel shows them; `remotes` says which are remote branches (a local one can have the same name). */
 function labelsOf(raw) {
-  const full = raw ? raw.split(', ') : []
+  const full = raw ? raw.split(', ').filter((r) => !r.startsWith(CHECKPOINTS)) : []
   const remotes = full.filter((r) => r.startsWith('refs/remotes/')).map((r) => r.slice(13))
   return { refs: full.map((r) => r.replace(/^(HEAD -> |tag: )?refs\/(?:heads|tags|remotes)\//, '$1')), remotes: remotes.length ? remotes : undefined }
 }
@@ -937,7 +944,7 @@ async function logUncached(repo, { all = false, limit = 200, skip = 0, search = 
   else if (q && mode !== 'file') args.push(`--grep=${q}`, '-i', '--fixed-strings')
   if (file) args.push('--follow')
   // Stashes are listed in the Stash tab; in the graph their internal commits are only noise.
-  if (all && mode !== 'hash') args.push('--exclude=refs/stash', '--all')
+  if (all && mode !== 'hash') args.push(...ALL_REFS)
   else if (ref) args.push(req(ref, 'ref'))
   args.push('--')
   if (file) args.push(String(file))
@@ -981,7 +988,7 @@ async function searchAll(repo, { all = false, limit = 200, skip = 0, search = ''
   const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const re = new RegExp(short ? `(^|[^\\p{L}\\p{N}_])${esc}($|[^\\p{L}\\p{N}_])` : esc, 'iu')
   const want = Math.min(+limit || 200, 1000) + (+skip || 0)
-  const scope = all ? ['--exclude=refs/stash', '--all'] : []
+  const scope = all ? ALL_REFS : []
   const RS = '\x1e'
   const US = '\x1f'
   const scan = (extra, format, tail = []) =>
@@ -995,7 +1002,7 @@ async function searchAll(repo, { all = false, limit = 200, skip = 0, search = ''
     const lower = q.toLowerCase()
     const now = (await git(repo, ['ls-files', '-z']).catch(() => '')).split('\0').filter((f) => f && f.toLowerCase().includes(lower))
     if (now.length && now.length <= 60) return scan(['--name-only'], `${RS}%H${US}%at`, now.map((f) => `:(literal)${f}`))
-    const count = +(await git(repo, ['rev-list', '--count', ...(all ? ['--all'] : ['HEAD'])]).catch(() => '0')) || 0
+    const count = +(await git(repo, ['rev-list', '--count', ...(all ? ALL_REFS : ['HEAD'])]).catch(() => '0')) || 0
     return count <= 5000 ? scan(['--name-only'], `${RS}%H${US}%at`, [`:(icase)*${glob}*`]) : ''
   }
   const [msgRaw, authRaw, fileRaw, hash, refs] = await Promise.all([
